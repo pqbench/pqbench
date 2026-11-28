@@ -29,6 +29,10 @@ const CONTENT_DATA: i32 = 0;
 const MANIFEST_DELETES: i32 = 1;
 const VERSION_LAST: i32 = 3;
 
+/// How many manifest reads one walk keeps in flight: a manifest is a network
+/// round trip and a table can name thousands.
+const MANIFEST_CONCURRENCY: usize = 8;
+
 /// The metadata JSON, shared with Iceberg REST `loadTable`.
 #[derive(Debug, Deserialize)]
 pub(super) struct TableMetadata {
@@ -201,56 +205,12 @@ pub(super) async fn stream_files(
     Ok(stream::iter(files.into_iter().map(Ok)))
 }
 
-pub(super) async fn stream_active_files(
-    lake: &Lake,
-    request: &LoadRequest,
-) -> Result<super::FileStream<'static>, Error> {
-    let metadata = Arc::new(read_metadata(lake, &request.uri).await?);
-    let Some(snapshot) = select_snapshot(&metadata, request.snapshot_version)? else {
-        return Ok(stream::empty().boxed());
-    };
-    let root = table_root(&metadata.location)?;
-    let snapshot_id = snapshot.snapshot_id;
-    let work = manifests(lake, &snapshot.manifest_list)
-        .await?
-        .into_iter()
-        .filter(|manifest| manifest.content == CONTENT_DATA)
-        .map(move |manifest| (snapshot_id, manifest));
-    Ok(stream_manifests(
-        lake,
-        work,
-        move |fallback_id, manifest, entries| {
-            entries
-                .into_iter()
-                .filter(|entry| {
-                    entry.status != STATUS_DELETED && entry_content(manifest, entry) == CONTENT_DATA
-                })
-                .map(|entry| data_file(&metadata, manifest, Some(fallback_id), &root, &entry))
-                .collect()
-        },
-    ))
-}
-
-pub(super) async fn stream_removed_files(
-    lake: &Lake,
-    request: &LoadRequest,
-) -> Result<super::FileStream<'static>, Error> {
-    Ok(stream_snapshot_files(lake, request)
-        .await?
-        .try_filter_map(|item| async move {
-            Ok(match item {
-                SnapshotFile::Removed(file) => Some(file),
-                SnapshotFile::Active(_) | SnapshotFile::Delete(_) => None,
-            })
-        })
-        .boxed())
-}
-
-/// Stream a snapshot's removed, active, and delete files while reading the
-/// metadata JSON, each manifest list, and each manifest at most once.
+/// Stream a snapshot's files, walking older snapshots only when
+/// `include_removed` asks for the tombstones they still name.
 pub(super) async fn stream_snapshot_files(
     lake: &Lake,
     request: &LoadRequest,
+    include_removed: bool,
 ) -> Result<SnapshotStream<'static>, Error> {
     let metadata = Arc::new(read_metadata(lake, &request.uri).await?);
     let Some(snapshot) = select_snapshot(&metadata, request.snapshot_version)? else {
@@ -259,42 +219,86 @@ pub(super) async fn stream_snapshot_files(
     let snapshot_id = snapshot.snapshot_id;
     let root = table_root(&metadata.location)?;
     let current = manifests(lake, &snapshot.manifest_list).await?;
-    let mut read_lists = BTreeSet::from([snapshot.manifest_list.clone()]);
-    let mut seen: BTreeSet<String> = current.iter().map(|m| m.manifest_path.clone()).collect();
-    let mut work = Vec::new();
-    for other in &metadata.snapshots {
-        if other.snapshot_id != snapshot_id && read_lists.insert(other.manifest_list.clone()) {
-            work.extend(
-                manifests(lake, &other.manifest_list)
-                    .await?
-                    .into_iter()
-                    .filter(|m| m.content == CONTENT_DATA && seen.insert(m.manifest_path.clone()))
-                    .map(|manifest| ((other.snapshot_id, false), manifest)),
-            );
-        }
-    }
-    work.extend(
-        current
+    let work: Vec<((i64, bool), ManifestFile)> = match include_removed {
+        true => removed_manifests(lake, &metadata, snapshot, &current).await?,
+        false => current
             .into_iter()
-            .rev()
-            .map(|manifest| ((snapshot_id, true), manifest)),
-    );
+            .filter(|manifest| manifest.content == CONTENT_DATA)
+            .map(|manifest| ((snapshot_id, true), manifest))
+            .collect(),
+    };
     Ok(stream_manifests(
         lake,
         work.into_iter(),
         move |(fallback_id, is_current), manifest, entries| {
-            let (removed, rest): (Vec<_>, Vec<_>) = entries
+            entries
                 .into_iter()
                 .filter_map(|entry| {
-                    classify_entry(&metadata, manifest, fallback_id, is_current, &root, &entry)
-                        .transpose()
+                    classify_entry(
+                        &metadata,
+                        manifest,
+                        fallback_id,
+                        is_current,
+                        &root,
+                        &entry,
+                        include_removed,
+                    )
+                    .transpose()
                 })
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .partition(|item| matches!(item, SnapshotFile::Removed(_)));
-            Ok(removed.into_iter().chain(rest).collect())
+                .collect::<Result<Vec<_>, _>>()
         },
     ))
+}
+
+/// The current snapshot's manifests last, preceded by every older snapshot's
+/// data manifests, each manifest list read concurrently and each manifest named
+/// once.
+async fn removed_manifests(
+    lake: &Lake,
+    metadata: &TableMetadata,
+    snapshot: &Snapshot,
+    current: &[ManifestFile],
+) -> Result<Vec<((i64, bool), ManifestFile)>, Error> {
+    let snapshot_id = snapshot.snapshot_id;
+    let mut read_lists = BTreeSet::from([snapshot.manifest_list.clone()]);
+    let lists: Vec<(i64, String)> = metadata
+        .snapshots
+        .iter()
+        .filter(|other| {
+            other.snapshot_id != snapshot_id && read_lists.insert(other.manifest_list.clone())
+        })
+        .map(|other| (other.snapshot_id, other.manifest_list.clone()))
+        .collect();
+    let listed: Vec<(i64, Vec<ManifestFile>)> = stream::iter(lists)
+        .map(|(other_id, manifest_list)| {
+            let lake = lake.clone();
+            async move { Ok((other_id, manifests(&lake, &manifest_list).await?)) }
+        })
+        .buffered(MANIFEST_CONCURRENCY)
+        .try_collect()
+        .await?;
+    let mut seen: BTreeSet<String> = current
+        .iter()
+        .map(|manifest| manifest.manifest_path.clone())
+        .collect();
+    let mut work = Vec::new();
+    for (other_id, listed) in listed {
+        work.extend(
+            listed
+                .into_iter()
+                .filter(|manifest| {
+                    manifest.content == CONTENT_DATA && seen.insert(manifest.manifest_path.clone())
+                })
+                .map(|manifest| ((other_id, false), manifest)),
+        );
+    }
+    work.extend(
+        current
+            .iter()
+            .rev()
+            .map(|manifest| ((snapshot_id, true), manifest.clone())),
+    );
+    Ok(work)
 }
 
 fn classify_entry(
@@ -304,16 +308,22 @@ fn classify_entry(
     is_current: bool,
     root: &TableRoot,
     entry: &EntryRecord,
+    removed: bool,
 ) -> Result<Option<SnapshotFile>, Error> {
     let is_data = entry_content(manifest, entry) == CONTENT_DATA;
-    match (is_current, entry.status == STATUS_DELETED, is_data) {
-        (false, _, true) | (true, true, true) => {
+    let deleted = entry.status == STATUS_DELETED;
+    if is_data && (!is_current || deleted) {
+        return if removed {
             table_file(metadata, manifest, Some(fallback_id), root, entry)
                 .map(|file| Some(SnapshotFile::Removed(file)))
-        }
-        (true, false, true) => data_file(metadata, manifest, Some(fallback_id), root, entry)
+        } else {
+            Ok(None)
+        };
+    }
+    match (is_current, is_data) {
+        (true, true) => data_file(metadata, manifest, Some(fallback_id), root, entry)
             .map(|file| Some(SnapshotFile::Active(file))),
-        (true, false, false) => table_file(metadata, manifest, Some(fallback_id), root, entry)
+        (true, false) if !deleted => table_file(metadata, manifest, Some(fallback_id), root, entry)
             .map(|file| Some(SnapshotFile::Delete(file))),
         _ => Ok(None),
     }
@@ -476,9 +486,22 @@ async fn active_files(
     snapshot: &Snapshot,
 ) -> Result<(Vec<v1::TableFile>, Vec<String>), Error> {
     let root = table_root(&metadata.location)?;
-    let (mut files, mut deletes) = (Vec::new(), Vec::new());
-    for manifest in manifests(lake, &snapshot.manifest_list).await? {
-        for entry in manifest_entries(lake, &manifest).await? {
+    let entries: Vec<(ManifestFile, Vec<EntryRecord>)> =
+        stream::iter(manifests(lake, &snapshot.manifest_list).await?)
+            .map(|manifest| {
+                let lake = lake.clone();
+                async move {
+                    let entries = manifest_entries(&lake, &manifest).await?;
+                    Ok((manifest, entries))
+                }
+            })
+            .buffered(MANIFEST_CONCURRENCY)
+            .try_collect()
+            .await?;
+    let mut files = Vec::new();
+    let mut deletes = Vec::new();
+    for (manifest, entries) in entries {
+        for entry in entries {
             if entry.status == STATUS_DELETED {
                 continue;
             }
@@ -514,7 +537,7 @@ where
     let lake = lake.clone();
     let map_manifest = Arc::new(map_manifest);
     stream::iter(work)
-        .then(move |(context, manifest)| {
+        .map(move |(context, manifest)| {
             let lake = lake.clone();
             let map_manifest = Arc::clone(&map_manifest);
             async move {
@@ -522,6 +545,7 @@ where
                 map_manifest(context, &manifest, entries)
             }
         })
+        .buffered(MANIFEST_CONCURRENCY)
         .map_ok(|items| stream::iter(items.into_iter().map(Ok)))
         .try_flatten()
         .boxed()

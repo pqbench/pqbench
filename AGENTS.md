@@ -193,7 +193,7 @@ analogy, convention, or precedent:
   `make check` and the pre-commit hook use it without any flag. Do not pass a
   subset while editing: cargo keys artifacts by feature set, so one `--features
   delta` or `--features iceberg` call compiles a second copy of the shared graph
-  (delta_kernel, arrow, the AWS SDK) and everything downstream of it, and the next
+  (delta_kernel, arrow, object_store) and everything downstream of it, and the next
   default-feature call compiles a third. Override `CARGO_FEATURES` only to
   reproduce a specific CI leg.
 - Integration tests are one target per crate: `tests/it.rs` lists every

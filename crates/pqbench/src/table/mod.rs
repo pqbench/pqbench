@@ -118,8 +118,9 @@ pub type FileStream<'a> = BoxStream<'a, Result<v1::TableFile, Error>>;
 
 /// One file of a snapshot, classified for [`crate::partition::list`].
 ///
-/// Any `Removed` entry for a path arrives before a live `Active` entry for the
-/// same path, so a caller cancels tombstones as active files stream past.
+/// The variants can arrive in any order: a `Removed` entry for a path may
+/// follow a live `Active` entry for the same path, so a caller cancels
+/// tombstones by path, not by the order the stream yields them in.
 pub(crate) enum SnapshotFile {
     /// An active data file in the snapshot.
     Active(v1::TableFile),
@@ -369,57 +370,42 @@ pub async fn stream_active_files(
     request: &LoadRequest,
 ) -> Result<FileStream<'static>, Error> {
     let format = detect(lake, &request.uri).await?;
-    match format {
-        v1::TableFormat::Delta => delta::stream_active_files(lake, request).await,
-        v1::TableFormat::Iceberg => iceberg::stream_active_files(lake, request).await,
-        _ => Err(unrecognized(&request.uri)),
-    }
-}
-
-/// Stream the files the requested snapshot removed but still holds, without
-/// collecting them: for Delta, the `remove` actions whose tombstones the
-/// table's deleted-file retention has not expired, billed until a vacuum
-/// deletes them; for Iceberg, the data files the snapshot marks deleted plus
-/// the data files only a retained older snapshot still names, billed until an
-/// expire removes them.
-///
-/// A removed path can still be live (a deletion-vector update removes and
-/// re-adds it); drop the paths [`stream_active_files`] yields to count the
-/// bytes only the tombstones hold.
-///
-/// # Errors
-/// As [`stream_active_files`].
-pub async fn stream_removed_files(
-    lake: &Lake,
-    request: &LoadRequest,
-) -> Result<Option<FileStream<'static>>, Error> {
-    match detect(lake, &request.uri).await? {
-        v1::TableFormat::Delta => Ok(Some(delta::stream_removed_files(lake, request).await?)),
-        v1::TableFormat::Iceberg => Ok(Some(iceberg::stream_removed_files(lake, request).await?)),
-        _ => Err(unrecognized(&request.uri)),
-    }
+    Ok(snapshot_stream(lake, request, format, false)
+        .await?
+        .try_filter_map(|item| {
+            std::future::ready(Ok(match item {
+                SnapshotFile::Active(file) => Some(file),
+                SnapshotFile::Removed(_) | SnapshotFile::Delete(_) => None,
+            }))
+        })
+        .boxed())
 }
 
 /// Stream a snapshot's removed, active, and delete files in one pass.
 ///
-/// For Delta this chains the `remove` stream ahead of the `add` stream under
-/// one format check; for Iceberg it reads the metadata JSON, the manifest list,
-/// and each manifest at most once.
+/// For Delta one read of the log segment serves every variant; for Iceberg the
+/// metadata JSON, the manifest list, and each manifest are read at most once,
+/// older snapshots included.
 pub(crate) async fn stream_snapshot_files(
     lake: &Lake,
     request: &LoadRequest,
 ) -> Result<SnapshotStream<'static>, Error> {
-    match detect(lake, &request.uri).await? {
-        v1::TableFormat::Delta => {
-            let removed = delta::stream_removed_files(lake, request)
-                .await?
-                .map_ok(SnapshotFile::Removed);
-            let active = delta::stream_active_files(lake, request)
-                .await?
-                .map_ok(SnapshotFile::Active);
-            Ok(removed.chain(active).boxed())
+    let format = detect(lake, &request.uri).await?;
+    snapshot_stream(lake, request, format, true).await
+}
+
+/// The snapshot's files for one detected format.
+async fn snapshot_stream(
+    lake: &Lake,
+    request: &LoadRequest,
+    format: v1::TableFormat,
+    include_removed: bool,
+) -> Result<SnapshotStream<'static>, Error> {
+    match format {
+        v1::TableFormat::Delta => delta::stream_snapshot_files(lake, request).await,
+        v1::TableFormat::Iceberg => {
+            iceberg::stream_snapshot_files(lake, request, include_removed).await
         }
-        v1::TableFormat::Iceberg => iceberg::stream_snapshot_files(lake, request).await,
         _ => Err(unrecognized(&request.uri)),
     }
 }

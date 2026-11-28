@@ -25,7 +25,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use url::Url;
 
-use crate::table::{relative_data_path, Error, LoadRequest, TableInfo};
+use crate::table::{
+    relative_data_path, Error, LoadRequest, SnapshotFile, SnapshotStream, TableInfo,
+};
 use crate::v1;
 use crate::Lake;
 
@@ -257,55 +259,25 @@ fn active_files(
     keep_stats: bool,
 ) -> Result<Vec<v1::TableFile>, Error> {
     let mut files = Vec::new();
-    visit_files(
-        engine,
-        snapshot,
-        root,
-        keep_stats,
-        Streamed::Active,
-        |file| {
+    snapshot_files(engine, snapshot, root, keep_stats, |item| {
+        if let SnapshotFile::Active(file) = item {
             files.push(file);
-            Ok(true)
-        },
-    )?;
+        }
+        Ok(true)
+    })?;
     Ok(files)
 }
 
-/// Stream the snapshot's active files, newest first, without collecting them.
+/// Stream the snapshot's removed, active, and delete files in one pass over its
+/// log segment, without collecting them.
 ///
 /// The stream owns the snapshot and the store it reads from, so one blocking
 /// task reads the log and hands each file over a bounded channel: at most one
 /// batch of actions and one file ahead of the caller.
-pub(super) async fn stream_active_files(
+pub(super) async fn stream_snapshot_files(
     lake: &Lake,
     request: &LoadRequest,
-) -> Result<crate::table::FileStream<'static>, Error> {
-    stream_snapshot_files(lake, request, Streamed::Active).await
-}
-
-/// Stream the snapshot's `remove` actions, with the path, the size and the
-/// partition values each records.
-pub(super) async fn stream_removed_files(
-    lake: &Lake,
-    request: &LoadRequest,
-) -> Result<crate::table::FileStream<'static>, Error> {
-    stream_snapshot_files(lake, request, Streamed::Removed).await
-}
-
-/// Which of a snapshot's file actions a stream carries.
-#[derive(Clone, Copy)]
-enum Streamed {
-    /// The active files of the replayed snapshot.
-    Active,
-    /// The `remove` actions the log segment still holds.
-    Removed,
-}
-
-async fn stream_snapshot_files(
-    lake: &Lake,
-    request: &LoadRequest,
-    streamed: Streamed,
-) -> Result<crate::table::FileStream<'static>, Error> {
+) -> Result<SnapshotStream<'static>, Error> {
     let log = Log::open(lake, request)?;
     let version = request.snapshot_version;
     let keep_stats = request.file_stats;
@@ -315,7 +287,7 @@ async fn stream_snapshot_files(
     tokio::task::spawn_blocking(move || {
         let read = || -> Result<(), Error> {
             let snapshot = build_snapshot(&engine, &root, version)?;
-            visit_files(&engine, &snapshot, &root, keep_stats, streamed, |file| {
+            snapshot_files(&engine, &snapshot, &root, keep_stats, |file| {
                 let sent = sender.blocking_send(Ok(std::iter::once(Ok(file))));
                 Ok(sent.is_ok())
             })
@@ -327,32 +299,30 @@ async fn stream_snapshot_files(
     Ok(channel_stream(receiver).boxed())
 }
 
-/// Fold a snapshot's files into `visit` until it asks to stop: the replayed
-/// active set, or the tombstones the log segment still holds.
-fn visit_files(
+/// Fold a snapshot's files into `visit` until it asks to stop: every `remove`
+/// action the log segment still holds, and the files a replay leaves active.
+fn snapshot_files(
     engine: &KernelEngine,
     snapshot: &SnapshotRef,
     root: &Url,
     keep_stats: bool,
-    streamed: Streamed,
-    mut visit: impl FnMut(v1::TableFile) -> Result<bool, Error>,
+    mut visit: impl FnMut(SnapshotFile) -> Result<bool, Error>,
 ) -> Result<(), Error> {
     let local = local_table_root(root)?;
     let mut replay = Replay::default();
     read_file_actions(engine, snapshot, |action| {
-        let file = match streamed {
-            Streamed::Removed => match action.removed {
-                true => removed_file(&action),
-                false => return Ok(true),
-            },
-            Streamed::Active => {
-                if !replay.live(&action) {
-                    return Ok(true);
-                }
-                data_file(&local, root, &action, keep_stats)?
-            }
-        };
-        visit(file)
+        let live = replay.live(&action);
+        if action.removed && !visit(SnapshotFile::Removed(removed_file(&action)))? {
+            return Ok(false);
+        }
+        if live
+            && !visit(SnapshotFile::Active(data_file(
+                &local, root, &action, keep_stats,
+            )?))?
+        {
+            return Ok(false);
+        }
+        Ok(true)
     })
 }
 
@@ -693,39 +663,44 @@ async fn read_log(
         None => commit_versions(store, log, uri, head).await?,
     };
     let table = v1::name::local_table(uri);
-    // As in `stream_commits`: the versions are known, so every read goes at once
-    // and the commits come back in version order.
-    let commits = futures::future::try_join_all(versions.into_iter().map(|version| {
-        let table = table.clone();
-        async move {
-            let Some(bytes) = commit_bytes(store, log, version).await? else {
-                // Named but gone: the log kept no actions to read.
-                return Ok(None);
-            };
-            let parsed = parse_commit(&bytes, version)?;
-            drop(bytes);
-            Ok(Some(v1::Commit {
-                name: v1::name::commit_name(&table, &version.to_string()),
-                version,
-                commit_time: parsed.commit_time,
-                commit_info: parsed.commit_info,
-                actions: parsed.actions,
-            }))
-        }
-    }))
-    .await?;
-    Ok(commits.into_iter().flatten().collect())
+    // The versions are known, so their reads run as a sliding window: each
+    // starts as an earlier one lands and the window drains, and the commits
+    // come back in version order.
+    let commits: Vec<v1::Commit> = stream::iter(versions)
+        .map(|version| {
+            let table = table.clone();
+            async move {
+                let Some(bytes) = commit_bytes(store, log, version).await? else {
+                    // Named but gone: the log kept no actions to read.
+                    return Ok(None);
+                };
+                let parsed = parse_commit(&bytes, version)?;
+                drop(bytes);
+                Ok(Some(v1::Commit {
+                    name: v1::name::commit_name(&table, &version.to_string()),
+                    version,
+                    commit_time: parsed.commit_time,
+                    commit_info: parsed.commit_info,
+                    actions: parsed.actions,
+                }))
+            }
+        })
+        .buffered(commit_read_width())
+        .try_filter_map(|commit| std::future::ready(Ok(commit)))
+        .try_collect()
+        .await?;
+    Ok(commits)
 }
 
 /// Stream the table's commits, newest first.
 ///
 /// The log names its commits, so the versions come from one listing of it: every
 /// retained version, none probed, nothing asked for below retention, no hole to
-/// step over. Each version's time then comes from the commit itself, read a
-/// batch at a time rather than one round trip at a time, so the walk costs the
-/// log's latency once per batch and not the sum over the commits in reach — and
-/// a batch is only started when the consumer asks for another item, so a stalled
-/// consumer leaves no read in flight.
+/// step over. Each version's time then comes from the commit itself, read in a
+/// sliding window rather than one round trip at a time, so the walk costs the
+/// log's latency once per window and not the sum over the commits in reach — and
+/// a window only slides when the consumer asks for another item, so a stalled
+/// consumer leaves a bounded read in flight.
 pub(super) async fn stream_commits(
     lake: &Lake,
     request: &LoadRequest,
@@ -739,26 +714,17 @@ pub(super) async fn stream_commits(
     // A commit the log does not date has no time to contribute, and one the
     // listing named that a read no longer finds has nothing left to read, so
     // neither is yielded.
-    Ok(futures::stream::iter(versions.into_iter().rev())
-        .chunks(commit_read_width())
-        .then(move |chunk| {
+    Ok(stream::iter(versions.into_iter().rev())
+        .map(move |version| {
             let store = Arc::clone(&store);
             let prefix = prefix.clone();
             async move {
-                futures::future::try_join_all(chunk.into_iter().map(|version| {
-                    let store = Arc::clone(&store);
-                    let prefix = prefix.clone();
-                    async move {
-                        commit_head(&store, &prefix, version)
-                            .await
-                            .map(|head| (version, head))
-                    }
-                }))
-                .await
+                commit_head(&store, &prefix, version)
+                    .await
+                    .map(|head| (version, head))
             }
         })
-        .map_ok(|chunk| futures::stream::iter(chunk.into_iter().map(Ok)))
-        .try_flatten()
+        .buffered(commit_read_width())
         .try_filter_map(move |(version, head)| {
             let table = table.clone();
             async move {
@@ -804,26 +770,18 @@ pub(super) async fn stream_files(
     let store = log.store;
     let prefix = log.log;
     let uri = request.uri.clone();
-    // Version order is the log's order, and a batch keeps it while bounding how
-    // many commits are in flight at once; a commit's files are yielded as a
+    // Version order is the log's order, and one window keeps it while bounding
+    // how many commits are in flight at once; a commit's files are yielded as a
     // group once its own read lands.
-    Ok(futures::stream::iter(versions)
-        .chunks(commit_read_width())
-        .then(move |chunk| {
+    Ok(stream::iter(versions)
+        .map(move |version| {
             let store = Arc::clone(&store);
             let prefix = prefix.clone();
             let uri = uri.clone();
-            async move {
-                futures::future::try_join_all(chunk.into_iter().map(|version| {
-                    let store = Arc::clone(&store);
-                    let prefix = prefix.clone();
-                    let uri = uri.clone();
-                    async move { commit_files(&store, &prefix, &uri, version).await }
-                }))
-                .await
-            }
+            async move { commit_files(&store, &prefix, &uri, version).await }
         })
-        .map_ok(|files| futures::stream::iter(files.into_iter().flatten().map(Ok)))
+        .buffered(commit_read_width())
+        .map_ok(|files| stream::iter(files.into_iter().map(Ok)))
         .try_flatten())
 }
 
@@ -938,8 +896,9 @@ fn commit_file_version(name: &str) -> Option<u64> {
 
 /// How many commit reads one walk keeps in flight: the store's own concurrency.
 /// Unbounded, every read's body is resident at once — a million-commit log would
-/// be gigabytes — and windowed it is flat in the log. A batch is the unit the
-/// consumer drives: the next one is not started until it asks for it.
+/// be gigabytes — and windowed it is flat in the log. The window slides as the
+/// consumer drains it: the next read starts when one lands and another item is
+/// asked for, so a stalled consumer leaves a bounded read in flight.
 fn commit_read_width() -> usize {
     std::thread::available_parallelism()
         .map(|count| count.get())

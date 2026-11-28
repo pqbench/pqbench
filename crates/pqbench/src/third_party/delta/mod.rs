@@ -6,4 +6,5 @@
 pub mod api;
 mod r#impl;
 
-pub use api::{load, stream_active_files, stream_commits, stream_files, stream_removed_files};
+pub(crate) use api::stream_snapshot_files;
+pub use api::{load, stream_commits, stream_files};

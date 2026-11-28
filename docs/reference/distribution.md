@@ -90,7 +90,7 @@ Every target is built `--all-features`: `aws`, `delta`, and `iceberg` are
 enabled, so `s3://` inputs and Delta/Iceberg tables work out of the box. A
 downloaded binary cannot be rebuilt by its user, so a partial build that fails
 at runtime on remote input is not worth shipping. The cost is size, dominated by
-the Delta kernel and the AWS SDK. The feature sets are additive, so the intermediate combinations
+the Delta kernel and object_store. The feature sets are additive, so the intermediate combinations
 (`aws` or `delta` alone) are subsets of `--all-features` and are not separate
 artifacts.
 

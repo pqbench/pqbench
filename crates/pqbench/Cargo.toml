@@ -35,7 +35,7 @@ iceberg = ["dep:apache-avro"]
 iceberg-s3 = ["iceberg", "aws"]
 [dependencies]
 # The local half: footers, codecs, lint, profile. Kept behind this one
-# dependency so a change to a lint rule does not rebuild the AWS SDK.
+# dependency so a change to a lint rule does not rebuild object_store.
 pqbench-parquet = { workspace = true }
 pqbench-model-v1 = { workspace = true }
 glob = "0.3"
