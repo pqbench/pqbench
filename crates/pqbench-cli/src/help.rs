@@ -257,9 +257,9 @@ A partition's name follows the table's partition column order, so the input is
 `list partition-versions [PARENT]` reads no catalog and no storage: it prints
 pqbench-driver's rows, one PartitionVersion per line in name order, all of
 them or those under a catalog, schema, table or partition name. `get
-partition-version NAME` reads one version's stored results. Both talk to
-`pqbench-driver`, a separate process whose socket `PQB_DRIVER_SOCK` names;
-start it with `pqbench-driver start --store DIR`.
+partition-version NAME` reads one version's stored results. Both read the
+result directories of the store `PQB_DRIVER_STORE` names, which
+`pqbench-driver run --store DIR` fills with its two standalone scripts.
 
 Every level reads its parent's refs on standard input and writes one resource
 per line, so the walk is a pipe:
@@ -403,8 +403,8 @@ rows as a static HTML treemap.
 partition-versions`) and writes one PartitionStats per catalog, schema and
 table, in name order, once the input ends: partitions, files, bytes, removed
 bytes, the summed cost bounds of the priced partitions, the newest file time,
-the versions by state, and the failed versions. It holds one total per
-catalog, schema and table, never the versions.";
+and the partitions whose `process-partition.sh` finished at their etag. It
+holds one total per catalog, schema and table, never the versions.";
 
 pub const SUMMARIZE_AFTER: &str = "\
 Examples:

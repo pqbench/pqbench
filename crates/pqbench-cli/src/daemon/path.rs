@@ -7,6 +7,7 @@
 //! overrides it for a sidecar or a test.
 
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use pqbench::Config;
@@ -76,18 +77,47 @@ fn uid() -> u32 {
 /// Create the socket's directory with owner-only access, and clear a stale
 /// socket left by a daemon that was killed. A live listener is an error.
 pub(crate) fn prepare(socket: &Path) -> Result<(), String> {
-    pqbench_driver::socket::prepare(socket, "daemon")
+    if socket_length(socket) >= SOCKET_PATH_LIMIT {
+        return Err(format!("socket path is too long: {}", socket.display()));
+    }
+    let dir = socket
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or_else(|| format!("{} has no parent directory", socket.display()))?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    if socket.exists() {
+        if std::os::unix::net::UnixStream::connect(socket).is_ok() {
+            return Err(format!(
+                "a daemon is already listening on {}",
+                socket.display()
+            ));
+        }
+        std::fs::remove_file(socket)
+            .map_err(|error| format!("cannot remove stale {}: {error}", socket.display()))?;
+    }
+    Ok(())
 }
 
 /// An absolute socket path: a relative one resolves against the current
 /// directory, the way `PQB_DAEMON_SOCK` does.
 pub(crate) fn absolute(path: &Path) -> PathBuf {
-    pqbench_driver::socket::absolute(path)
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|dir| dir.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
 }
 
 /// The socket's mode: only its owner may connect.
 pub(crate) fn set_socket_mode(socket: &Path) -> Result<(), String> {
-    pqbench_driver::socket::set_socket_mode(socket)
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))
+        .map_err(|error| format!("cannot set {} to 0600: {error}", socket.display()))
 }
 
 #[cfg(test)]

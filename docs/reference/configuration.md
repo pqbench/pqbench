@@ -111,11 +111,11 @@ file. See the [CLI reference](cli.md) for each command's flags.
 
 ## Driver settings
 
-`pqbench-driver` keeps a map of partition versions and drives each through
-price, download, bytemass, lint, and verify; its walk re-lists the catalog on a
-period. It reads one setting of its own from the same run-control file, from
-`[DEFAULT]` or from the section `PQB_PROFILE` names. The file is
-`~/.pqbenchrc`, or what `PQB_CONFIG_FILE` (or `PQB_CONFIG`) names:
+`pqbench-driver run` writes two bash scripts into its store and runs them:
+`walk.sh` lists partitions and `process-partition.sh` processes one. It reads
+one setting of its own from the same run-control file, from `[DEFAULT]` or
+from the section `PQB_PROFILE` names. The file is `~/.pqbenchrc`, or what
+`PQB_CONFIG_FILE` (or `PQB_CONFIG`) names:
 
 ```ini
 [DEFAULT]
@@ -124,23 +124,24 @@ step-timeout = 300
 
 | Key | Role | Default |
 | --- | --- | --- |
-| `step-timeout` | seconds one worker command may run before it is killed | `300` |
+| `step-timeout` | seconds one partition script may run before its process group is killed | `300` |
 
 It changes rarely, so it lives only in the file: it is not a flag and has no
-environment variable of its own. The command line carries what changes per run,
-the file what an operator sets once. The key sits beside the profile's, and
-either side ignores the other's.
+environment variable of its own. The command line carries what changes per run
+(`--jobs`, `--walk-period-seconds`, `--low-network`), the file what an operator
+sets once. The key sits beside the profile's, and either side ignores the
+other's.
 
-The checkpoint is `checkpoint.ndjson.zst` under the store: one standard
-Zstandard frame of NDJSON, which `zstdcat` reads. The driver assembles it in a
-temporary file, syncs it, renames it into place, and syncs the store directory,
-so a crash leaves the old checkpoint or the new one and never half of either.
-
-A command that outlives `step-timeout` is killed and reaped, so no hung worker
-outlives its step, and the version goes back to its previous state with the
-failure counted, retrying after the usual backoff. A walk of the whole
-metastore is not bounded by it: it runs table after table, and a per-step limit
+A script that outlives `step-timeout` has its whole process group killed, so no
+hung worker outlives its step and no `.stage` directory is left behind. The
+walk is not bounded by it: it runs table after table, and a per-step limit
 would kill a healthy walk halfway.
+
+The store holds `walk.sh`, `process-partition.sh`, `partitions.ndjson.zst` (one
+standard Zstandard frame of NDJSON, which `zstdcat` reads), `_last_walk_time`,
+and `results/{partition}/{etag}/`. A version's `_etag` and
+`_last_processed_time` are its whole state: a matching etag with a processed
+time makes the next run an instant no-op.
 
 ## Example
 

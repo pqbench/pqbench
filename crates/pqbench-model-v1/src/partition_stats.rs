@@ -1,8 +1,4 @@
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
-
-use super::partition_version::State;
 
 /// The totals of the partition versions under one catalog, schema or table,
 /// its singleton child (AIP-156): `summarize partition-versions` folds them.
@@ -17,6 +13,8 @@ pub struct PartitionStats {
     pub name: String,
     /// The versions, one per partition.
     pub partition_count: u64,
+    /// Those whose `process-partition.sh` finished at their etag.
+    pub processed_partition_count: u64,
     /// The partitions' files and bytes, from their listings.
     pub file_count: u64,
     pub size_bytes: u64,
@@ -35,9 +33,4 @@ pub struct PartitionStats {
     /// When the newest file of any partition was written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_modification_time: Option<u64>,
-    /// Every version, counted by state.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub version_counts: BTreeMap<State, u64>,
-    /// The versions whose last command failed.
-    pub failed_version_count: u64,
 }

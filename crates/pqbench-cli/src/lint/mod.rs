@@ -7,9 +7,9 @@ use clap::Args;
 use futures_util::stream::{self, StreamExt};
 use futures_util::TryStreamExt;
 use pqbench::v1;
+use pqbench::v1::Resource;
 
-use crate::parse;
-use crate::source::{drive, flat_map, Records};
+use crate::source::{self, drive, Records};
 use crate::table_file;
 use crate::CliError;
 
@@ -39,33 +39,79 @@ pub(crate) struct VerifyArgs {
     local: Option<PathBuf>,
 }
 
-/// Emit each table file's potential suggestions as its record arrives.
+/// What `list suggestions` reads on standard input: a table file, or a
+/// partition the walk listed (whose metadata alone supports some rules).
+enum LintInput {
+    File(Box<v1::TableFile>),
+    Partition(Box<v1::Partition>),
+}
+
+/// Emit each input's potential suggestions as its record arrives.
 pub(crate) async fn run(args: &SuggestionsArgs) -> Result<(), CliError> {
-    let parents = table_files(&args.paths).await?;
+    let parents = lint_inputs(&args.paths).await?;
     let local = args.local.as_deref();
     // One file at a time: decoding a sample is CPU-bound, so overlapping files
     // buys nothing and holds more samples in memory.
-    let records = flat_map(parents, 1, move |file: v1::TableFile| async move {
-        let blob = file
-            .blob
-            .as_deref()
-            .ok_or("a table-file record needs a blob to read")?;
-        let path = read_path(blob, local)?;
-        let suggestions = pqbench::lint::suggestions(&path, &file)?;
-        Ok(stream::iter(suggestions.into_iter().map(Ok::<_, CliError>)))
-    });
+    let records = parents
+        .then(move |input: Result<LintInput, CliError>| async move {
+            let suggestions: Result<Vec<v1::Suggestion>, CliError> = match input? {
+                LintInput::Partition(partition) => {
+                    Ok(pqbench::lint::partition_suggestions(&partition))
+                }
+                LintInput::File(file) => {
+                    let blob = file
+                        .blob
+                        .as_deref()
+                        .ok_or("a table-file record needs a blob to read".to_string())?;
+                    let path = read_path(blob, local)?;
+                    pqbench::lint::suggestions(&path, &file).map_err(CliError::from)
+                }
+            };
+            suggestions.map(|rows| stream::iter(rows.into_iter().map(Ok::<_, CliError>)))
+        })
+        .try_flatten()
+        .boxed_local();
     drive(records).await
 }
 
-/// The table files to lint: the paths given, or the records on standard input
-/// when there are none.
-async fn table_files(paths: &[PathBuf]) -> Result<Records<'static, v1::TableFile>, CliError> {
-    if paths.is_empty() {
-        return parse::parents::<v1::TableFile>(LIST_COMMAND).await;
+/// The inputs to lint: the paths given, or the records on standard input
+/// (table files, or partitions the walk listed) when there are none.
+async fn lint_inputs(paths: &[PathBuf]) -> Result<Records<'static, LintInput>, CliError> {
+    if !paths.is_empty() {
+        let records: Vec<Result<LintInput, CliError>> = paths
+            .iter()
+            .map(|path| path_record(path).map(|file| LintInput::File(Box::new(file))))
+            .collect();
+        return Ok(stream::iter(records).boxed_local());
     }
-    let records: Vec<Result<v1::TableFile, CliError>> =
-        paths.iter().map(|path| path_record(path)).collect();
-    Ok(stream::iter(records).boxed_local())
+    let input = source::read_input(LIST_COMMAND).await?;
+    if !input.piped {
+        return Err(format!(
+            "{LIST_COMMAND} reads table-file or partition records on standard input"
+        )
+        .into());
+    }
+    let records = source::records(LIST_COMMAND, input.first, input.lines)
+        .map(|record| record.and_then(decode_input))
+        .boxed_local();
+    Ok(records)
+}
+
+/// One input record: a partition when its name is a partition's, a table file
+/// otherwise.
+fn decode_input(value: serde_json::Value) -> Result<LintInput, CliError> {
+    let name = value
+        .as_str()
+        .or_else(|| value.get("name").and_then(serde_json::Value::as_str))
+        .unwrap_or_default();
+    if v1::Partition::parse_name(name).is_some() {
+        return v1::Partition::from_json(value)
+            .map(|partition| LintInput::Partition(Box::new(partition)))
+            .map_err(CliError::from);
+    }
+    v1::TableFile::from_json(value)
+        .map(|file| LintInput::File(Box::new(file)))
+        .map_err(CliError::from)
 }
 
 /// A local path as the record `pqbench table-file` names, with the size the
@@ -91,7 +137,7 @@ fn path_record(path: &Path) -> Result<v1::TableFile, CliError> {
 /// resolve to the same path are verified together, so the file is opened and
 /// its sample decoded once per path rather than once per candidate.
 pub(crate) async fn verify(args: &VerifyArgs) -> Result<(), CliError> {
-    let parents = parse::parents::<v1::Suggestion>(GET_COMMAND).await?;
+    let parents = suggestion_inputs().await?;
     let local = args.local.clone();
     let pending: Option<Result<v1::Suggestion, CliError>> = None;
     let batches = stream::try_unfold((parents, pending), move |(mut parents, mut pending)| {
@@ -135,14 +181,21 @@ pub(crate) async fn verify(args: &VerifyArgs) -> Result<(), CliError> {
     });
     let records = batches
         .map(
-            |batch: Result<(PathBuf, Vec<v1::Suggestion>), CliError>| async move {
+            |batch: Result<(Option<PathBuf>, Vec<v1::Suggestion>), CliError>| async move {
                 let (path, batch) = batch?;
-                let reference = batch
-                    .first()
-                    .map(|candidate| candidate.name.clone())
-                    .unwrap_or_default();
-                let verified = pqbench::lint::verify_all(&path, &batch)
-                    .map_err(|cause| crate::error::context(&reference, cause))?;
+                let verified = match path {
+                    // A partition's metadata alone supports its rules: it was
+                    // measured when `list suggestions` emitted it.
+                    None => batch,
+                    Some(path) => {
+                        let reference = batch
+                            .first()
+                            .map(|candidate| candidate.name.clone())
+                            .unwrap_or_default();
+                        pqbench::lint::verify_all(&path, &batch)
+                            .map_err(|cause| crate::error::context(&reference, cause))?
+                    }
+                };
                 Ok::<_, CliError>(stream::iter(verified.into_iter().map(Ok)))
             },
         )
@@ -152,12 +205,62 @@ pub(crate) async fn verify(args: &VerifyArgs) -> Result<(), CliError> {
     drive(records).await
 }
 
-/// The path a suggestion's file is read from.
-fn candidate_path(candidate: &v1::Suggestion, local: Option<&Path>) -> Result<PathBuf, CliError> {
+/// The suggestions to verify: the records on standard input. A partition
+/// suggestion's name is not a blob's, so it is decoded before the file rules
+/// see it, and passed through untouched.
+async fn suggestion_inputs() -> Result<Records<'static, v1::Suggestion>, CliError> {
+    let input = source::read_input(GET_COMMAND).await?;
+    if !input.piped {
+        return Err(format!("{GET_COMMAND} reads suggestion records on standard input").into());
+    }
+    Ok(source::records(GET_COMMAND, input.first, input.lines)
+        .map(|record| record.and_then(decode_suggestion))
+        .boxed_local())
+}
+
+/// One suggestion: a partition rule's name is its partition's, not a blob's.
+fn decode_suggestion(value: serde_json::Value) -> Result<v1::Suggestion, CliError> {
+    if let Some(name) = value.as_str() {
+        if partition_suggestion_name(name) {
+            return Ok(v1::Suggestion {
+                name: name.to_string(),
+                ..v1::Suggestion::default()
+            });
+        }
+    } else if value
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(partition_suggestion_name)
+    {
+        return serde_json::from_value(value).map_err(CliError::from);
+    }
+    v1::Suggestion::from_json(value).map_err(CliError::from)
+}
+
+fn partition_suggestion_name(name: &str) -> bool {
+    name.rsplit_once("/suggestions/")
+        .is_some_and(|(partition, _)| v1::Partition::parse_name(partition).is_some())
+}
+
+/// The path a suggestion's file is read from; `None` for a suggestion about a
+/// partition rather than a column, which is measured from metadata alone.
+fn candidate_path(
+    candidate: &v1::Suggestion,
+    local: Option<&Path>,
+) -> Result<Option<PathBuf>, CliError> {
+    if partition_level(candidate) {
+        return Ok(None);
+    }
     let (service, locator, _, _) = v1::Suggestion::parse_name(&candidate.name)
         .ok_or_else(|| format!("not a suggestion name: {}", candidate.name))?;
     let blob = v1::name::blob(&service, &locator);
-    read_path(&blob, local)
+    read_path(&blob, local).map(Some)
+}
+
+/// Whether a suggestion is about a partition rather than one column: the
+/// partition rules carry the partition they name.
+fn partition_level(suggestion: &v1::Suggestion) -> bool {
+    suggestion.partition.is_some() || partition_suggestion_name(&suggestion.name)
 }
 
 /// The path a blob's data is read from: the local copy when the caller has

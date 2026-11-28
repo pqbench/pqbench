@@ -2980,11 +2980,9 @@ dependencies = [
  "clap",
  "libc",
  "pqbench-model-v1",
- "pqbench-parquet",
  "serde",
  "serde_json",
  "tempfile",
- "tokio",
 ]
 
 [[package]]

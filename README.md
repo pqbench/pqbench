@@ -325,29 +325,32 @@ The page lands at `/tmp/report.html`. Open it in a browser.
 
 ## The driver
 
-`pqbench-driver` keeps a map of partition versions — a partition at one etag —
-and drives each one through price, download, bytemass, lint, and verify with the
-plain `pqbench` commands, one per CPU, newest data first. Its walk re-lists the
-catalog every `--walk-period-seconds`, so a partition whose etag moved is
-measured again and a version the walk no longer finds leaves the map. State is
-checkpointed under `--store DIR`, results land in `DIR/results/`, and
-`pqbench list partition-versions` / `pqbench get partition-version` read it back
-over the driver's own socket:
+`pqbench-driver` writes two plain bash scripts into a store and runs them:
+`walk.sh` lists every partition into `partitions.ndjson.zst`, and
+`process-partition.sh` prices and measures one partition. The runner only
+bounds concurrency (`--jobs`) and preserves failures; there is no daemon, no
+socket, no state machine, and no retry. A partition is done when its
+`_etag` matches the walk and it has `_last_processed_time`, so rerunning is an
+instant no-op, and a changed etag is reprocessed in place:
 
 ```console no-run
-$ pqbench-driver start --store /var/lib/pqbench --walk-period-seconds 86400
-$ export PQB_DRIVER_SOCK=/var/lib/pqbench/driver.sock
+$ pqbench-driver run --store /var/lib/pqbench --walk-period-seconds 86400
+$ export PQB_DRIVER_STORE=/var/lib/pqbench
 $ pqbench list partition-versions catalogs/main/schemas/sales
 $ pqbench get partition-version catalogs/main/schemas/sales/tables/orders/partitions/day%3D1
-$ pqbench-driver status
-$ pqbench-driver stop --store /var/lib/pqbench
+$ pqbench list partition-versions | pqbench summarize partition-versions
+$ pqbench-driver list suggestions catalogs/main/schemas/sales
 ```
 
-One operator setting — `step-timeout` — changes rarely enough to live only in
-`~/.pqbenchrc`; see
+A failed partition keeps its input in `DIR.failed/` and prints the exact
+command that fixes it, for example
+`bash -x /var/lib/pqbench/process-partition.sh DIR DIR.failed/partition.ndjson DIR.failed/sample.ndjson ETAG`.
+Running that by hand populates `DIR` and removes `DIR.failed/`, so the next
+driver run treats it as a no-op. One operator setting — `step-timeout` —
+changes rarely enough to live only in `~/.pqbenchrc`; see
 [Configuration](https://pqbench.github.io/pqbench/reference/configuration/#driver-settings).
-The catalog daemon is independent: the driver's commands talk to it when one is
-running, and local tables need none.
+The catalog daemon is independent: the scripts' commands talk to it when one
+is running, and local tables need none.
 
 ## Documentation
 

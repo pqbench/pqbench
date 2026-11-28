@@ -19,10 +19,11 @@ tidyings; this page covers structure.
   network third-party adapters.
 - `crates/pqbench-cli` — a thin wrapper: argument parsing, the JSON documents,
   and output formatting. No command logic.
-- `crates/pqbench-driver` — the partition-version state driver, a separate
-  process (`pqbench-driver`) with its own socket and store. Its engine holds
-  the map of partition versions and the driver runs the pqbench commands that
-  move them; the CLI reads the map through `PQB_DRIVER_SOCK`.
+- `crates/pqbench-driver` — a stateless runner (`pqbench-driver`) that writes
+  two plain bash scripts into a store and runs them with bounded concurrency:
+  `walk.sh` lists partitions, and `process-partition.sh` processes one. The
+  result directories are the state; the CLI reads them through
+  `PQB_DRIVER_STORE`.
 
 ## Commands
 
@@ -74,39 +75,37 @@ schema, table, file. Each level's `list` module lists that level's resources
 (the parent rides the argument, or parent refs on standard input); `get` reads
 one resource.
 
-## Partition-version states
+## The driver's scripts
 
-`pqbench-driver` moves each `PartitionVersion` through the pipeline one command
-at a time, and a price with nothing left to read stops it there.
+`pqbench-driver run` writes `{store}/walk.sh` and
+`{store}/process-partition.sh`, runs the walk, and runs the processor once per
+partition with `--jobs` at a time. There is no daemon, socket, map, state
+machine, retry, or checkpoint: a version's `_etag` and `_last_processed_time`
+are the state, and the script is the transition.
 
 ```mermaid
-stateDiagram-v2
-    [*] --> Pending
-    Pending --> Pricing: price
-    Pricing --> Priced: priced
-    Priced --> Downloading: download sample
-    Downloading --> Downloaded
-    Downloaded --> Bytemassing
-    Bytemassing --> Bytemassed
-    Bytemassed --> Linting: list suggestions
-    Linting --> Listed
-    Listed --> Verifying: get suggestion
-    Verifying --> UpToDate: verified
-    Pricing --> UpToDate: archived
-    Pricing --> Pending: failed (backoff)
-    Downloading --> Pending: failed (backoff)
-    Bytemassing --> Pending: failed (backoff)
-    Linting --> Pending: failed (backoff)
-    Verifying --> Pending: failed (backoff)
-    Pending --> Failed: six failures (quarantined)
-    Pending --> [*]: purged
-    Failed --> [*]: a new etag is a new version
-    note right of Failed
-        Terminal: a quarantined version is never scheduled
-        again and a restart keeps it that way. The etag's
-        replacement is a new version, which starts at Pending.
-    end note
+flowchart TD
+    A[pqbench-driver run] --> B[store/walk.sh]
+    B --> C[partitions.ndjson.zst]
+    C --> D{_etag matches and<br/>_last_processed_time exists?}
+    D -- yes --> E[instant no-op]
+    D -- no --> F[store/process-partition.sh<br/>DIR PARTITION SAMPLE ETAG]
+    F --> G[DIR.stage.pid]
+    G --> H[get partition-price<br/>list suggestions<br/>download / bytemass / get suggestion]
+    H --> I[write _etag and _last_processed_time]
+    I --> J[atomic mv DIR.stage.pid to DIR]
+    J --> K[results/partition/etag]
+    F -- fails --> L[DIR.failed/partition.ndjson<br/>DIR.failed/sample.ndjson]
+    L --> M[bash -x process-partition.sh ...]
+    M --> F
 ```
+
+A walk that names an etag already done spawns nothing. A changed etag is a new
+directory, and the pruner removes the old one. A failed partition keeps its
+inputs in `{dir}.failed/` and names the exact `bash -x` command that fixes it;
+running that script by hand writes `{dir}` and removes `{dir}.failed/`, so the
+next driver run is a no-op. A step that outlives `step-timeout` kills the
+script's whole process group.
 
 ## Interfaces
 

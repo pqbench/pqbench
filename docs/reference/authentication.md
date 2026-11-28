@@ -247,117 +247,93 @@ externally readable, or filter the refs first.
 
 ### The driver
 
-`pqbench-driver start --store DIR` runs the partition-version state driver as
-its own process, with its own socket (`{DIR}/driver.sock`, or the path
-`PQB_DRIVER_SOCK` names). Its whole state is one map of partition versions
-(`PartitionVersion`, a partition at one etag). The work is plain pqbench
-commands, which pqbench-driver runs as child processes and awaits; the driver
-decides what runs next for a version and what a finished command means for it.
-The catalog daemon is independent: pqbench-driver's commands talk to it when
-one is running, and local tables need none.
+`pqbench-driver run --store DIR` writes two standalone bash scripts into DIR
+and runs them: `walk.sh` lists every partition into `partitions.ndjson.zst`,
+and `process-partition.sh` prices and measures one partition. The runner is
+stateless: it has no daemon, socket, map, state machine, retry, or checkpoint.
+The result directories are the state, and `PQB_DRIVER_STORE` points
+`pqbench list partition-versions`, `get partition-version`, and
+`summarize partition-versions` at them.
 
 - **The walk** runs `list catalogs | list schemas | list tables | get table |
-  list partitions`: every table the endpoint's metastore shows. With
-  `--walk-tables FILE` it runs `list partitions` over the Table records in
-  FILE instead (for local tables). It runs once when pqbench-driver
-  starts, then every `--walk-period-seconds`. A partition at a new etag is a
-  new `PENDING` version, and the etag it replaces leaves the map; so does a
-  listed table's version the walk no longer finds, and when every table was
-  read, the versions of the tables it did not list. Their results are renamed
-  under `DIR/deleted/` and removed from there. A walk where a table failed
-  deletes nothing: only a complete listing can say a version is gone.
-- **Each version** goes through one command at a time, each from the state
-  before it to the state after it: `price` (`get partition-price`),
-  `download` (the partition's sample file into the version's directory),
-  `bytemass` and `lint` (`bytemass --local` and `list suggestions --local` on
-  that copy), then `verify` (`get suggestion --local` on the potential
-  suggestions, while the copy is still there; the three partition rules that
-  need no file — `tombstones`, `small-files`, and `delete-files` — are added to
-  the same record set).
-  The fifteen column rules (`uuid-text`, `base64-text`, `int96-timestamp`,
-  `text-timestamp`, `numeric-text`, `codec-zstd`, `page-size`, `delta-integer`,
-  `int64-narrow`, `decimal-narrow`, `dictionary-unique`, `dictionary-missing`,
-  `delta-text-encoding`, `dictionary-fallback`, `stats-truncated`) each name
-  their change in every engine pqbench knows, so the driver records one
-  suggestion per rule with the `remedies` for spark, pyarrow, parquet-rs, Delta,
-  Iceberg, and DuckDB. One command runs per CPU at once,
-  taking the newest data first and then the largest partition. A version
-  with no live file, or whose sampled files need a restore, is `UP_TO_DATE`
-  after its price. With `--low-network` no file is copied: after
-  its price a version runs `bytemass` on the sample file in place, which reads
-  only the footer, and then verifies from the partition's metadata alone,
-  since it has no column suggestion to measure. A failure puts the version
-  back with the command's error; after two it waits, and after six it is
-  `FAILED` — quarantined, since a record that is permanently bad reads no
-  better on the seventh attempt, and retrying it only re-downloads it every
-  backoff window. A quarantined version is not rescheduled, and a restart keeps
-  it that way: its state, failure count and error are the checkpoint's. A walk
-  that finds a new etag — a partition that was written — makes a new version,
-  and that one is tried.
+  list partitions` into the compressed listing. With `--walk-tables FILE` it
+  runs `list partitions` over the Table records in FILE instead (for local
+  tables). `--walk-period-seconds` skips the walk while
+  `{DIR}/_last_walk_time` is fresh; without it every run walks.
+- **Each partition** runs `process-partition.sh DIR PARTITION_JSON
+  SAMPLE_JSON ETAG` in its own process group: it prices the partition
+  (`get partition-price`), lists its potential suggestions, then downloads the
+  sample file and runs `bytemass` and `get suggestion --local` on that copy.
+  The three partition rules that need no file — `tombstones`, `small-files`,
+  and `delete-files` — are added to the same `suggestions.ndjson`. A version
+  with no live file, or whose files need a restore, stops after its price.
+  With `--low-network` no file is copied: `bytemass` reads the sample file's
+  footer in place, and there is no column lint.
+- **Idempotency.** Before spawning anything, the runner checks the partition's
+  directory: if `_etag` equals the walk's etag and `_last_processed_time`
+  exists, it is an instant no-op. The script checks the same two files, so
+  running it by hand is an instant no-op too.
+- **Concurrency** is `--jobs N` (default: one per CPU). Each step is bounded
+  by `step-timeout`; a step that outlives it kills the script's whole process
+  group, so no child outlives its step.
+- **Pruning.** After processing, the results of partitions the walk no longer
+  lists, and of etags it replaced, are removed. Only a complete walk prunes:
+  a failed walk leaves every result alone.
 
-A command's output lands in `DIR/results/{partition}/{etag}/` through a
-temporary file and is renamed into place when the command succeeds. The map is
-written whole to `DIR/checkpoint.ndjson` every 5 minutes while commands run,
-at once when none do, and on stop. A restart loads it and puts each running
-version back; a crash loses at most the changes since the last checkpoint,
-and the commands redo them.
+A partition's results land in
+`DIR/results/{partition}/{etag}/`: `list-partitions.ndjson`, `price.ndjson`,
+`suggestions.ndjson`, `bytemass.ndjson`, `_etag`, and
+`_last_processed_time`. A failed partition keeps its input in
+`DIR.failed/partition.ndjson` (and `DIR.failed/sample.ndjson` when there is a
+sample), and the driver prints the exact command that fixes it:
 
-`pqbench list partition-versions [PARENT]` prints the map as `PartitionVersion`
-records, named `…/partitions/{partition}/versions/{etag}`: all of them, or those
-under a catalog, schema, table or partition name. It reads the map from
-pqbench-driver over `PQB_DRIVER_SOCK`; with the variable unset it fails with a
-hint to start pqbench-driver. The checkpoint is the same records, and `pqbench
-summarize partition-versions` totals them per catalog, schema and table as
-`PartitionStats` records.
+```console no-run
+$ bash -x DIR/process-partition.sh \
+    DIR/results/…/partitions/day%3D1/ETAG \
+    DIR/results/…/partitions/day%3D1/ETAG.failed/partition.ndjson \
+    DIR/results/…/partitions/day%3D1/ETAG.failed/sample.ndjson ETAG
+```
+
+Running that script by hand populates `DIR` and removes `DIR.failed/`, so the
+next `pqbench-driver run` treats the partition as a no-op. Both scripts read
+`PQB_BIN` (default `pqbench` on `PATH`) and can be run on their own.
+
+`pqbench list partition-versions [PARENT]` prints the store's
+`PartitionVersion` records, named
+`…/partitions/{partition}/versions/{etag}`: all of them, or those under a
+catalog, schema, table or partition name. A version's `last_processed_time` is
+absent until its script finished. `pqbench summarize partition-versions` totals
+them per catalog, schema and table as `PartitionStats` records, including
+`processed_partition_count`.
 
 `pqbench get partition-version NAME` reads one version's stored results: its
 `PartitionPrice`, its lint `Suggestion`s, its column masses from `bytemass`,
 then its listing, one record per line. NAME is a version
 (`…/partitions/{partition}/versions/{etag}`), or a partition for its newest
-live version. A version with no results yet reports its state instead.
-
-`pqbench-driver status [--socket PATH]` prints the map as one JSON object:
-`state_counts` (the versions in each `PartitionVersion.State`),
-`total_versions`, `running_commands` (the worker commands in flight),
-`failing_versions` (versions whose current transition failed and that back off
-before retrying, or that are quarantined), `last_walk_time`, and
-`last_walk_error` when that walk failed. Four counters only ever grow while the
-driver runs: `completed_run_count` (runs that reached their transition's done
-state), `failed_run_count` (runs that ended in an error, timeouts included),
-`timed_out_run_count` (runs whose command was killed at `step-timeout`), and
-`quarantined_version_count` (versions that reached `FAILED`).
+processed version.
 
 `pqbench-driver list suggestions [PARENT]` prints the `Suggestion` records the
-driver measured, one per line, largest saving first, all of them or those under
-a catalog, schema, table or partition name. The driver holds each version's
-records in its map as soon as the version is done, so a listing over a whole
-lake reads the results it has not read yet, not every version's file. Each record is a version's
-potential column suggestion measured against its control, or one of the three
+processed partitions measured, one per line, largest saving first. Each record
+is a column suggestion measured against its control, or one of the three
 partition rules that need no file: `tombstones` (removed files no active file
 holds — Delta's tombstones, and Iceberg's deleted entries and superseded
 snapshots — with the log's own byte count as the saving), `small-files` (many
-small files, with the compaction remedy each engine spells), and `delete-files`
-(Iceberg merge-on-read delete files a scan still applies, with the rewrite that
-merges them into the data). A partition rule's `name` is
-`{partition}/suggestions/{rule}`, its `partition` names the partition, and its
-`column` is empty.
+small files, with the compaction remedy each engine spells), and
+`delete-files` (Iceberg merge-on-read delete files a scan still applies). A
+partition rule's `name` is `{partition}/suggestions/{rule}`, its `partition`
+names the partition, and its `column` is empty.
 
 One setting of the driver's own — `step-timeout` — lives only in the same
 run-control file; see
 [Configuration](configuration.md#driver-settings).
 
-`pqbench-driver stop` sends a stop over the socket. `SIGINT` and `SIGTERM` do
-the same: the driver aborts the runs in flight (their commands are killed with
-them), checkpoints the map, removes its socket, and exits 0.
-
 ```console no-run
-$ pqbench-driver start --store /var/lib/pqbench --walk-period-seconds 86400
-$ export PQB_DRIVER_SOCK=/var/lib/pqbench/driver.sock
+$ pqbench-driver run --store /var/lib/pqbench --walk-period-seconds 86400
+$ export PQB_DRIVER_STORE=/var/lib/pqbench
 $ pqbench list partition-versions catalogs/main/schemas/sales
 $ pqbench get partition-version catalogs/main/schemas/sales/tables/orders/partitions/day%3D1
-$ pqbench-driver status
 $ pqbench-driver list suggestions catalogs/main/schemas/sales
-$ pqbench-driver stop --socket /var/lib/pqbench/driver.sock
+$ bash /var/lib/pqbench/walk.sh
 ```
 
 ## Databricks-governed tables
