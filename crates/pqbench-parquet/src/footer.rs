@@ -592,32 +592,6 @@ fn bytes_text(value: &[u8]) -> Option<String> {
         .then(|| text.to_string())
 }
 
-/// A footer whose page encoding counts mark a dictionary page and its data
-/// pages, for the sharing tests.
-#[cfg(test)]
-use parquet::file::metadata::PageEncodingStats;
-
-#[cfg(test)]
-fn page_stats() -> Vec<PageEncodingStats> {
-    vec![
-        PageEncodingStats {
-            page_type: PageType::DICTIONARY_PAGE,
-            encoding: Encoding::PLAIN,
-            count: 1,
-        },
-        PageEncodingStats {
-            page_type: PageType::DATA_PAGE_V2,
-            encoding: Encoding::RLE_DICTIONARY,
-            count: 2,
-        },
-        PageEncodingStats {
-            page_type: PageType::DATA_PAGE,
-            encoding: Encoding::PLAIN,
-            count: 3,
-        },
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use parquet::basic::{Encoding, LogicalType, Type as PhysicalType};
@@ -628,6 +602,28 @@ mod tests {
     use parquet::schema::types::{SchemaDescriptor, Type};
 
     use super::*;
+
+    /// Page encoding counts that mark the chunk's dictionary page and its data
+    /// pages: one dictionary page, two dictionary data pages, three plain ones.
+    fn page_stats() -> Vec<PageEncodingStats> {
+        vec![
+            PageEncodingStats {
+                page_type: PageType::DICTIONARY_PAGE,
+                encoding: Encoding::PLAIN,
+                count: 1,
+            },
+            PageEncodingStats {
+                page_type: PageType::DATA_PAGE_V2,
+                encoding: Encoding::RLE_DICTIONARY,
+                count: 2,
+            },
+            PageEncodingStats {
+                page_type: PageType::DATA_PAGE,
+                encoding: Encoding::PLAIN,
+                count: 3,
+            },
+        ]
+    }
 
     /// A footer of one `BYTE_ARRAY` chunk with the requested dictionary page
     /// offset, encoding set, and page encoding counts.
@@ -681,6 +677,17 @@ mod tests {
         footer
     }
 
+    /// The one column's mass of a footer built with these dictionary facts.
+    fn column(
+        dictionary_page_offset: Option<i64>,
+        encodings: Vec<Encoding>,
+        pages: Option<Vec<PageEncodingStats>>,
+    ) -> ColumnMass {
+        let footer = dictionary_footer(dictionary_page_offset, encodings, pages);
+        let mass = read_footer_masses(&footer, footer.len() as u64).expect("a readable footer");
+        mass.columns.into_iter().next().expect("one column")
+    }
+
     #[test]
     fn footer_facts_come_from_the_footer_alone() {
         let footer = dictionary_footer(
@@ -708,10 +715,8 @@ mod tests {
     /// A positive offset locates the dictionary page and its size.
     #[test]
     fn a_dictionary_page_offset_bounds_the_dictionary_page() {
-        let footer = dictionary_footer(Some(100), vec![Encoding::PLAIN], None);
-        let mass = read_footer_masses(&footer, footer.len() as u64).expect("a readable footer");
+        let column = column(Some(100), vec![Encoding::PLAIN], None);
 
-        let column = &mass.columns[0];
         assert!(column.dictionary);
         assert_eq!(column.dictionary_bytes, Some(400));
     }
@@ -720,14 +725,12 @@ mod tests {
     /// counts still record them, and a zero offset locates nothing to size.
     #[test]
     fn an_omitted_dictionary_page_offset_with_dictionary_pages_is_a_dictionary_chunk() {
-        let footer = dictionary_footer(
+        let column = column(
             None,
             vec![Encoding::PLAIN, Encoding::RLE_DICTIONARY],
             Some(page_stats()),
         );
-        let mass = read_footer_masses(&footer, footer.len() as u64).expect("a readable footer");
 
-        let column = &mass.columns[0];
         assert!(
             column.dictionary,
             "dictionary data pages mark the chunk, offset or not"
@@ -744,14 +747,12 @@ mod tests {
     /// dictionary-encoded chunk whose page counts are absent.
     #[test]
     fn a_dictionary_encoding_without_an_offset_or_page_counts_is_a_dictionary_chunk() {
-        let footer = dictionary_footer(
+        let column = column(
             None,
             vec![Encoding::PLAIN, Encoding::PLAIN_DICTIONARY],
             None,
         );
-        let mass = read_footer_masses(&footer, footer.len() as u64).expect("a readable footer");
 
-        let column = &mass.columns[0];
         assert!(column.dictionary, "PLAIN_DICTIONARY marks the chunk");
         assert!(column.dictionary_bytes.is_none());
     }
@@ -760,10 +761,7 @@ mod tests {
     /// dictionary chunk: the fallback detection must not invent one.
     #[test]
     fn a_plain_chunk_is_not_a_dictionary_chunk() {
-        let footer = dictionary_footer(None, vec![Encoding::PLAIN], None);
-        let mass = read_footer_masses(&footer, footer.len() as u64).expect("a readable footer");
-
-        assert!(!mass.columns[0].dictionary);
+        assert!(!column(None, vec![Encoding::PLAIN], None).dictionary);
     }
 
     /// A prefetched tail that already holds the whole footer decodes without

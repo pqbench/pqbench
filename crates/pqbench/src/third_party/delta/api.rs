@@ -2,10 +2,10 @@
 //!
 //! [`load`] reads a table's header and files; [`stream_commits`] streams its
 //! commit times and [`stream_files`] the files its commits added. None of them
-//! reads Parquet footers; pipe the record to `bytemass` to measure. All delta-rs
-//! interaction lives in the private `impl` module. Drive the load from a
-//! current-thread runtime: delta-rs then selects its own executor instead of
-//! borrowing the caller's.
+//! reads Parquet footers; pipe the record to `bytemass` to measure. All Delta
+//! kernel interaction lives in the private `impl` module. The load runs on the
+//! caller's runtime: the kernel's own reads run on a blocking thread, and its
+//! engine runs them on the executor it owns.
 //!
 //! The `delta` feature compiles the loader; without it every entry point fails
 //! at runtime and names the feature.

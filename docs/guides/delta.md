@@ -20,11 +20,13 @@ flowchart TD
 ```
 
 `pqb ls files` names the format before it reads anything. `_delta_log` is
-Delta and wins UniForm; Iceberg has its own loader. The Delta module uses
-delta-rs to select a table snapshot and walks its active files.
-It does not measure footers. The only module that names the `object_store` crate
-is `pqbench::third_party::object_store`, which adapts it to the small `ObjectReader`
-interface (`stat` + `read_range`) the rest of the crate uses.
+Delta and wins UniForm; Iceberg has its own loader. The Delta module resolves
+the table's snapshot with the Delta kernel and walks its active files.
+It does not measure footers. `pqbench::third_party::object_store` adapts the
+`object_store` crate to the small `ObjectReader` interface (`stat` +
+`read_range`) the rest of the crate reads through; the Delta loader opens the
+same store, through the kernel's re-export of that crate, so one store serves a
+table's log and the footers behind it.
 
 ## Usage
 
@@ -56,14 +58,14 @@ because a catalog has nothing to vend for a path:
 ## Backends
 
 S3 support is compiled behind the `aws` feature inside
-`pqbench::third_party::object_store` (the only module that names the
-`object_store` crate). A URI whose backend is
+`pqbench::third_party::object_store`. A URI whose backend is
 not compiled in fails at runtime with a message naming the missing feature.
 Adding another scheme is one arm in the factory plus one feature. The `delta`
 feature flag gates the loader; `third_party/delta/impl` is the only code that
-names the `deltalake` crate and is plain async. `pqb ls files`
-drives a load on a current-thread runtime, so delta-rs selects its own executor
-instead of borrowing the caller's.
+names the `delta_kernel` crates. The kernel's reads are synchronous, so a load
+runs them on a blocking thread, and the kernel's own engine runs its I/O on the
+executor it owns. A table on S3 hands the engine the bucket's shared store, so
+one client serves the table and every other read of the same bucket.
 
 ## Document
 
@@ -91,15 +93,18 @@ the output buffer fills, so a slow consumer still slows the producer — per
 buffer rather than per row, since a row's own write is a copy.
 
 A metadata-only caller asks for the header with `LoadRequest::without_files()`:
-the read resolves a plain delta-rs snapshot, which reads the log's actions but
-never replays its files, so the load reports the snapshot version, schema,
-partition columns, and properties at O(1) in files. `pqb get table` is that
-caller.
+the read resolves the kernel's snapshot without replaying its files, so the load
+reports the snapshot version, schema, partition columns, and properties at O(1)
+in files. `pqb get table` is that caller.
 
-Resolving a snapshot's *active files* uses delta-rs's lazy kernel snapshot and
-its file view stream: the checkpoint and the commits after it are decoded a row
-group at a time, and each file is written before the next is read, so memory is
-one batch plus one file however large the table. `--last`/`--partition` test the
+Resolving a snapshot's *active files* reads the log segment's `add` and `remove`
+actions — the checkpoint's and the commits' — newest first, and replays them into
+the live set: the checkpoint and the commits after it are decoded a row group at
+a time, and each file is written before the next batch is read, so memory is one
+batch plus one file however large the table. Reading the raw actions rather than
+the kernel's scan is also what keeps a stored statistics blob from failing a
+read: a payload the reader cannot parse costs that file its statistics, not the
+table. `--last`/`--partition` test the
 file's own logged time as it arrives. Memory also includes the largest
 individual commit;
 human table output buffers rows to align columns. The commit reads take their
@@ -125,5 +130,6 @@ loader ([Iceberg tables](iceberg.md)).
 
 ## Dependencies
 
-Delta resolution delegates to delta-rs 1.1.1, which requires Rust 1.94.1 or
-newer. Delta dependencies are only built when the `delta` feature is enabled.
+Delta resolution delegates to the Delta kernel (`delta_kernel` 0.30) and its
+default engine. Delta dependencies are only built when the `delta` feature is
+enabled.

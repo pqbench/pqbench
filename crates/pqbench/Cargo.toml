@@ -20,9 +20,16 @@ default = []
 # S3 object reads. Without it, `s3://` fails at runtime, not at compile time.
 # reqwest signs a HEAD to read `x-amz-storage-class`, which object_store drops.
 aws = ["dep:object_store", "object_store/aws", "dep:async-trait"]
-# Delta snapshot resolution requires Rust 1.94.1 or newer.
-delta = ["dep:deltalake", "dep:delta_kernel", "dep:percent-encoding", "dep:futures", "dep:tokio"]
-delta-s3 = ["delta", "deltalake/s3", "aws"]
+# Delta snapshot resolution: the kernel's log segment and the engine over it.
+delta = [
+    "dep:delta_kernel",
+    "dep:delta_kernel_default_engine",
+    "dep:object_store",
+    "dep:percent-encoding",
+    "dep:futures",
+    "dep:tokio",
+]
+delta-s3 = ["delta", "aws"]
 # Iceberg snapshot planning reads metadata JSON and Avro manifests.
 iceberg = ["dep:apache-avro"]
 iceberg-s3 = ["iceberg", "aws"]
@@ -47,19 +54,27 @@ serde_json = { version = "1.0.151", features = ["raw_value"] }
 # `parquet` already builds, not a second parser.
 base64 = { workspace = true }
 chrono = { workspace = true }
-deltalake = { version = "1.0", default-features = false, features = ["rustls"], optional = true }
-# The kernel delta-rs is built on, with the same version and features, so it
-# adds no build: its log segment reads the snapshot's `remove` actions, which
-# delta-rs exposes without their partition values.
-delta_kernel = { package = "buoyant_kernel", version = "=0.28.1", features = ["arrow-59", "internal-api"], optional = true }
+# The Delta kernel, and its default engine over the same `object_store` version
+# this crate reads S3 with, so a store crosses the boundary without an adapter.
+# `internal-api` exposes the log segment the file streams replay; `arrow-59`
+# matches `parquet` 59.
+delta_kernel = { version = "0.30.1", default-features = false, features = [
+    "arrow-59",
+    "default-engine-base",
+    "internal-api",
+], optional = true }
+delta_kernel_default_engine = { version = "0.30.1", default-features = false, features = [
+    "arrow-59",
+    "rustls",
+], optional = true }
 percent-encoding = { version = "2", optional = true }
 # The kernel reads on a blocking thread and hands batches over a channel.
 tokio = { version = "1", features = ["rt", "sync"], optional = true }
 futures = { version = "0.3", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 url = "2"
-# Must match delta-rs's ObjectStore trait version: stores cross that internal
-# boundary. Keep the pin until delta-rs upgrades its dependency.
+# Must match the kernel's ObjectStore trait version: stores cross that boundary.
+# Keep the pin until the kernel upgrades its dependency.
 object_store = { version = "=0.13.2", optional = true }
 apache-avro = { version = "0.17", optional = true }
 

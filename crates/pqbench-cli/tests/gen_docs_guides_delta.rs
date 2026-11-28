@@ -8,15 +8,15 @@ use crate::support;
 #[rustfmt::skip]
 #[test]
 fn usage() {
-    // usage, from line 34
-    support::run("cat docker/e2e-lakehouse/table.ndjson | pqb ls files | pqb fmt", 35, Some(&["path                                                                 size_bytes", "-------------------------------------------------------------------  ----------", "part-00000-5eef9a52-f717-4d78-8e62-d7a2a05c707b-c000.snappy.parquet         796"]));
+    // usage, from line 36
+    support::run("cat docker/e2e-lakehouse/table.ndjson | pqb ls files | pqb fmt", 37, Some(&["path                                                                 size_bytes", "-------------------------------------------------------------------  ----------", "part-00000-5eef9a52-f717-4d78-8e62-d7a2a05c707b-c000.snappy.parquet         796"]));
 }
 
 #[cfg(feature = "delta")]
 #[rustfmt::skip]
 #[test]
 fn document() {
-    // document, from line 77
-    support::run("cat docker/e2e-lakehouse/table.ndjson | pqb ls files > /tmp/partition.ndjson", 78, None);
-    support::run("pqb bytemass < /tmp/partition.ndjson | pqb fmt", 79, Some(&["column  type        codec   encoding  bytes  dict bytes  bytes/row  values", "------  ----------  ------  --------  -----  ----------  ---------  ------", "id      INT64       SNAPPY  dict         66          37      22.00       3", "label   BYTE_ARRAY  SNAPPY  dict         72          43      24.00       3"]));
+    // document, from line 79
+    support::run("cat docker/e2e-lakehouse/table.ndjson | pqb ls files > /tmp/partition.ndjson", 80, None);
+    support::run("pqb bytemass < /tmp/partition.ndjson | pqb fmt", 81, Some(&["column  type        codec   encoding  bytes  dict bytes  bytes/row  values", "------  ----------  ------  --------  -----  ----------  ---------  ------", "id      INT64       SNAPPY  dict         66          37      22.00       3", "label   BYTE_ARRAY  SNAPPY  dict         72          43      24.00       3"]));
 }

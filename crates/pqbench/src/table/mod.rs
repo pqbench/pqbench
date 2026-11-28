@@ -10,9 +10,8 @@
 //! JSON and Avro manifests. Measurement is a later step: pipe the record to
 //! `bytemass`.
 //!
-//! Enable the `delta` feature to load Delta logs. That feature requires Rust
-//! 1.94.1 or newer because of the Delta snapshot dependencies. Iceberg needs
-//! `iceberg` (`iceberg-s3` for S3).
+//! Enable the `delta` feature to load Delta logs; Iceberg needs `iceberg`
+//! (`iceberg-s3` for S3).
 
 pub mod get;
 pub mod list;
@@ -61,13 +60,6 @@ pub enum Error {
     Storage(Box<dyn std::error::Error + Send + Sync>),
     /// The snapshot could not be resolved by the format's own loader.
     Snapshot(Box<dyn std::error::Error + Send + Sync>),
-    /// A partition total exceeded `u64`.
-    Overflow {
-        /// The file whose partition total overflowed.
-        file: String,
-        /// Which total overflowed (`"byte"`, `"record"`).
-        kind: &'static str,
-    },
 }
 
 impl std::fmt::Display for Error {
@@ -85,9 +77,6 @@ impl std::fmt::Display for Error {
             Error::Avro(_) => write!(f, "an Avro manifest could not be read"),
             Error::Storage(_) => write!(f, "object storage failed"),
             Error::Snapshot(_) => write!(f, "the snapshot could not be resolved"),
-            Error::Overflow { file, kind } => {
-                write!(f, "partition {kind} total overflowed for {file}")
-            }
         }
     }
 }
@@ -101,10 +90,7 @@ impl std::error::Error for Error {
             Error::Avro(error) => Some(error),
             Error::Storage(error) => Some(error.as_ref()),
             Error::Snapshot(error) => Some(error.as_ref()),
-            Error::Missing(_)
-            | Error::Unrecognized(_)
-            | Error::Invalid(_)
-            | Error::Overflow { .. } => None,
+            Error::Missing(_) | Error::Unrecognized(_) | Error::Invalid(_) => None,
         }
     }
 }
@@ -145,25 +131,6 @@ pub(crate) enum SnapshotFile {
 
 pub(crate) type SnapshotStream<'a> = BoxStream<'a, Result<SnapshotFile, Error>>;
 
-/// Byte mass of one partition, summed from the active files' log statistics.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[non_exhaustive]
-pub struct PartitionMass {
-    /// Partition column values. Empty for an unpartitioned table.
-    pub values: BTreeMap<String, Option<String>>,
-    /// Active files in this partition.
-    pub file_count: usize,
-    /// Sum of log file sizes, in bytes.
-    pub size: u64,
-    /// Sum of `numRecords` when every file in the partition has statistics.
-    // aipnaming: allow(aip-141/count-suffix)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub num_records: Option<u64>,
-    /// [`Self::size`] divided by [`Self::num_records`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bytes_per_row: Option<f64>,
-}
-
 /// A table's record: format, log, and the files the snapshot names.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -202,10 +169,6 @@ pub struct TableInfo {
     /// Active data files after replaying the log to `snapshot_version`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<v1::TableFile>,
-    /// Per-partition totals from Delta add statistics. Empty for Iceberg and
-    /// for a Delta snapshot with no active files.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub partitions: Vec<PartitionMass>,
 }
 
 impl TableInfo {
@@ -232,7 +195,6 @@ impl TableInfo {
             iceberg_properties: BTreeMap::new(),
             log,
             files,
-            partitions: Vec::new(),
         }
     }
 }
@@ -263,9 +225,21 @@ impl TableInfo {
                 .collect(),
             properties,
             file_count: non_empty_len(&self.files),
-            partition_count: non_empty_len(&self.partitions),
+            partition_count: self.partition_count(),
             ..v1::Table::default()
         }
+    }
+
+    /// The distinct partitions the active files name; `None` when the record
+    /// names no files. A file without partition values is the one partition of
+    /// an unpartitioned table.
+    fn partition_count(&self) -> Option<u64> {
+        let partitions: BTreeSet<_> = self
+            .files
+            .iter()
+            .map(|file| &file.partition_values)
+            .collect();
+        (!partitions.is_empty()).then_some(partitions.len() as u64)
     }
 }
 

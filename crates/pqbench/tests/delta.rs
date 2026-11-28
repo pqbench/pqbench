@@ -310,15 +310,6 @@ async fn load_selects_a_snapshot_and_bytemass_weights_columns() {
         Some(added.size_bytes.unwrap_or(0) as f64 / stats.record_count as f64)
     );
     assert_eq!(added.partition_values["part"].as_deref(), Some("a"));
-    let part_a = latest
-        .partitions
-        .iter()
-        .find(|partition| partition.values.get("part").map(Option::as_deref) == Some(Some("a")))
-        .unwrap();
-    assert_eq!(part_a.file_count, 1);
-    assert_eq!(part_a.num_records, Some(9));
-    assert_eq!(part_a.bytes_per_row, stats.bytes_per_row);
-    assert_eq!(Some(part_a.size), added.size_bytes);
 
     let mut measured_bytes = 0;
     let mut measured_uncompressed = 0;
@@ -556,6 +547,46 @@ async fn load_lists_files_that_carry_deletion_vectors() {
         .any(|file| file.path == "part=a/added.parquet"));
 }
 
+/// A deletion-vector update removes one path and re-adds it under a new
+/// vector in the same commit: the path stays active, and the snapshot names it
+/// once rather than once per vector.
+#[tokio::test]
+async fn load_names_a_file_once_after_a_deletion_vector_update() {
+    let fixture = Fixture::new();
+    let mut tombstone = remove("part=a/added.parquet");
+    tombstone["remove"]["deletionVector"] = json!({
+        "storageType": "u",
+        "pathOrInlineDv": "old-vector",
+        "offset": 0,
+        "sizeInBytes": 1,
+        "cardinality": 1
+    });
+    let mut re_added = fixture.add("part=a/added.parquet", "a", 9);
+    re_added["add"]["deletionVector"] = json!({
+        "storageType": "u",
+        "pathOrInlineDv": "new-vector",
+        "offset": 0,
+        "sizeInBytes": 1,
+        "cardinality": 1
+    });
+    fixture.commit(2, &[tombstone, re_added]);
+
+    let info = table::load(
+        common::lake(),
+        &load_request(fixture.path().to_string_lossy(), None),
+    )
+    .await
+    .unwrap();
+    let updated: Vec<_> = info
+        .files
+        .iter()
+        .filter(|file| file.path == "part=a/added.parquet")
+        .collect();
+    assert_eq!(updated.len(), 1, "{:#?}", info.files);
+    // The re-added row won: it is the one that carries the files' statistics.
+    assert_eq!(updated[0].stats.as_ref().unwrap().record_count, 9);
+}
+
 #[tokio::test]
 async fn load_rejects_external_data_paths() {
     let fixture = Fixture::new();
@@ -579,8 +610,10 @@ async fn load_rejects_external_data_paths() {
     assert!(error.contains("only relative data paths"), "{error}");
 }
 
+/// A file the log records no statistics for leaves its partition's record count
+/// unknown, while a partition whose files all record one still totals.
 #[tokio::test]
-async fn load_omits_partition_row_counts_when_a_file_has_no_stats() {
+async fn partition_record_counts_omit_a_partition_whose_file_has_no_stats() {
     let fixture = Fixture::new();
     fixture.commit(
         2,
@@ -592,27 +625,37 @@ async fn load_omits_partition_row_counts_when_a_file_has_no_stats() {
             "dataChange": true
         }})],
     );
-    let info = table::load(
-        common::lake(),
-        &load_request(fixture.path().to_string_lossy(), None),
-    )
-    .await
-    .unwrap();
-    let part_b = info
-        .partitions
+    let table = pqbench::v1::Table {
+        name: pqbench::v1::name::local_table(&fixture.path().to_string_lossy()),
+        uri: Some(fixture.path().to_string_lossy().to_string()),
+        partition_columns: vec!["part".to_string()],
+        ..Default::default()
+    };
+    let partitions = pqbench::partition::list::list(common::lake(), &table)
+        .await
+        .unwrap();
+    let part_b = partitions
         .iter()
-        .find(|partition| partition.values.get("part").map(Option::as_deref) == Some(Some("b")))
+        .find(|partition| partition.partition_values.get("part") == Some(&Some("b".to_string())))
         .unwrap();
     assert_eq!(part_b.file_count, 2);
-    assert!(part_b.num_records.is_none());
-    assert!(part_b.bytes_per_row.is_none());
-    assert!(part_b.size > 10);
-    let part_a = info
-        .partitions
+    assert!(part_b.record_count.is_none());
+    assert!(part_b.size_bytes > 10);
+    let part_a = partitions
         .iter()
-        .find(|partition| partition.values.get("part").map(Option::as_deref) == Some(Some("a")))
+        .find(|partition| partition.partition_values.get("part") == Some(&Some("a".to_string())))
         .unwrap();
-    assert_eq!(part_a.num_records, Some(9));
+    assert_eq!(part_a.record_count, Some(9));
+
+    // The fixture's tombstone records no partition values, so it is the
+    // unpartitioned partition, billed at the size its action declares.
+    let unpartitioned = partitions
+        .iter()
+        .find(|partition| partition.name.ends_with("/partitions/unpartitioned"))
+        .expect("the removed file's own partition");
+    assert_eq!(unpartitioned.removed_file_count, Some(1));
+    assert_eq!(unpartitioned.removed_size_bytes, Some(100));
+    assert_eq!(unpartitioned.file_count, 0);
 }
 
 #[tokio::test]

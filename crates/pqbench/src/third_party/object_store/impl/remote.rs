@@ -218,8 +218,8 @@ impl Stores {
     }
 
     /// The bucket-rooted store for `url`, on the one shared client, for a caller
-    /// that opens the store itself: the Delta path hands it to delta-rs instead
-    /// of letting delta-rs build a native-roots client per table.
+    /// that opens the store itself: the Delta path hands it to the kernel's
+    /// engine instead of letting the engine build its own client per table.
     pub(crate) fn root_store(
         &self,
         url: &Url,
