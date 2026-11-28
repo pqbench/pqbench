@@ -5,8 +5,9 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use pqbench::third_party::parquet::api::{write_parquet, Kind, TypedColumn, Value, WriteOptions};
 use serde_json::Value as Json;
+
+use crate::fixture::{write_parquet, Kind, TypedColumn, Value, WriteOptions};
 
 fn uuid(value: u64) -> String {
     let high = mix(value);
@@ -50,21 +51,14 @@ fn temporary(name: &str) -> PathBuf {
 /// with the dictionary and statistics settings a test needs.
 fn options(dictionary: bool) -> WriteOptions {
     WriteOptions {
-        compression: "zstd".into(),
-        level: Some(3),
         dictionary,
-        dictionary_bytes: None,
-        encoding: None,
-        page_size: None,
-        stats_truncate_length: None,
-        sorting_columns: Vec::new(),
-        row_group_size: 0,
+        ..WriteOptions::default()
     }
 }
 
 /// Write one `id` column of `rows` and return the file's path.
 fn write_column(path: &Path, column: TypedColumn, rows: &[Vec<Value>], options: WriteOptions) {
-    let bytes = write_parquet(&[column], rows, &options).expect("write fixture");
+    let bytes = write_parquet(&[column], rows, &options);
     std::fs::write(path, bytes).expect("write fixture file");
 }
 

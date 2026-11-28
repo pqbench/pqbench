@@ -1,7 +1,9 @@
 #!/bin/sh
-# Enforce the third-party isolation rule, which holds for every wrapper in the
-# workspace: `crates/pqbench/src/third_party` (the network half) and
-# `crates/pqbench-parquet/src/third_party` (the local half) alike.
+# Enforce the third-party isolation rule for the network wrappers in
+# `crates/pqbench/src/third_party`. `crates/pqbench-parquet` depends on
+# `parquet` and its codecs directly, with no feature flag, so it has no wrapper
+# directory; the rule still scans every `crates/*/src/` file, so a feature flag
+# cannot leak into it or anywhere else outside a wrapper's impl.
 #
 # Feature flags live in exactly one place: the `impl` of a third_party wrapper.
 #   third_party/<crate>/api.rs   the isolated surface. No `#[cfg(feature = ...)]`
@@ -59,15 +61,13 @@ command -v grep >/dev/null 2>&1 || {
     exit 1
 }
 
-# Both wrapper homes must exist: a crate that quietly loses (or stops being
-# scanned for) its third_party directory would otherwise pass the check with
-# every api.rs gone.
-for crate in pqbench pqbench-parquet; do
-    [ -d "$root/crates/$crate/src/third_party" ] || {
-        echo "FAIL: no third_party directory under $root/crates/$crate/src" >&2
-        exit 1
-    }
-done
+# The network wrapper home must exist: a crate that quietly loses (or stops
+# being scanned for) its third_party directory would otherwise pass the check
+# with every api.rs gone. Everything under `crates/*/src/` is still scanned.
+[ -d "$root/crates/pqbench/src/third_party" ] || {
+    echo "FAIL: no third_party directory under $root/crates/pqbench/src" >&2
+    exit 1
+}
 
 # The feature-cfg lines of one file, as `line:col:text`.
 #

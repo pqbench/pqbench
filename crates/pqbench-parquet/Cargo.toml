@@ -9,7 +9,7 @@ repository.workspace = true
 description = "Local Parquet analysis for pqbench: footer masses, page compression, lint rules, column profiles."
 
 [dependencies]
-# The codecs the wrappers in `third_party` are built on. `snappy_src` compiles
+# The codecs `codecs.rs` compresses and decompresses with. `snappy_src` compiles
 # snappy.cc; see `.cargo/config.toml` for the flags.
 snappy_src = "0.2.5"
 zstd = "0.13"

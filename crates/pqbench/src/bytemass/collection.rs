@@ -3,7 +3,8 @@
 
 use std::path::Path;
 
-use crate::third_party::parquet::api::read_file_masses;
+use pqbench_parquet::bytemass::{read_file_masses, FileMass};
+
 use crate::v1;
 use crate::Lake;
 
@@ -55,7 +56,7 @@ fn measured(
     name: &str,
     size_bytes: u64,
     storage_class: Option<String>,
-    mass: crate::third_party::parquet::api::FileMass,
+    mass: FileMass,
 ) -> Result<MeasuredFile, Error> {
     pqbench_parquet::bytemass::from_file_mass(name, size_bytes, storage_class, mass)
 }

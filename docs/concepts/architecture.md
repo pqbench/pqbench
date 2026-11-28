@@ -48,8 +48,7 @@ crates/pqbench/src/
 
 crates/pqbench-parquet/src/
   lint/, compression/, profile.rs, codecs.rs, mass.rs, diff.rs
-  third_party/
-    <codec>/{api.rs, impl.rs, mod.rs}
+  footer.rs, pages.rs, bytemass/
 ```
 
 - `api.rs` — the command's public entry point and the few helpers a caller
@@ -125,6 +124,9 @@ stateDiagram-v2
 - One folder per third-party crate: `api.rs` is the isolated surface; `impl.rs`
   and its `impl/` submodules are the only code that names the crate. Feature
   flags live only under `impl`, enforced by `scripts/check_isolation.sh`.
+- Only `crates/pqbench` — the network half — has such folders. The local
+  Parquet crate depends on `parquet` and its codecs directly, with no feature
+  flag to isolate.
 - An adapter wraps a third-party crate and nothing else: no domain types, no
   other modules of the crate.
 - Protocol code we speak ourselves is not third-party code, even when it runs

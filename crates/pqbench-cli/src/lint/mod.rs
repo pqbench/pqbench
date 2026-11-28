@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 use futures_util::stream::{self, StreamExt};
+use futures_util::TryStreamExt;
 use pqbench::v1;
 
 use crate::parse;
-use crate::source::{drive, flat_map, map, Records};
+use crate::source::{drive, flat_map, Records};
 use crate::table_file;
 use crate::CliError;
 
@@ -85,19 +86,78 @@ fn path_record(path: &Path) -> Result<v1::TableFile, CliError> {
 
 /// Measure each potential suggestion and emit the same record enriched with
 /// the control's verdict.
+///
+/// A pipe carries many candidates for one file. Consecutive candidates that
+/// resolve to the same path are verified together, so the file is opened and
+/// its sample decoded once per path rather than once per candidate.
 pub(crate) async fn verify(args: &VerifyArgs) -> Result<(), CliError> {
     let parents = parse::parents::<v1::Suggestion>(GET_COMMAND).await?;
-    let local = args.local.as_deref();
-    // One suggestion at a time: measuring re-encodes the sample, which is
-    // CPU-bound, so overlap buys nothing.
-    let records = map(parents, 1, move |candidate: v1::Suggestion| async move {
-        let (service, locator, _, _) = v1::Suggestion::parse_name(&candidate.name)
-            .ok_or_else(|| format!("not a suggestion name: {}", candidate.name))?;
-        let blob = v1::name::blob(&service, &locator);
-        let path = read_path(&blob, local)?;
-        Ok::<_, CliError>(pqbench::lint::verify(&path, &candidate)?)
+    let local = args.local.clone();
+    let pending: Option<Result<v1::Suggestion, CliError>> = None;
+    let batches = stream::try_unfold((parents, pending), move |(mut parents, mut pending)| {
+        let local = local.clone();
+        async move {
+            let first: v1::Suggestion = match pending.take() {
+                Some(record) => record,
+                None => match parents.next().await {
+                    Some(record) => record,
+                    None => return Ok::<_, CliError>(None),
+                },
+            }?;
+            let path = candidate_path(&first, local.as_deref())?;
+            let mut batch = vec![first];
+            loop {
+                let next = match parents.next().await {
+                    Some(record) => record,
+                    None => break,
+                };
+                let candidate = match next {
+                    Ok(candidate) => candidate,
+                    Err(error) => {
+                        pending = Some(Err(error));
+                        break;
+                    }
+                };
+                match candidate_path(&candidate, local.as_deref()) {
+                    Ok(next_path) if next_path == path => batch.push(candidate),
+                    Ok(_) => {
+                        pending = Some(Ok(candidate));
+                        break;
+                    }
+                    Err(error) => {
+                        pending = Some(Err(error));
+                        break;
+                    }
+                }
+            }
+            Ok::<_, CliError>(Some(((path, batch), (parents, pending))))
+        }
     });
+    let records = batches
+        .map(
+            |batch: Result<(PathBuf, Vec<v1::Suggestion>), CliError>| async move {
+                let (path, batch) = batch?;
+                let reference = batch
+                    .first()
+                    .map(|candidate| candidate.name.clone())
+                    .unwrap_or_default();
+                let verified = pqbench::lint::verify_all(&path, &batch)
+                    .map_err(|cause| crate::error::context(&reference, cause))?;
+                Ok::<_, CliError>(stream::iter(verified.into_iter().map(Ok)))
+            },
+        )
+        .buffered(1)
+        .try_flatten()
+        .boxed_local();
     drive(records).await
+}
+
+/// The path a suggestion's file is read from.
+fn candidate_path(candidate: &v1::Suggestion, local: Option<&Path>) -> Result<PathBuf, CliError> {
+    let (service, locator, _, _) = v1::Suggestion::parse_name(&candidate.name)
+        .ok_or_else(|| format!("not a suggestion name: {}", candidate.name))?;
+    let blob = v1::name::blob(&service, &locator);
+    read_path(&blob, local)
 }
 
 /// The path a blob's data is read from: the local copy when the caller has

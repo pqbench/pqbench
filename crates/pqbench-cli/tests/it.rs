@@ -11,6 +11,9 @@
 
 mod common;
 
+#[path = "fixture.rs"]
+mod fixture;
+
 #[path = "gen_support.rs"]
 mod support;
 

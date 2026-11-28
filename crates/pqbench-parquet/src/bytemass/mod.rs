@@ -12,12 +12,13 @@
 
 mod collection;
 
+pub use crate::footer::{
+    read_file_masses, read_footer_masses, ColumnMass, FileMass, FooterDecoder, FooterStep,
+};
 pub use collection::from_file_mass;
 pub(crate) use collection::measure_footer;
 
 use std::fmt;
-
-use crate::third_party::parquet::api;
 
 /// One measured blob: its storage facts and one record per leaf column.
 #[derive(Debug, Clone)]
@@ -40,8 +41,8 @@ pub enum Error {
     /// layer returned; a caller that needs the store's own error type downcasts
     /// it, and the local paths never construct this variant.
     Storage(Box<dyn std::error::Error + Send + Sync>),
-    /// The parquet layer failed.
-    Parquet(api::Error),
+    /// The parquet footer layer failed.
+    Parquet(crate::footer::Error),
 }
 
 impl fmt::Display for Error {
@@ -65,8 +66,8 @@ impl std::error::Error for Error {
     }
 }
 
-impl From<api::Error> for Error {
-    fn from(error: api::Error) -> Self {
+impl From<crate::footer::Error> for Error {
+    fn from(error: crate::footer::Error) -> Self {
         Error::Parquet(error)
     }
 }

@@ -7,9 +7,9 @@
 use std::path::PathBuf;
 
 use crate::bench::{self, Error};
+use crate::pages::parse_pages;
 use crate::report;
 use crate::stats;
-use crate::third_party::parquet::api::parse_pages;
 
 /// Arguments for the `compression` command.
 #[derive(Debug, Clone)]

@@ -3,12 +3,9 @@
 //! Each wrapper splits into `api` (the isolated surface pqbench uses) and
 //! `impl` (the only file that names the third-party crate).
 //!
-//! The local-file wrappers (`parquet`, `snappy`, `zstd`, `lz4`, `flate2`) live
-//! in `pqbench-parquet` and are re-exported here, so `pqbench::third_party::…`
-//! names one wrapper either way. What stays is what only the network paths
-//! need.
-
-pub use pqbench_parquet::third_party::{flate2, lz4, parquet, snappy, zstd};
+//! What lives here is what only the network paths need. The local Parquet work
+//! (the `parquet` crate and the codecs it reads) is not wrapped: it sits behind
+//! `pqbench-parquet`'s own modules, with no feature flag to isolate.
 
 pub mod avro;
 pub mod delta;

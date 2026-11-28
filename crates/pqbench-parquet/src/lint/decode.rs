@@ -10,9 +10,9 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use parquet::basic::{Encoding, PageType};
-use parquet::column::reader::{ColumnReader, ColumnReaderImpl};
-use parquet::data_type::{ByteArray, DataType, FixedLenByteArrayType};
+use parquet::basic::Encoding;
+use parquet::column::reader::ColumnReader;
+use parquet::data_type::{ByteArray, FixedLenByteArrayType};
 use parquet::file::metadata::{
     ColumnChunkMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader,
 };
@@ -20,7 +20,8 @@ use parquet::file::reader::{FileReader, RowGroupReader, SerializedFileReader};
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::ColumnDescriptor;
 
-use crate::third_party::parquet::api::Error as ParquetError;
+use crate::column::read_cells;
+use crate::footer::{chunk_dictionary, read_options, ChunkDictionary, Error as ParquetError};
 
 use super::{ColumnValues, Error};
 
@@ -35,30 +36,47 @@ pub(super) struct Coverage {
     pub(super) row_group_count: u64,
 }
 
-/// What a column chunk's footer records about its dictionary encoding.
-#[derive(Clone, Copy, Default)]
-pub(super) struct ChunkDictionary {
-    /// The chunk is dictionary-encoded: a dictionary page offset, dictionary
-    /// data pages, or a dictionary encoding in the chunk's encoding set.
-    pub(super) present: bool,
-    /// Bytes from the dictionary page offset to the first data page.
-    pub(super) page_size: Option<usize>,
-    /// The chunk's data pages include PLAIN beside a dictionary encoding, so
-    /// its writer fell back to PLAIN. `None` when the footer records no page
-    /// encoding stats: the page headers then have to say.
-    pub(super) fell_back: Option<bool>,
+/// The decoded cells of one chunk, in the leaf's physical shape.
+#[derive(Default)]
+pub(super) enum DecodedCells {
+    /// A leaf no rule re-encodes, or a repeated leaf whose values are nested.
+    #[default]
+    None,
+    Bytes(Vec<Option<ByteArray>>),
+    Int32(Vec<Option<i32>>),
+    Int64(Vec<Option<i64>>),
+    Float(Vec<Option<f32>>),
+    Double(Vec<Option<f64>>),
+}
+
+impl DecodedCells {
+    /// The cells in the shape the rules read.
+    fn values(&self) -> ColumnValues<'_> {
+        match self {
+            Self::None => ColumnValues::None,
+            Self::Bytes(cells) => ColumnValues::ByteArray(cells),
+            Self::Int32(cells) => ColumnValues::Int32(cells),
+            Self::Int64(cells) => ColumnValues::Int64(cells),
+            Self::Float(cells) => ColumnValues::Float(cells),
+            Self::Double(cells) => ColumnValues::Double(cells),
+        }
+    }
+
+    /// The non-null values the decoded cells hold.
+    fn non_null(&self) -> Option<u64> {
+        match self.values() {
+            ColumnValues::None => None,
+            values => Some(values.non_null() as u64),
+        }
+    }
 }
 
 /// One requested column's representative row group chunk.
 #[derive(Default)]
 pub(super) struct DecodedColumn {
-    /// One cell per row of the group; `None` where the column is null. Only the
-    /// vector of the leaf's physical type is filled.
-    pub(super) bytes: Vec<Option<ByteArray>>,
-    pub(super) int32_values: Vec<Option<i32>>,
-    pub(super) int64_values: Vec<Option<i64>>,
-    pub(super) float_values: Vec<Option<f32>>,
-    pub(super) double_values: Vec<Option<f64>>,
+    /// One cell per row of the group, in the leaf's physical shape.
+    // aipnaming: allow(aip-140/plural)
+    pub(super) cells: DecodedCells,
     /// Non-null values in the chunk, exact when the cells were decoded and
     /// from the footer statistics otherwise.
     pub(super) non_null_value_count: u64,
@@ -76,29 +94,9 @@ pub(super) struct DecodedColumn {
 }
 
 impl DecodedColumn {
-    /// The one decoded vector, in the leaf's physical shape.
+    /// The decoded cells, in the leaf's physical shape.
     pub(super) fn values(&self) -> ColumnValues<'_> {
-        if !self.bytes.is_empty() {
-            ColumnValues::ByteArray(&self.bytes)
-        } else if !self.int32_values.is_empty() {
-            ColumnValues::Int32(&self.int32_values)
-        } else if !self.int64_values.is_empty() {
-            ColumnValues::Int64(&self.int64_values)
-        } else if !self.float_values.is_empty() {
-            ColumnValues::Float(&self.float_values)
-        } else if !self.double_values.is_empty() {
-            ColumnValues::Double(&self.double_values)
-        } else {
-            ColumnValues::None
-        }
-    }
-
-    /// The non-null values the decoded cells hold.
-    fn decoded_non_null(&self) -> Option<u64> {
-        match self.values() {
-            ColumnValues::None => None,
-            values => Some(values.non_null() as u64),
-        }
+        self.cells.values()
     }
 }
 
@@ -120,7 +118,7 @@ pub(super) struct DecodedLeaves {
 /// need only the chunk's bytes. Unselected columns are never read.
 pub(super) fn decode_leaves(path: &Path, leaves: &[String]) -> Result<DecodedLeaves, Error> {
     let file = std::fs::File::open(path).map_err(ParquetError::Io)?;
-    let reader = SerializedFileReader::new(file)?;
+    let reader = SerializedFileReader::new_with_options(file, read_options())?;
     let metadata = reader.metadata();
     let schema = metadata.file_metadata().schema_descr();
     let leaf_index: HashMap<String, usize> = schema
@@ -154,7 +152,8 @@ pub(super) fn decode_leaves(path: &Path, leaves: &[String]) -> Result<DecodedLea
             DecodedColumn::default()
         };
         column.non_null_value_count = column
-            .decoded_non_null()
+            .cells
+            .non_null()
             .unwrap_or_else(|| chunk_non_null(meta));
         column.compressed_bytes = u64::try_from(meta.compressed_size()).unwrap_or(0);
         column.dictionary = chunk_dictionary(meta);
@@ -249,61 +248,6 @@ pub(super) fn representative_row_group(metadata: &ParquetMetaData) -> Option<usi
     Some(representative)
 }
 
-/// What one column chunk's footer records about its dictionary encoding.
-fn chunk_dictionary(meta: &ColumnChunkMetaData) -> ChunkDictionary {
-    // A writer that records no dictionary page may still leave the offset field
-    // at zero: only a positive offset locates one.
-    let dictionary_page_offset = meta.dictionary_page_offset().filter(|offset| *offset > 0);
-    let data_page_offset = meta.data_page_offset();
-    // A dictionary page's values are PLAIN-encoded, so a chunk's whole encoding
-    // set always lists PLAIN beside its dictionary encoding; only the data
-    // pages' encodings tell a falling-back chunk from a dictionary-encoded one.
-    // A footer that counts no page encodings leaves that to the page headers,
-    // which [`pages_fell_back`] reads.
-    let fell_back = meta.page_encoding_stats_mask().map(|mask| {
-        let plain = mask.is_set(Encoding::PLAIN);
-        let dictionary =
-            mask.is_set(Encoding::RLE_DICTIONARY) || mask.is_set(Encoding::PLAIN_DICTIONARY);
-        plain && dictionary
-    });
-    ChunkDictionary {
-        present: dictionary_page_offset.is_some()
-            || records_dictionary_pages(meta)
-            || records_dictionary_encoding(meta),
-        page_size: dictionary_page_offset
-            .filter(|offset| data_page_offset > *offset)
-            .and_then(|offset| usize::try_from(data_page_offset - offset).ok()),
-        fell_back,
-    }
-}
-
-/// Whether the footer counts dictionary-encoded data pages: a fact older
-/// writers record even when they omit the dictionary page offset.
-fn records_dictionary_pages(meta: &ColumnChunkMetaData) -> bool {
-    meta.page_encoding_stats().is_some_and(|stats| {
-        stats.iter().any(|stat| {
-            matches!(stat.page_type, PageType::DATA_PAGE | PageType::DATA_PAGE_V2)
-                && matches!(
-                    stat.encoding,
-                    Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
-                )
-                && stat.count > 0
-        })
-    })
-}
-
-/// Whether the chunk's encoding set names a dictionary encoding: the other
-/// footer fact that marks a dictionary-encoded chunk whose page offset the
-/// writer omitted (parquet-mr 1.8.3 does both).
-fn records_dictionary_encoding(meta: &ColumnChunkMetaData) -> bool {
-    meta.encodings().any(|encoding| {
-        matches!(
-            encoding,
-            Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
-        )
-    })
-}
-
 /// Decode one chunk's cells into the vector of the leaf's physical type.
 fn decode_values(
     group: &dyn RowGroupReader,
@@ -315,74 +259,33 @@ fn decode_values(
     let mut column = DecodedColumn::default();
     match group.get_column_reader(col_idx)? {
         ColumnReader::ByteArrayColumnReader(mut reader) => {
-            column.bytes = decode_typed(&mut reader, max_def, rows)?;
+            column.cells = DecodedCells::Bytes(read_cells(&mut reader, max_def, rows)?);
         }
         ColumnReader::FixedLenByteArrayColumnReader(mut reader) => {
-            column.bytes = decode_typed::<FixedLenByteArrayType>(&mut reader, max_def, rows)?
-                .into_iter()
-                .map(|cell| cell.map(|value| ByteArray::from(value.data().to_vec())))
-                .collect();
+            column.cells = DecodedCells::Bytes(
+                read_cells::<FixedLenByteArrayType>(&mut reader, max_def, rows)?
+                    .into_iter()
+                    .map(|cell| cell.map(|value| ByteArray::from(value.data().to_vec())))
+                    .collect(),
+            );
         }
         ColumnReader::Int32ColumnReader(mut reader) => {
-            column.int32_values = decode_typed(&mut reader, max_def, rows)?;
+            column.cells = DecodedCells::Int32(read_cells(&mut reader, max_def, rows)?);
         }
         ColumnReader::Int64ColumnReader(mut reader) => {
-            column.int64_values = decode_typed(&mut reader, max_def, rows)?;
+            column.cells = DecodedCells::Int64(read_cells(&mut reader, max_def, rows)?);
         }
         ColumnReader::FloatColumnReader(mut reader) => {
-            column.float_values = decode_typed(&mut reader, max_def, rows)?;
+            column.cells = DecodedCells::Float(read_cells(&mut reader, max_def, rows)?);
         }
         ColumnReader::DoubleColumnReader(mut reader) => {
-            column.double_values = decode_typed(&mut reader, max_def, rows)?;
+            column.cells = DecodedCells::Double(read_cells(&mut reader, max_def, rows)?);
         }
         // A boolean leaf has no rule, and an INT96 leaf's rule reads its own
         // timestamps: neither is decoded here.
         ColumnReader::BoolColumnReader(_) | ColumnReader::Int96ColumnReader(_) => {}
     }
     Ok(column)
-}
-
-/// Read `rows` records as one cell each, a null where the definition level is
-/// below the leaf's maximum.
-fn decode_typed<T: DataType>(
-    reader: &mut ColumnReaderImpl<T>,
-    max_def: i16,
-    rows: usize,
-) -> Result<Vec<Option<T::T>>, Error> {
-    let mut out = Vec::with_capacity(rows);
-    let mut remaining = rows;
-    let mut values = Vec::new();
-    let mut def_levels = Vec::new();
-    while remaining > 0 {
-        let batch = remaining.min(1024);
-        values.clear();
-        def_levels.clear();
-        let (_, _, levels) = reader.read_records(
-            batch,
-            (max_def > 0).then_some(&mut def_levels),
-            None,
-            &mut values,
-        )?;
-        let consumed = if max_def > 0 { levels } else { values.len() };
-        if consumed == 0 {
-            break;
-        }
-        if max_def == 0 {
-            out.extend(values.iter().map(|value| Some(value.clone())));
-        } else {
-            let mut at = 0;
-            for &def in &def_levels[..levels] {
-                if def == max_def {
-                    out.push(Some(values[at].clone()));
-                    at += 1;
-                } else {
-                    out.push(None);
-                }
-            }
-        }
-        remaining = remaining.saturating_sub(consumed);
-    }
-    Ok(out)
 }
 
 /// One page of a column chunk, read from the file's bytes: the payload a codec

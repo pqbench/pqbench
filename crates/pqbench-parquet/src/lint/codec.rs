@@ -12,7 +12,7 @@ use crate::v1;
 use super::control::{self, Measurement};
 use super::decode::{chunk_pages, ChunkPage};
 use super::writer::Writer;
-use super::{ColumnSample, Error, Finding, RemedyAdvice};
+use super::{remedy_table, ColumnSample, Error, Finding, RemedyAdvice};
 
 /// The rule id a suggestion carries.
 pub const CODEC_ZSTD_RULE: &str = "codec-zstd";
@@ -134,8 +134,8 @@ fn saving(stored_bytes: u64, candidates: &[u64; LEVELS.len()]) -> Option<Measure
 /// engine's per-column form, so one column's codec and level change without
 /// rewriting the table's other columns.
 fn remedies(leaf: &str) -> Vec<v1::Remedy> {
-    vec![
-        v1::Remedy::new(
+    remedy_table([
+        (
             "spark",
             format!(
                 "spark.hadoop.parquet.compression#{leaf}=ZSTD with \
@@ -143,7 +143,7 @@ fn remedies(leaf: &str) -> Vec<v1::Remedy> {
                  spark.sql.parquet.compression.codec=zstd for the table"
             ),
         ),
-        v1::Remedy::new(
+        (
             "pyarrow",
             format!(
                 "compression={{{}: 'zstd'}}, compression_level={{{}: 3}}",
@@ -151,13 +151,19 @@ fn remedies(leaf: &str) -> Vec<v1::Remedy> {
                 super::py_string(leaf)
             ),
         ),
-        v1::Remedy::new(
+        (
             "parquet-rs",
             format!("set_column_compression({leaf:?}, Compression::ZSTD(ZstdLevel::default()))"),
         ),
-        v1::Remedy::new("delta", "'delta.parquet.compression.codec'='zstd'"),
-        v1::Remedy::new("iceberg", "write.parquet.compression-codec=zstd"),
-    ]
+        (
+            "delta",
+            "'delta.parquet.compression.codec'='zstd'".to_string(),
+        ),
+        (
+            "iceberg",
+            "write.parquet.compression-codec=zstd".to_string(),
+        ),
+    ])
 }
 
 #[cfg(test)]

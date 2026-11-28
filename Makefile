@@ -148,8 +148,9 @@ check: fmt-check check-docs lint isolation lfs-check test test-code-analysis
 check-fast: fmt-check check-docs
 	@TIMEFORMAT='check: %3R s'; time $(CARGO) check --workspace --all-targets $(CARGO_FEATURES)
 
-# `third_party` wrappers keep feature flags in impl.rs, never in api.rs; the
-# rule holds for both wrapper homes (crates/pqbench, crates/pqbench-parquet).
+# `third_party` wrappers keep feature flags in impl.rs, never in api.rs. Only
+# the network half (crates/pqbench) has a wrapper directory; every
+# crates/*/src file is scanned, so a flag cannot leak into the local half either.
 # ISOLATION_FLAGS=--github renders GitHub workflow-command annotations.
 ISOLATION_FLAGS ?=
 isolation:

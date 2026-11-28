@@ -46,3 +46,6 @@ url = "2"
 
 [dev-dependencies]
 tempfile = "3"
+# The blackbox tests write Parquet fixtures with the same codecs `profile` and
+# `lint` decode. Production code never writes Parquet.
+parquet = { version = "59", default-features = false, features = ["snap", "brotli", "lz4", "zstd", "flate2-rust_backend"] }

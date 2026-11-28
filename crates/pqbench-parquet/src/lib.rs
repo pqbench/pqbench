@@ -20,14 +20,17 @@ pub mod bytemass;
 pub mod codecs;
 pub mod compression;
 pub mod diff;
+pub mod footer;
 pub mod lint;
 pub mod lz;
 pub mod mass;
+pub mod pages;
 pub mod price;
 pub mod profile;
 pub mod report;
 pub mod stats;
 pub mod text;
-pub mod third_party;
+
+pub(crate) mod column;
 
 pub use pqbench_model_v1 as v1;

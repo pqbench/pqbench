@@ -10,4 +10,7 @@ mod collection;
 mod remote;
 
 pub use api::{list_columns, measure_file, measure_local};
-pub use pqbench_parquet::bytemass::{Error, MeasuredFile};
+pub use pqbench_parquet::bytemass::{
+    read_file_masses, read_footer_masses, ColumnMass, Error, FileMass, FooterDecoder, FooterStep,
+    MeasuredFile,
+};

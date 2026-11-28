@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::third_party::parquet::api::{read_file_masses, ColumnMass, FileMass};
+use crate::footer::{read_file_masses, ColumnMass, FileMass};
 use crate::v1;
 
 use super::Error;

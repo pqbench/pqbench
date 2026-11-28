@@ -7,7 +7,7 @@ use parquet::data_type::{ByteArray, Int96};
 use parquet::file::properties::WriterVersion;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 
-use crate::third_party::parquet::api::Error as ParquetError;
+use crate::footer::Error as ParquetError;
 use crate::v1;
 
 use super::control::{self, Measurement};

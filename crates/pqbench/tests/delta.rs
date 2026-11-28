@@ -4,8 +4,8 @@ use crate::common;
 use crate::support;
 
 use futures_util::TryStreamExt;
+use pqbench::bytemass::read_file_masses;
 use pqbench::table::{self, LoadRequest};
-use pqbench::third_party::parquet::read_file_masses;
 use pqbench::v1::TableFormat;
 use serde_json::json;
 use support::{metadata, remove, write_parquet, Fixture};

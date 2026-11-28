@@ -2954,6 +2954,7 @@ dependencies = [
  "futures-util",
  "libc",
  "lz4",
+ "parquet",
  "pqbench",
  "pqbench-driver",
  "serde",

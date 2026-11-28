@@ -92,9 +92,7 @@ fn profile_rejects_a_bad_rows_method() {
 
 #[test]
 fn profile_preserves_physical_types_exact_i64_order_and_v1_round_trip() {
-    use pqbench::third_party::parquet::api::{
-        write_parquet, Kind, TypedColumn, Value, WriteOptions,
-    };
+    use crate::fixture::{write_parquet, Kind, TypedColumn, Value, WriteOptions};
 
     let dir = std::env::temp_dir().join(format!("pqbench-profile-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -125,14 +123,9 @@ fn profile_preserves_physical_types_exact_i64_order_and_v1_round_trip() {
         compression: "uncompressed".into(),
         level: None,
         dictionary: false,
-        dictionary_bytes: None,
-        encoding: None,
-        page_size: None,
-        stats_truncate_length: None,
-        sorting_columns: Vec::new(),
-        row_group_size: 0,
+        ..WriteOptions::default()
     };
-    let bytes = write_parquet(&columns, &rows, &options).unwrap();
+    let bytes = write_parquet(&columns, &rows, &options);
     std::fs::write(&path, bytes).unwrap();
 
     let output = pqbench()
