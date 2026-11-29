@@ -112,34 +112,6 @@ async fn a_pattern_is_not_expanded() {
     assert!(!error.contains("mask matched no files"), "{error}");
 }
 
-#[tokio::test]
-async fn viz_draws_summarized_columns() {
-    let path = fixture("small_snappy.parquet").display().to_string();
-    let blob_name = v1::name::blob_name(&path);
-    let blob = pqbench::blob::get(common::lake(), &blob_name)
-        .await
-        .unwrap();
-    let mut columns = measure(&path).await;
-    for column in &mut columns {
-        column.table = Some(v1::name::local_table(&path));
-        column.size_bytes = blob.size_bytes;
-        column.storage_class = blob.storage_class.clone();
-    }
-    let mut summary = pqbench::mass::ColumnSummary::new();
-    for column in &columns {
-        summary.add_column(column).unwrap();
-    }
-    let rows = summary.into_rows().unwrap();
-
-    let directory = tempfile::tempdir().unwrap();
-    let prefix = directory.path().join("report");
-    pqbench::viz::write_report(&prefix, &rows).unwrap();
-    let html = std::fs::read_to_string(prefix.with_extension("html")).unwrap();
-    assert!(html.starts_with("<!DOCTYPE html>"));
-    assert!(html.contains("d3-hierarchy@3"));
-    assert!(html.contains("small_snappy.parquet"));
-}
-
 #[cfg(not(feature = "aws"))]
 #[tokio::test]
 async fn remote_inputs_name_the_missing_aws_feature() {

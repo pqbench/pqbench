@@ -654,10 +654,11 @@ class LiveE2E(unittest.TestCase):
         self.assertEqual(tables, 39)
 
     # The whole issue-#58 walk on a copied schema, all the way to a treemap:
-    # `list tables | get table | list files | list columns | summarize columns
-    # | format --html`, one pipe with every stage feeding the next. `tee` keeps
-    # the intermediate levels so the narrowing can be checked. Set
-    # `DBX_WALK_SCHEMA` to walk another schema (default `pqbench_ext.tpch_sf1`).
+    # `list tables | get table | list files | list columns`, one pipe with every
+    # stage feeding the next. `tee` keeps the intermediate levels so the
+    # narrowing can be checked; a second pass draws the first file's `bytemass`
+    # stream as the page. Set `DBX_WALK_SCHEMA` to walk another schema (default
+    # `pqbench_ext.tpch_sf1`).
     def test_external_fixture_walks_to_a_treemap(self):
         host = self.require_host()
         token = self.require_token(host)
@@ -668,32 +669,23 @@ class LiveE2E(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="pqbench-e2e-") as work:
             levels = {
                 name: os.path.join(work, f"{name}.ndjson")
-                for name in ["tables", "files", "columns", "summary"]
+                for name in ["tables", "files", "columns"]
             }
-            status, rendered, err = pipeline(
+            status, _, err = pipeline(
                 [
                     ["list", "tables"],
                     ["get", "table"],
                     ["list", "files"],
                     ["list", "columns"],
-                    ["summarize", "columns"],
-                    ["format", "--html"],
                 ],
                 env,
-                tees=[
-                    None,
-                    levels["tables"],
-                    levels["files"],
-                    levels["columns"],
-                    levels["summary"],
-                ],
+                tees=[None, levels["tables"], levels["files"], levels["columns"]],
                 stdin=schema_ref(schema),
             )
             self.assertEqual(status, 0, f"{schema}: {err}")
             info = read_records(levels["tables"])
             files = read_records(levels["files"])
             records = read_records(levels["columns"])
-            rows = read_records(levels["summary"])
 
         # The walk narrows: tables → files → columns.
         tables = len(info)
@@ -704,29 +696,27 @@ class LiveE2E(unittest.TestCase):
         )
         self.assertTrue(any(is_blob(record) for record in records), f"{schema}: no Blob record")
         self.assertTrue(any(is_column(record) for record in records), f"{schema}: no Column record")
-
-        self.assertTrue(rows, f"{schema}: no ColumnMass row")
         self.assertTrue(
-            all(is_table({"name": row.get("table", "")}) for row in rows),
-            f"{schema}: a ColumnMass row names no table",
-        )
-        self.assertTrue(
-            any((row.get("compressed_bytes") or 0) > 0 for row in rows),
+            any(
+                (record.get("mass") or {}).get("compressed_bytes", 0) > 0
+                for record in records
+                if is_column(record)
+            ),
             f"{schema}: no measured bytes",
         )
 
-        self.assertTrue(rendered.startswith("<!DOCTYPE html>"), f"{schema}: no page")
-        self.assertIn("d3-hierarchy@3", rendered, f"{schema}: no treemap")
-        schema_id = schema.rsplit(".", 1)[-1]
-        self.assertIn(
-            f'"display_name":"{schema_id}"',
-            rendered,
-            f"{schema}: the page names no schema",
+        page_status, page, page_err = pipeline(
+            [["list", "columns"], ["format", "--html"]],
+            env,
+            stdin=json.dumps(files[0]) + "\n",
         )
+        self.assertEqual(page_status, 0, f"{schema}: {page_err}")
+        self.assertTrue(page.startswith("<!DOCTYPE html>"), f"{schema}: no page")
+        self.assertIn("d3-hierarchy@3", page, f"{schema}: no treemap")
 
         print(
             f"walk {schema}: {tables} tables, {file_count} files, "
-            f"{len(records)} column records, {len(rows)} rows"
+            f"{len(records)} column records"
         )
 
     # `get table` on a table in customer storage: the stage resolves the table's

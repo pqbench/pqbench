@@ -26,29 +26,6 @@ fn pipe(args: &[&str], stdin: &[u8]) -> std::process::Output {
     child.wait_with_output().unwrap()
 }
 
-fn reported(measured: &std::process::Output) -> std::process::Output {
-    pipe(&["summarize", "columns"], &measured.stdout)
-}
-
-fn row(table: &str, column: &str, bytes: u64, uncompressed: u64, values: u64) -> serde_json::Value {
-    serde_json::json!({
-        "table": table,
-        "column": column,
-        "compressed_bytes": bytes,
-        "uncompressed_bytes": uncompressed,
-        "value_count": values,
-        "bytes_per_value": bytes as f64 / values as f64,
-        "compression_ratio": uncompressed as f64 / bytes as f64,
-        "file_count": 1,
-        "storage_classes": ["STANDARD"],
-        "storage_costs": [{
-            "storage_class": "STANDARD",
-            "dollars_per_gibibyte_per_month": 0.023,
-            "cost_per_month": 0.000001,
-        }],
-    })
-}
-
 fn report(html: &str) -> serde_json::Value {
     let start = html
         .find("const REPORT = ")
@@ -58,22 +35,35 @@ fn report(html: &str) -> serde_json::Value {
     serde_json::from_str(&body[..end]).expect("the report is JSON")
 }
 
+fn column(blob: &str, name: &str, compressed: u64, uncompressed: u64) -> String {
+    let name = format!("{blob}/columns/{}", pqbench::v1::name::encode(name));
+    let record = serde_json::json!({
+        "name": name,
+        "mass": {
+            "compressed_bytes": compressed,
+            "uncompressed_bytes": uncompressed,
+            "value_count": 10,
+        },
+    });
+    format!("{record}\n")
+}
+
 #[test]
-fn format_html_draws_a_summarized_stream() {
+fn format_html_draws_one_files_bytemass_stream() {
     let measured = common::measured(parquet_fixture());
     assert!(
         measured.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&measured.stderr)
     );
-    let summarized = reported(&measured);
-    assert!(
-        summarized.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&summarized.stderr)
-    );
+    let expected: u64 = String::from_utf8(measured.stdout.clone())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter_map(|record| record["mass"]["compressed_bytes"].as_u64())
+        .sum();
 
-    let output = pipe(&["format", "--html"], &summarized.stdout);
+    let output = pipe(&["format", "--html"], &measured.stdout);
     assert!(
         output.status.success(),
         "stderr: {}",
@@ -83,48 +73,24 @@ fn format_html_draws_a_summarized_stream() {
     let html = String::from_utf8(output.stdout).unwrap();
     assert!(html.starts_with("<!DOCTYPE html>"));
     assert!(html.contains("d3-hierarchy@3"));
-    assert!(html.contains("Catalogs ("));
+    assert!(html.contains("const REPORT = "));
+    assert!(html.contains("url_encoded"), "{html}");
+    assert!(html.contains("text"), "{html}");
     assert!(html.contains("B/row"));
+    assert!(!html.contains("Catalogs ("));
+
+    let report = report(&html);
+    assert_eq!(report["compressed_bytes"], expected);
+    assert_eq!(report["columns"].as_array().unwrap().len(), 7);
 }
 
 #[test]
-fn format_html_places_a_fileless_row_under_the_local_table() {
+fn format_html_accepts_columns_without_a_blob_line() {
+    let blob = pqbench::v1::name::blob("file", "/tmp/part-0.parquet");
     let document = format!(
-        "{}\n",
-        row(
-            "catalogs/local/schemas/local/tables/part-0.parquet",
-            "id",
-            8,
-            16,
-            10
-        )
-    );
-    let output = pipe(&["format", "--html"], document.as_bytes());
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let html = String::from_utf8(output.stdout).unwrap();
-    assert!(html.contains("\"display_name\":\"local\""), "{html}");
-    assert!(
-        html.contains("\"display_name\":\"part-0.parquet\""),
-        "{html}"
-    );
-}
-
-#[test]
-fn format_html_sums_the_rows_of_a_table() {
-    let document = format!(
-        "{}\n{}\n",
-        row("catalogs/shop/schemas/sales/tables/orders", "id", 8, 20, 10),
-        row(
-            "catalogs/shop/schemas/sales/tables/orders",
-            "note",
-            2,
-            5,
-            10
-        ),
+        "{}{}",
+        column(&blob, "a", 8, 20),
+        column(&blob, "rate%20", 2, 5)
     );
     let output = pipe(&["format", "--html"], document.as_bytes());
     assert!(
@@ -135,26 +101,28 @@ fn format_html_sums_the_rows_of_a_table() {
 
     let html = String::from_utf8(output.stdout).unwrap();
     let report = report(&html);
-    let catalog = &report["catalogs"][0];
-    let schema = &catalog["schemas"][0];
-    let table = &schema["tables"][0];
-    assert_eq!(table["compressed_bytes"], 10);
-    assert_eq!(table["compression_ratio"], 2.5);
-    assert_eq!(table["file_count"], 1);
-    assert_eq!(table["columns"][0]["column"], "id");
-    assert_eq!(table["columns"][0]["bytes_per_value"], 0.8);
-    assert_eq!(catalog["compressed_bytes"], 10);
-    assert_eq!(schema["compressed_bytes"], 10);
+    assert_eq!(report["compressed_bytes"], 10);
+    assert_eq!(report["compression_ratio"], 2.5);
+    assert_eq!(report["title"], "part-0.parquet");
+    assert_eq!(report["columns"][0]["name"], "a");
+    assert_eq!(report["columns"][0]["compressed_bytes"], 8);
+    assert_eq!(report["columns"][0]["compression_ratio"], 2.5);
+    assert_eq!(report["columns"][1]["name"], "rate%20");
 }
 
 #[test]
-fn format_html_rejects_a_list_columns_stream() {
-    let measured = common::measured(parquet_fixture());
-    assert!(measured.status.success());
-    let output = pipe(&["format", "--html"], &measured.stdout);
+fn format_html_rejects_multiple_files() {
+    let first = pqbench::v1::name::blob("file", "/tmp/part-0.parquet");
+    let second = pqbench::v1::name::blob("file", "/tmp/part-1.parquet");
+    let document = format!(
+        "{}{}",
+        column(&first, "a", 8, 20),
+        column(&second, "b", 2, 5)
+    );
+    let output = pipe(&["format", "--html"], document.as_bytes());
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("summarize columns"), "{stderr}");
+    assert!(stderr.contains("multiple files"), "{stderr}");
 }
 
 #[test]
@@ -163,74 +131,18 @@ fn format_html_rejects_a_table_file() {
     let output = pipe(&["format", "--html"], document.as_bytes());
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("summarize columns"), "{stderr}");
+    assert!(stderr.contains("bytemass"), "{stderr}");
 }
 
 #[test]
-fn format_html_adds_classes_and_ranges_access_sub_tiers() {
+fn format_html_rejects_a_stream_with_no_columns() {
+    let blob = pqbench::v1::name::blob("file", "/tmp/part-0.parquet");
     let document = format!(
         "{}\n",
-        serde_json::json!({
-            "table": "catalogs/shop/schemas/sales/tables/orders",
-            "column": "id",
-            "compressed_bytes": 8,
-            "value_count": 10,
-            "bytes_per_value": 0.8,
-            "file_count": 2,
-            "storage_classes": ["STANDARD", "INTELLIGENT_TIERING"],
-            "storage_costs": [
-                {"storage_class": "STANDARD", "dollars_per_gibibyte_per_month": 0.023, "cost_per_month": 0.01},
-                {"storage_class": "INTELLIGENT_TIERING", "access_tier": "FREQUENT_ACCESS", "dollars_per_gibibyte_per_month": 0.023, "cost_per_month": 0.02},
-                {"storage_class": "INTELLIGENT_TIERING", "access_tier": "DEEP_ARCHIVE_ACCESS", "dollars_per_gibibyte_per_month": 0.00099, "cost_per_month": 0.005}
-            ]
-        })
+        serde_json::json!({"name": blob, "size_bytes": 40, "row_count": 10})
     );
     let output = pipe(&["format", "--html"], document.as_bytes());
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let html = String::from_utf8(output.stdout).unwrap();
-    let report = report(&html);
-    let cost = &report["catalogs"][0]["schemas"][0]["tables"][0]["storage_cost_per_month"];
-    assert!(
-        (cost["first"].as_f64().unwrap() - 0.015).abs() < 1e-12,
-        "{cost}"
-    );
-    assert!(
-        (cost["last"].as_f64().unwrap() - 0.03).abs() < 1e-12,
-        "{cost}"
-    );
-}
-
-#[test]
-fn format_html_leaves_a_row_unpriced_when_a_class_is_missing() {
-    let document = format!(
-        "{}\n",
-        serde_json::json!({
-            "table": "catalogs/shop/schemas/sales/tables/orders",
-            "column": "id",
-            "compressed_bytes": 8,
-            "value_count": 10,
-            "bytes_per_value": 0.8,
-            "file_count": 2,
-            "storage_classes": ["STANDARD", "GLACIER"],
-            "storage_costs": [{
-                "storage_class": "STANDARD",
-                "dollars_per_gibibyte_per_month": 0.023,
-                "cost_per_month": 0.01
-            }]
-        })
-    );
-    let output = pipe(&["format", "--html"], document.as_bytes());
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let html = String::from_utf8(output.stdout).unwrap();
-    let report = report(&html);
-    let cost = &report["catalogs"][0]["schemas"][0]["tables"][0]["storage_cost_per_month"];
-    assert!(cost.is_null(), "{cost}");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("no columns"), "{stderr}");
 }

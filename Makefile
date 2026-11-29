@@ -86,7 +86,8 @@ dbx-e2e:
 		python/.venv/bin/python scripts/dbx_e2e.py
 
 # The live walk (scripts/dbx-walk.sh): one pass over the whole Unity Catalog,
-# from `list catalogs` to the `format --html` page. Needs DBX_HOST plus a bearer
+# from `list catalogs` to the column table and one file's `format --html` page.
+# Needs DBX_HOST plus a bearer
 # source — the service principal's client secret, or a ready PQB_ENDPOINT /
 # PQB_TOKEN. The `dbx-walk` CI job runs it as a live smoke test. A debug binary
 # is enough — the walk is paced, not compute-bound — so no `--release`; build

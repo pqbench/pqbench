@@ -5,17 +5,16 @@
 # The walk is the issue-#58 pipeline, one process per level:
 #
 #   list catalogs | list schemas | list tables | get table | list files
-#     | list columns | summarize columns | format --html
+#     | list columns | format
 #
 # The catalog levels fan out — one Unity Catalog request per record — and
 # Databricks rate-limits REST calls. A level does not pace itself: `pqbench` is
 # a plain HTTP client, and pacing and caching belong to `pqbench proxy` — one
 # pacer and one cache for every stage of the walk (15/s by default, the
 # catalog's per-endpoint ceiling). Each storage level resolves the vended lease
-# it reads under, and the proxy caches it for the next one. The last two stages
-# fold the measured columns into the sample-weighted rows
-# and draw the treemap page, so one pass covers the whole
-# `list columns | summarize columns | format --html` pipeline.
+# it reads under, and the proxy caches it for the next one. The last stage
+# renders the measured columns as a table; a second pass draws one file's
+# `bytemass` stream as the treemap page.
 #
 # The walk runs twice. The Unity pass spans the whole Unity Catalog and
 # descends the one catalog this principal may read outside compute
@@ -28,8 +27,9 @@
 # The Iceberg pass reads that catalog's namespaces and tables through Iceberg
 # REST (`{unity endpoint}/iceberg-rest/v1/catalogs/{catalog}`); a table the
 # catalog declines as not Iceberg compatible is read through its own format, so
-# the same Delta tables walk under either dialect. Both passes must fold to the
-# same rows, and `main` compares the two summaries and fails when they differ.
+# the same Delta tables walk under either dialect. Both passes must emit the
+# same measured columns, and `main` compares the two sorted streams and fails
+# when they differ.
 #
 # A live run shares the endpoint and can hit a transient transport error, so
 # `retry` runs a pass again before it fails.
@@ -91,6 +91,10 @@ keep_readable_catalog() {
 # Print each level's record count and keep the page when asked.
 report() {
     local dir="$1" levels="$2" dest="$3" name
+    [ -s "$dir/tables.txt" ] || {
+        echo "the walk wrote no column table" >&2
+        return 1
+    }
     grep -q '^<!DOCTYPE html>' "$dir/page.html" || {
         echo "the walk wrote no HTML page" >&2
         return 1
@@ -118,13 +122,17 @@ walk_unity() {
         "$PQB" get table --fan-out "$FAN_OUT" | tee "$dir/tables" |
         "$PQB" list files | tee "$dir/files" |
         "$PQB" list columns | tee "$dir/columns" |
-        "$PQB" summarize columns | tee "$dir/summary" |
-        "$PQB" format --html >"$dir/page.html"
+        "$PQB" format >"$dir/tables.txt"
     # `walk_unity` runs in a condition, where the shell ignores `set -e`;
     # return the walk's status so the retry in `main` sees a failed walk.
     status=$?
     [ "$status" -eq 0 ] || return "$status"
-    report "$dir" "catalogs schemas refs readable tables files columns summary" "${PQB_WALK_PAGE:-}"
+    head -n 1 "$dir/files" |
+        "$PQB" list columns |
+        "$PQB" format --html >"$dir/page.html"
+    status=$?
+    [ "$status" -eq 0 ] || return "$status"
+    report "$dir" "catalogs schemas refs readable tables files columns" "${PQB_WALK_PAGE:-}"
 }
 
 # The Iceberg pass: the same catalog through Iceberg REST. The catalog levels
@@ -141,11 +149,22 @@ walk_iceberg() {
         "$PQB" get table "${iceberg[@]}" --fan-out "$FAN_OUT" | tee "$dir/tables" |
         "$PQB" list files "${iceberg[@]}" | tee "$dir/files" |
         "$PQB" list columns "${iceberg[@]}" | tee "$dir/columns" |
-        "$PQB" summarize columns | tee "$dir/summary" |
+        "$PQB" format >"$dir/tables.txt"
+    status=$?
+    [ "$status" -eq 0 ] || return "$status"
+    head -n 1 "$dir/files" |
+        "$PQB" list columns "${iceberg[@]}" |
         "$PQB" format --html >"$dir/page.html"
     status=$?
     [ "$status" -eq 0 ] || return "$status"
-    report "$dir" "catalog schemas refs tables files columns summary" "${PQB_WALK_ICEBERG_PAGE:-}"
+    report "$dir" "catalog schemas refs tables files columns" "${PQB_WALK_ICEBERG_PAGE:-}"
+}
+
+# Sort a pass's measured columns by name, keeping the name and the mass.
+sort_columns() {
+    local dir="$1"
+    jq -S -c 'select(.name | contains("/columns/")) | {name, mass}' "$dir/columns" |
+        LC_ALL=C sort >"$dir/sorted"
 }
 
 # One pass again on a transient failure.
@@ -242,11 +261,13 @@ main() {
         both)
             retry walk_unity
             retry walk_iceberg
-            if ! cmp -s "$WORK/unity/summary" "$WORK/iceberg/summary"; then
-                echo "the two dialects disagree on the summary" >&2
+            sort_columns "$WORK/unity"
+            sort_columns "$WORK/iceberg"
+            if ! cmp -s "$WORK/unity/sorted" "$WORK/iceberg/sorted"; then
+                echo "the two dialects disagree on the measured columns" >&2
                 return 1
             fi
-            printf 'both dialects agree: %s rows\n' "$(wc -l <"$WORK/unity/summary")"
+            printf 'both dialects agree: %s columns\n' "$(wc -l <"$WORK/unity/sorted")"
             ;;
     esac
 }

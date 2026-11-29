@@ -70,7 +70,7 @@ impl Lines {
 
 /// Standard input's NDJSON values, failing immediately when stdin is not a
 /// stream.
-pub(crate) fn values(
+fn values(
     command: &'static str,
 ) -> Result<impl Stream<Item = Result<Value, CliError>> + Unpin, CliError> {
     if !is_stream() {

@@ -248,7 +248,7 @@ analogy, convention, or precedent:
 - `crates/pqbench/` — the rest: the commands that reach storage or walk a
   catalog (`table`, `catalog`, `schema`, `metastore`, `file`, `partition`,
   `blob`, `credentials`, `oauth`, `http`) and the support they need
-  (`capability`, `config`, `viz`, `skill`).
+  (`capability`, `config`, `skill`).
 - `crates/pqbench-cli/` — the `pqbench` command definitions and dispatch (a
   library), plus the thin binary
 - `crates/docsgen/` — generates `docs/reference/cli.md` from the clap tree; a

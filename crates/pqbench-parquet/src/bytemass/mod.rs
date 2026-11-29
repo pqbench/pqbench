@@ -4,8 +4,8 @@
 //! copy of a remote blob, and [`decode_tail`] the byte suffix a storage adapter
 //! fetched; all three fold the footer's column chunks into one
 //! [`v1::Bytemass`](crate::v1::Bytemass) per leaf column. The CLI streams the
-//! records; `pqbench summarize columns` folds them and `pqbench format --html`
-//! draws the rows.
+//! records; `pqbench format` renders the columns as a table and `pqbench
+//! format --html` draws one file's columns as a treemap.
 //!
 //! Each file's footer is read once and its column chunks are folded over the
 //! file's row groups into one mass per column.

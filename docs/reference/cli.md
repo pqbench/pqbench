@@ -32,7 +32,6 @@ This document contains the help content for the `pqbench` command-line program.
 * [`pqbench sample`↴](#pqbench-sample)
 * [`pqbench sample files`↴](#pqbench-sample-files)
 * [`pqbench summarize`↴](#pqbench-summarize)
-* [`pqbench summarize columns`↴](#pqbench-summarize-columns)
 * [`pqbench summarize partition-versions`↴](#pqbench-summarize-partition-versions)
 * [`pqbench skill`↴](#pqbench-skill)
 * [`pqbench proxy`↴](#pqbench-proxy)
@@ -51,9 +50,9 @@ Commands compose on pipes: each writes a resource the next command reads.
                   a collection of the walk
   sample        → TableFile           keep a rate of them, by size
   bytemass      → Blob + Column        footer byte masses (alias for list columns)
-  summarize     → ColumnMass           estimate each column's mass (summarize columns)
+  summarize     → PartitionStats       total partition versions (summarize partition-versions)
   skill         → markdown             bundled agent recipes (write / DDL / codec)
-  format        → tables / HTML        render a stream (--html for the treemap)
+  format        → tables / HTML   render a stream (--html for one file's treemap)
   proxy         → URL                  cache and pace a catalog for many processes
 ```
 
@@ -95,7 +94,6 @@ Documents:
   PartitionStats         a catalog's, schema's or table's partition totals (summarize partition-versions)
   Blob                   one file's storage facts (list columns)
   Column                 one file column and its byte mass (list columns)
-  ColumnMass             one table column's estimated mass (summarize columns)
   Suggestion             one storage suggestion (list suggestions / list partition-suggestions / get suggestion)
   pqbench.skill          name + description (pqbench skill with no args)
 ```
@@ -162,12 +160,12 @@ Format skills (read these when the input is Parquet or a table):
 * `compression` — Codec sweep over encoded Parquet pages (NONE-compressed input only)
 * `bytemass` — Per-column on-disk bytes from Parquet footers (alias for `list columns`)
 * `get` — Read one resource of the walk
-* `format` — Render a stream as tables, or a summarize columns stream as HTML
+* `format` — Render a stream as tables, or one file's bytemass stream as HTML
 * `table-file` — Name storage paths as table-file records
 * `download` — Copy a table file's bytes to a local path
 * `list` — List a collection of the walk
 * `sample` — Keep a rate of a table's files, by size
-* `summarize` — Fold a stream into totals: column masses, or partition stats
+* `summarize` — Fold partition versions into partition stats
 * `skill` — Print a bundled agent skill (write / DDL / compression recipes)
 * `proxy` — Serve a catalog through a local cache and pacer
 
@@ -282,10 +280,9 @@ job on that list, not a bytemass feature. A table-file record carries the
 file's blob and, when vended, its lease.
 
 One `Blob` per file and one `Column` per column, with its byte mass nested,
-as NDJSON. `pqbench format` renders the columns as a table; `pqbench summarize
-columns` folds the stream into one estimate per table column, and `pqbench
-format --html` draws those rows. `pqbench bytemass` is an alias for `pqbench
-list columns`.
+as NDJSON. `pqbench format` renders the columns as a table; `pqbench format
+--html` draws one file's columns as a treemap. `pqbench bytemass` is an alias
+for `pqbench list columns`.
 
 **Usage:** `pqbench bytemass [OPTIONS]`
 
@@ -293,12 +290,12 @@ list columns`.
 Examples:
   pqbench table-file data.parquet | pqbench bytemass
   cat docker/e2e-lakehouse/table.ndjson | pqbench list files | pqbench bytemass
-  cat docker/e2e-lakehouse/table.ndjson | pqbench list files | pqbench bytemass | pqbench summarize columns | pqbench format --html > report.html
+  pqbench table-file data.parquet | pqbench bytemass | pqbench format --html > report.html
 
 See also:
   pqbench list --help               list the files this command measures
-  pqbench summarize columns --help  fold the stream into per-column estimates
-  pqbench format --help             draw those rows as a treemap
+  pqbench sample --help             keep a rate of those files
+  pqbench format --help             render the columns as a table or a treemap
   pqbench --help           auth, documents, format skills
   docs/reference/cli.md
 ```
@@ -496,9 +493,10 @@ Verify potential suggestions against one local Parquet file (Suggestion refs on 
 
 Read NDJSON on standard input. Tables are the default, one table per record
 kind; a record the curated type cannot hold still renders from its keys, and a
-`summarize columns` row renders as a column-mass table. `--html` reads that
-same stream and writes the static treemap page to standard output. No other
-input is supported for `--html`.
+record without a string `name` is skipped. `--html` reads one file's
+`bytemass` (`list columns`) stream — its `Blob` and `Column` records — and
+writes a flat column treemap page to standard output. A stream that names more
+than one file, or no columns, is an error.
 
 **Usage:** `pqbench format [OPTIONS]`
 
@@ -507,17 +505,17 @@ input is supported for `--html`.
 ```console no-run
 Examples:
   pqbench list catalogs | pqbench format
-  pqbench list files | pqbench list columns | pqbench summarize columns | pqbench format
-  cat docker/e2e-lakehouse/table.ndjson | pqbench list files | pqbench list columns | pqbench summarize columns | pqbench format --html > report.html
+  pqbench table-file data.parquet | pqbench bytemass | pqbench format
+  pqbench table-file data.parquet | pqbench bytemass | pqbench format --html > report.html
 
 See also:
-  pqbench summarize columns --help  produce the stream --html draws
+  pqbench bytemass --help    produce the stream --html draws
   docs/reference/format.md  docs/reference/cli.md
 ```
 
 ###### **Options:**
 
-* `--html` — write an HTML treemap for a summarize columns stream
+* `--html` — write an HTML treemap for one file's bytemass stream
 
 
 
@@ -850,16 +848,6 @@ Keep a rate of a table's files, by size
 
 ## `pqbench summarize`
 
-Read a `list columns` stream and write one `ColumnMass` row per table column: the
-weighted bytes, values, and bytes per value over the files that measured it,
-the distinct file count and storage classes, and the monthly S3 storage cost
-(one candidate per class, and one per access sub-tier for Intelligent-Tiering).
-
-Each additive field is divided by the record's `sample_rate`, so a
-`sample files` stream estimates the table, not the sample. A row has no name:
-it is a command document, not a resource. `pqbench format --html` draws the
-rows as a static HTML treemap.
-
 `summarize partition-versions` reads PartitionVersion records (`list
 partition-versions`) and writes one PartitionStats per catalog, schema and
 table, in name order, once the input ends: partitions, files, bytes, removed
@@ -871,34 +859,16 @@ holds one total per catalog, schema and table, never the versions.
 
 ```console no-run
 Examples:
-  pqbench table-file data.parquet | pqbench list columns | pqbench summarize columns
-  cat docker/e2e-lakehouse/table.ndjson | pqbench list files | pqbench list columns | pqbench summarize columns
-  pqbench list files | pqbench list columns | pqbench summarize columns | pqbench format --html > report.html
   pqbench list partition-versions | pqbench summarize partition-versions
 
 See also:
-  pqbench list columns --help     produce the stream this command reduces
-  pqbench format --help           draw them as a treemap
+  pqbench list --help             the collections the walk lists
   docs/reference/cli.md
 ```
 
 ###### **Subcommands:**
 
-* `columns` — Estimate each table column's mass from a bytemass stream
 * `partition-versions` — Total the partition versions per catalog, schema and table
-
-
-
-## `pqbench summarize columns`
-
-Estimate each table column's mass from a bytemass stream
-
-**Usage:** `pqbench summarize columns [INPUT]`
-
-
-###### **Arguments:**
-
-* `<INPUT>` — bytemass NDJSON stream, or `-` for standard input
 
 
 

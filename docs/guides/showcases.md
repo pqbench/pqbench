@@ -45,7 +45,7 @@ leave the rest alone.
 The same stream draws a treemap, with no server and no build step:
 
 ```console run
-$ pqb table-file crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet | pqb list columns | pqb summarize columns | pqb format --html > /tmp/reddit.html
+$ pqb table-file crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet | pqb bytemass | pqb format --html > /tmp/reddit.html
 ```
 
 ## Which codec

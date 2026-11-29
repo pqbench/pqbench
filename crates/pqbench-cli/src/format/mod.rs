@@ -1,31 +1,29 @@
-//! `format`: render a record stream as tables, or a `summarize columns` stream
+//! `format`: render a record stream as tables, or one file's `bytemass` stream
 //! as an HTML treemap.
 //!
 //! The walk is NDJSON end to end; this is the one command that turns a stream
 //! back into something a human reads. Records are typed by their `name` — the
 //! model's identity (AIP-122) — so a `catalogs/…/schemas/…` line is a `Schema`
-//! and takes its columns from [`crate::render`]. A summarized column has no
-//! name, so its shape is what places it. A record the curated type cannot hold,
-//! or whose name has no columns yet, still renders from its own keys; a record
-//! with no name and no summarized columns is not table data.
+//! and takes its columns from [`crate::render`]. A record without a string
+//! `name` is not table data. A record the curated type cannot hold, or whose
+//! name has no columns yet, still renders from its own keys.
 //!
-//! `--html` reads `ColumnMass` rows and writes the treemap page to standard
-//! output instead.
+//! `--html` reads one file's `bytemass` (`list columns`) stream and writes a
+//! flat column treemap to standard output.
+
+mod html;
 
 use clap::Args;
-use futures_util::StreamExt;
-use pqbench::{mass, v1};
+use pqbench::v1;
 use serde_json::Value;
 
-use crate::document::{self, Input, Record};
 use crate::render::{self, Row};
-use crate::source;
 use crate::CliError;
 
 /// Arguments for `format`.
 #[derive(Args)]
 pub(crate) struct FormatArgs {
-    /// write an HTML treemap for a summarize columns stream
+    /// write an HTML treemap for one file's bytemass stream
     #[arg(long)]
     html: bool,
 }
@@ -44,53 +42,22 @@ enum Class {
     Sweep,
     CompressionColumn,
     Suggestion,
-    /// A summarized table column: no name, recognized by its shape.
-    Mass,
     /// A record with no curated columns, grouped by its key set.
     Other(String),
 }
 
-pub(crate) async fn run(args: &FormatArgs) -> Result<(), CliError> {
+pub(crate) fn run(args: &FormatArgs) -> Result<(), CliError> {
     if args.html {
-        return html().await;
+        return html::run();
     }
-    tables().await
-}
-
-/// The `--html` page: only the `summarize columns` rows are supported.
-async fn html() -> Result<(), CliError> {
-    let mut rows = Vec::new();
-    let mut records = document::records(Input::Stdin).await?;
-    while let Some(record) = records.next().await {
-        match record? {
-            Record::Mass(row) => rows.push(row),
-            Record::Blob | Record::Column(_) => {
-                return Err(
-                    "format --html reads a summarize columns stream; run `pqbench summarize columns` first"
-                        .into(),
-                );
-            }
-            Record::File(file) => {
-                return Err(format!(
-                    "format --html reads a summarize columns stream, not `{}`; run `pqbench list columns` and `pqbench summarize columns` first",
-                    file.name
-                )
-                .into());
-            }
-        }
-    }
-    if rows.is_empty() {
-        return Err("summarize columns stream has no rows".into());
-    }
-    render::write(&pqbench::viz::render_rows(&rows)?).await
+    tables()
 }
 
 /// The default: one table per record kind.
-async fn tables() -> Result<(), CliError> {
+fn tables() -> Result<(), CliError> {
     const COMMAND: &str = "format";
-    let mut records = source::values(COMMAND)?;
     let mut sections: Vec<(Class, Section)> = Vec::new();
-    while let Some(record) = records.next().await {
+    for record in crate::filter::values(COMMAND)? {
         let record = record?;
         let Some(class) = classify(&record) else {
             continue;
@@ -112,7 +79,7 @@ async fn tables() -> Result<(), CliError> {
         }
         out.push_str(&table);
     }
-    render::write(&out).await
+    render::write(&out)
 }
 
 /// The section for `class`, created in first-seen order.
@@ -129,15 +96,10 @@ fn section(sections: &mut Vec<(Class, Section)>, class: Class) -> &mut Section {
     &mut sections[at].1
 }
 
-/// A record's class: the resource its `name` names, the row kind, or the shape
-/// of a summarized column.
+/// A record's class: the resource its `name` names, or its key set when the
+/// name is not a kind this table knows.
 fn classify(record: &Value) -> Option<Class> {
-    let Some(name) = record.get("name").and_then(Value::as_str) else {
-        if mass::ColumnMass::from_document(record).is_some() {
-            return Some(Class::Mass);
-        }
-        return None;
-    };
+    let name = record.get("name").and_then(Value::as_str)?;
     Some(if is_suggestion(record, name) {
         Class::Suggestion
     } else if v1::Column::parse_name(name).is_some() {
@@ -219,7 +181,6 @@ impl Section {
             Class::Sweep => Self::curated::<render::SweepRow>(),
             Class::CompressionColumn => Self::curated::<render::ColumnSweepRow>(),
             Class::Suggestion => Self::curated::<v1::Suggestion>(),
-            Class::Mass => Self::curated::<mass::ColumnMass>(),
             Class::Other(_) => Self::Other(Vec::new()),
         }
     }

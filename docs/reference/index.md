@@ -8,8 +8,8 @@ wheel.
   Generated from the clap command tree; do not edit by hand.
 - [Documents](documents.md) — the records the commands exchange, and which
   command produces and consumes each one.
-- [Format](format.md) — rendering a stream as tables, and `ColumnMass` rows as
-  a static HTML treemap (`--html`).
+- [Format](format.md) — rendering a stream as tables, or one file's bytemass
+  stream as a static HTML treemap (`--html`).
 - [Agent skills](skill.md) — the skills bundled into the binary.
 - [Authentication](authentication.md) — object storage, catalog config, and
   Databricks-governed tables.

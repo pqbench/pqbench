@@ -21,7 +21,7 @@ schema.
 | `PartitionVersion` | `…/partitions/{partition}/versions/{etag}` | [`list partition-versions`](cli.md#pqbench-list-partition-versions) (`pqbench-driver`) | `summarize partition-versions` |
 | `PartitionStats` | `{catalog, schema or table}/partitionStats` | [`summarize partition-versions`](cli.md#pqbench-summarize-partition-versions) (`pqbench-driver`) | humans / scripts |
 | `Blob` | `blobs/{service}/{locator}` | [`bytemass`](cli.md#pqbench-bytemass) | humans / scripts |
-| `Column` | `blobs/{service}/{locator}/columns/{column}` | [`bytemass`](cli.md#pqbench-bytemass) | `summarize columns` |
+| `Column` | `blobs/{service}/{locator}/columns/{column}` | [`bytemass`](cli.md#pqbench-bytemass) | `format`, `format --html`, humans / scripts |
 | `Suggestion` | `blobs/{service}/{locator}/columns/{column}/suggestions/{rule}` | [`list suggestions`](cli.md#pqbench-list-suggestions), [`list partition-suggestions`](cli.md#pqbench-list-partition-suggestions), [`get suggestion`](cli.md#pqbench-get-suggestion) | `get suggestion`, humans / scripts |
 
 The `Bytemass` value is nested in `Column.mass`; it
@@ -48,11 +48,8 @@ Some commands emit a document that is not a resource: it has no addressable
 | --- | --- | --- |
 | `ReportRow` | [`lz`](cli.md#pqbench-lz), [`compression`](cli.md#pqbench-compression) | `name`, `codec`, `level`, `compress_estimate`, `decompress_estimate`, `compressed_bytes`, `uncompressed_bytes`, `ratio` |
 | `ColumnRow` | [`compression --per-column`](cli.md#pqbench-compression) | `ReportRow` fields plus `column` |
-| `ColumnMass` | [`summarize columns`](cli.md#pqbench-summarize-columns) | `table`, `column`, `compressed_bytes`, `uncompressed_bytes`, `footer_bytes`, `unaccounted_bytes`, `value_count`, `bytes_per_value`, `compression_ratio`, `file_count`, `storage_classes`, `storage_costs` |
 | `Skill` | [`skill`](skill.md) (no arguments) | `kind: "pqbench.skill"`, `version`, `name`, `description`, `documents` |
 
-A `ColumnMass` row has no name, but its shape is recognized, so `pqb fmt`
-renders it as a table and `format --html` draws it.
 `Skill` is the one document that keeps an explicit `kind` and `version`: it is
 a listing, not a resource stream.
 
@@ -88,7 +85,9 @@ Each kept `TableFile` records the probability it was kept with as
 prices its own storage. `bytemass` and `list suggestions` also record the
 footer's `created_by` as `writer`, so a suggestion's `remedy` matches what the
 file's writer can actually change; `get suggestion` writes the verdict
-(`verified`, `savings_bytes`). Scale
+(`verified`, `savings_bytes`). A `sample_rate` therefore rides on `TableFile`,
+`Blob`, `Column`, and `Suggestion`, so a downstream consumer can weight a
+sampled stream. Scale
 only the additive quantities by its inverse — `size_bytes`, `compressed_bytes`,
 `uncompressed_bytes`, `footer_bytes`, `unaccounted_bytes`, `dictionary_bytes`,
 `unencoded_bytes`, `value_count`,
@@ -99,10 +98,7 @@ from the weighted sums; `distinct_count` is not additive. A sum over the kept
 records alone is the sample, not the table — the coverage line on standard
 error says how many files and bytes it holds. A record that already carries a
 `sample_rate` composes with the smaller of the two probabilities, since both
-threshold the same hash. `summarize columns` applies the weight, so a sampled
-stream's rows estimate the table: the bytes, value counts, file count, and
-monthly cost are each scaled by the inverse of the rate, and `format --html`
-draws those estimates. A record with no positive size is an error, not a
+threshold the same hash. A record with no positive size is an error, not a
 silent drop.
 
 Filtering by path or partition is still a shell job on the `list files` stream
