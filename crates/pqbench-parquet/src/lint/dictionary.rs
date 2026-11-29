@@ -38,10 +38,18 @@ const MINIMUM_VALUES: usize = 32;
 /// The finding this column earns when its own chunk carries a dictionary page
 /// and the values are nearly unique.
 pub(super) fn detect_unique(sample: &ColumnSample<'_>) -> Option<Finding> {
-    if !dictionary_leaf(sample)
-        || !sample.chunk_has_dictionary
-        || sample.distinct_fraction() < UNIQUE_FRACTION
+    if !sample.chunk_has_dictionary {
+        return None;
+    }
+    // Every value is a dictionary index, so a dictionary too small to hold
+    // enough distinct values settles the question without decoding a cell.
+    if sample
+        .dictionary_distinct_upper_bound()
+        .is_some_and(|upper| upper < UNIQUE_FRACTION)
     {
+        return None;
+    }
+    if !dictionary_leaf(sample) || sample.distinct_fraction() < UNIQUE_FRACTION {
         return None;
     }
     Some(Finding {

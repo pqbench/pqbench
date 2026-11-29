@@ -35,6 +35,14 @@ pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
     if control::records(sample.mass, Encoding::DELTA_BINARY_PACKED) {
         return None;
     }
+    // A dictionary holding too few distinct values cannot be dense: no cell
+    // decode or hash is needed to reject it.
+    if sample
+        .dictionary_distinct_upper_bound()
+        .is_some_and(|upper| upper < DENSE_FRACTION)
+    {
+        return None;
+    }
     let values = sample.integers()?;
     if values.iter().filter(|value| value.is_some()).count() < 2
         || sample.distinct_fraction() < DENSE_FRACTION

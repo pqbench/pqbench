@@ -23,8 +23,19 @@ pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
     if sample.physical() != "INT64" || !plain_integer(sample) {
         return None;
     }
+    if let Some((first_value, last_value)) = sample.int64_bounds() {
+        if first_value < i64::from(i32::MIN) || last_value > i64::from(i32::MAX) {
+            return None;
+        }
+        return Some(finding(sample, first_value, last_value));
+    }
     let (first_value, last_value) = narrowable(sample.int64s()?)?;
-    Some(Finding {
+    Some(finding(sample, first_value, last_value))
+}
+
+/// The finding an `INT64` column earns once its range fits `INT32`.
+fn finding(sample: &ColumnSample<'_>, first_value: i64, last_value: i64) -> Finding {
+    Finding {
         message: format!(
             "INT64 values between {first_value} and {last_value} at {:.2} B/value \
              fit in INT32",
@@ -32,7 +43,7 @@ pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
         ),
         measure,
         detail: Detail::Plain,
-    })
+    }
 }
 
 /// A column type is a per-column change on every target.

@@ -42,7 +42,18 @@ pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
     }
     let (precision, scale) = decimal_type(sample)?;
     let width = narrow_width(precision)?;
-    narrowed_values(sample, width)?;
+    match sample.fixed_bounds() {
+        Some((first, last)) => {
+            let first_value = decode_decimal(first)?;
+            let last_value = decode_decimal(last)?;
+            if !fits_width(first_value, width) || !fits_width(last_value, width) {
+                return None;
+            }
+        }
+        None => {
+            narrowed_values(sample, width)?;
+        }
+    }
     let physical = match width {
         Width::Int32 => "INT32",
         Width::Int64 => "INT64",
@@ -57,6 +68,14 @@ pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
             int64: matches!(width, Width::Int64),
         },
     })
+}
+
+/// Whether a decimal value fits the integer width the rule narrows to.
+fn fits_width(value: i128, width: Width) -> bool {
+    match width {
+        Width::Int32 => i32::try_from(value).is_ok(),
+        Width::Int64 => i64::try_from(value).is_ok(),
+    }
 }
 
 /// A column type is a per-column change on every target.

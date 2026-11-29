@@ -20,7 +20,18 @@ pub const TEXT_TIMESTAMP_RULE: &str = "text-timestamp";
 /// The finding this column earns when every sampled non-null value parses as a
 /// timestamp.
 pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
-    if !sample.byte_array() || sample.cells().is_empty() {
+    if !sample.byte_array() {
+        return None;
+    }
+    let prefix = sample.prefix_bytes();
+    if prefix.is_empty()
+        || !prefix
+            .iter()
+            .all(|bytes| parse_timestamp(bytes.data()).is_some())
+    {
+        return None;
+    }
+    if sample.cells().is_empty() {
         return None;
     }
     let mut parsed = 0usize;

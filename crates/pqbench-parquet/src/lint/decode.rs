@@ -8,7 +8,7 @@
 //! [`super::lint_bytes`] work on the sample this module reports.
 
 use std::collections::HashSet;
-use std::hash::Hash;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -29,6 +29,10 @@ use super::Error;
 /// The bytes of a chunk's recorded `min_value` and `max_value` beyond the
 /// 64-byte length every writer that truncates statistics uses.
 const STATISTICS_TRUNCATE_LENGTH: u64 = 64;
+
+/// The most records one prefix read inspects before it gives up on finding a
+/// non-null byte value.
+const PREFIX_BATCH_ROWS: usize = 64;
 
 /// What a sample decoded: rows and the whole row groups they came from.
 #[derive(Clone, Copy, Default)]
@@ -82,7 +86,9 @@ impl DecodedCells {
 
 /// The fraction of non-null values that are distinct.
 fn distinct_share<T: Eq + Hash>(values: impl Iterator<Item = Option<T>>) -> f64 {
-    let mut distinct = HashSet::new();
+    let capacity = values.size_hint().0 / 4;
+    let mut distinct =
+        HashSet::with_capacity_and_hasher(capacity, BuildHasherDefault::<FxHasher>::default());
     let mut total = 0usize;
     for value in values {
         let Some(value) = value else { continue };
@@ -92,13 +98,79 @@ fn distinct_share<T: Eq + Hash>(values: impl Iterator<Item = Option<T>>) -> f64 
     distinct.len() as f64 / total.max(1) as f64
 }
 
+/// A fast, non-cryptographic hasher for the distinct-count set: FxHash's
+/// multiply-rotate, inlined so a column's values are hashed at memory speed
+/// without a dependency.
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    /// The odd multiplier FxHash uses to spread every word's bits.
+    const SEED: u64 = 0x517c_c1b7_2722_0a95;
+
+    /// Fold one 8-byte word into the state.
+    fn mix(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::SEED);
+    }
+}
+
+impl Hasher for FxHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.mix(u64::from_le_bytes(*chunk));
+        }
+        if !remainder.is_empty() {
+            let mut word = [0_u8; 8];
+            word[..remainder.len()].copy_from_slice(remainder);
+            self.mix(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    fn write_i64(&mut self, i: i64) {
+        self.mix(i.cast_unsigned());
+    }
+
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    fn write_i32(&mut self, i: i32) {
+        self.mix(u64::from(i.cast_unsigned()));
+    }
+
+    fn finish(&self) -> u64 {
+        let mut h = self.hash;
+        h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^ (h >> 31)
+    }
+}
+
 /// One column's representative row group chunk, as its footer records it.
 #[derive(Default)]
 pub(super) struct ChunkFacts {
     /// Non-null values in the chunk, from the footer counts.
     pub(super) non_null_value_count: u64,
+    /// The footer records the chunk's null count, so `non_null_value_count` is
+    /// a non-null count rather than every value.
+    pub(super) non_null_recorded: bool,
     /// The chunk's compressed bytes.
     pub(super) compressed_bytes: u64,
+    /// Exact `BYTE_ARRAY` min/max values recorded in the footer, when not
+    /// truncated.
+    pub(super) byte_bounds: Vec<ByteArray>,
+    /// The chunk's `INT64` value range, when the footer records one.
+    pub(super) int64_bounds: Option<(i64, i64)>,
+    /// The chunk's `FIXED_LEN_BYTE_ARRAY` value bounds, when the footer records
+    /// them.
+    pub(super) fixed_bounds: Option<(Vec<u8>, Vec<u8>)>,
     /// The chunk's dictionary page, as its footer records it.
     pub(super) dictionary: ChunkDictionary,
     /// A `FIXED_LEN_BYTE_ARRAY` leaf's value width.
@@ -186,8 +258,7 @@ impl ParquetSample {
         let Some(row_group) = self.row_group else {
             return Ok(ChunkFacts::default());
         };
-        let group = self.row_group_reader(row_group)?;
-        let meta = group.metadata().column(column_index);
+        let meta = self.metadata.row_group(row_group).column(column_index);
         let descr = self
             .metadata
             .file_metadata()
@@ -195,7 +266,14 @@ impl ParquetSample {
             .column(column_index);
         Ok(ChunkFacts {
             non_null_value_count: chunk_non_null(meta),
+            non_null_recorded: meta
+                .statistics()
+                .and_then(|statistics| statistics.null_count_opt())
+                .is_some(),
             compressed_bytes: u64::try_from(meta.compressed_size()).unwrap_or(0),
+            byte_bounds: byte_bounds(meta),
+            int64_bounds: int64_bounds(meta),
+            fixed_bounds: fixed_bounds(meta),
             dictionary: chunk_dictionary(meta),
             fixed_len: fixed_len(&descr),
             stats_excess_bytes: stats_excess_bytes(meta),
@@ -257,6 +335,43 @@ impl ParquetSample {
         Ok(read_pages)
     }
 
+    /// The sample chunk's first `limit` non-null `BYTE_ARRAY` values, read from
+    /// one small batch of records at a time so a text rule can reject a column
+    /// without decompressing its whole row group.
+    pub(super) fn decode_prefix_bytes(
+        &self,
+        column_index: usize,
+        limit: usize,
+    ) -> Result<Vec<ByteArray>, Error> {
+        let Some(row_group) = self.row_group else {
+            return Ok(Vec::new());
+        };
+        let descr = self
+            .metadata
+            .file_metadata()
+            .schema_descr()
+            .column(column_index);
+        if descr.physical_type() != PhysicalType::BYTE_ARRAY {
+            return Ok(Vec::new());
+        }
+        let group = self.row_group_reader(row_group)?;
+        let ColumnReader::ByteArrayColumnReader(mut reader) =
+            group.get_column_reader(column_index)?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut prefix = Vec::with_capacity(limit);
+        while prefix.len() < limit {
+            let cells = read_cells(&mut reader, descr.max_def_level(), PREFIX_BATCH_ROWS)?;
+            if cells.is_empty() {
+                break;
+            }
+            prefix.extend(cells.into_iter().flatten());
+        }
+        prefix.truncate(limit);
+        Ok(prefix)
+    }
+
     /// Open a typed column reader on the representative row group.
     pub(crate) fn column_reader(&self, column_index: usize) -> Result<Option<ColumnReader>, Error> {
         let Some(row_group) = self.row_group else {
@@ -264,29 +379,6 @@ impl ParquetSample {
         };
         let group = self.row_group_reader(row_group)?;
         Ok(Some(group.get_column_reader(column_index)?))
-    }
-
-    /// Whether a chunk's own data pages fell back to `PLAIN` beside a
-    /// dictionary, when the footer records no page encoding stats to say so.
-    pub(super) fn pages_fell_back(
-        &self,
-        column_index: usize,
-        has_dictionary: bool,
-    ) -> Option<bool> {
-        if !has_dictionary {
-            return Some(false);
-        }
-        let pages = self.chunk_pages(column_index).ok()?;
-        let mut plain = false;
-        let mut dictionary = false;
-        for page in pages.iter().filter(|page| page.data) {
-            match page.encoding {
-                Encoding::PLAIN => plain = true,
-                Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => dictionary = true,
-                _ => {}
-            }
-        }
-        Some(plain && dictionary)
     }
 
     /// The sample chunk's data pages' on-disk bytes, page header included, as
@@ -333,6 +425,49 @@ fn chunk_non_null(meta: &ColumnChunkMetaData) -> u64 {
         .and_then(|statistics| statistics.null_count_opt())
         .unwrap_or(0);
     values.saturating_sub(nulls)
+}
+
+/// Exact `BYTE_ARRAY` bounds recorded in the footer, when not truncated.
+fn byte_bounds(meta: &ColumnChunkMetaData) -> Vec<ByteArray> {
+    let Some(Statistics::ByteArray(stats)) = meta.statistics() else {
+        return Vec::new();
+    };
+    let mut bounds = Vec::new();
+    if stats.min_is_exact() {
+        if let Some(min) = stats.min_bytes_opt() {
+            bounds.push(ByteArray::from(min.to_vec()));
+        }
+    }
+    if stats.max_is_exact() {
+        if let Some(max) = stats.max_bytes_opt() {
+            bounds.push(ByteArray::from(max.to_vec()));
+        }
+    }
+    bounds
+}
+
+/// The chunk's recorded `INT64` value range, when the footer holds an exact one.
+fn int64_bounds(meta: &ColumnChunkMetaData) -> Option<(i64, i64)> {
+    match meta.statistics()? {
+        Statistics::Int64(stats) if stats.min_is_exact() && stats.max_is_exact() => {
+            stats.min_opt().copied().zip(stats.max_opt().copied())
+        }
+        _ => None,
+    }
+}
+
+/// The chunk's recorded `FIXED_LEN_BYTE_ARRAY` bounds, when the footer holds
+/// exact ones.
+fn fixed_bounds(meta: &ColumnChunkMetaData) -> Option<(Vec<u8>, Vec<u8>)> {
+    match meta.statistics()? {
+        Statistics::FixedLenByteArray(stats) if stats.min_is_exact() && stats.max_is_exact() => {
+            stats
+                .min_bytes_opt()
+                .zip(stats.max_bytes_opt())
+                .map(|(first, last)| (first.to_vec(), last.to_vec()))
+        }
+        _ => None,
+    }
 }
 
 /// The bytes a chunk's recorded `min_value` and `max_value` hold beyond the

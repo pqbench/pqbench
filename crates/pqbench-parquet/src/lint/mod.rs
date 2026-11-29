@@ -21,7 +21,7 @@
 //! decodes values runs on scalar leaves only, while a rule that reads page
 //! headers, raw page bytes, or footer metadata runs on any leaf, repeated ones
 //! included. A rule's footer facts are read from metadata; a column's cells are
-//! decoded once, and only when the first value rule reaches it.
+//! decoded once, and only when a rule actually reads its values.
 //!
 //! Three rules read no file at all: `tombstones`, `small-files`, and
 //! `delete-files` decide from the totals `list partitions` folded, so they hold
@@ -47,7 +47,7 @@ mod stats;
 mod text_timestamp;
 mod uuid;
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
@@ -87,6 +87,11 @@ const NOISE_FLOOR_BYTES: u64 = 64 * 1024;
 /// can hold hundreds of columns, so a column that cannot clear the noise floor
 /// is skipped before it is decoded.
 const LARGE_FILE_BYTES: u64 = 1024 * 1024;
+
+/// The most non-null values a text rule checks before it decodes the whole
+/// chunk: a handful of misses are enough to reject a column, and one page holds
+/// far more than this.
+const PREFIX_VALUES: usize = 32;
 
 /// The engine that will rewrite a file, and therefore the settings a
 /// suggestion names.
@@ -292,12 +297,42 @@ pub(crate) struct ColumnSample<'a> {
     /// asks, and empty for a leaf no rule re-encodes (`BOOLEAN`, `INT96`).
     // aipnaming: allow(aip-140/plural)
     cells: OnceCell<DecodedCells>,
+    /// A Parquet error from the infallible value accessors, surfaced once the
+    /// rule that triggered it has run.
+    error: RefCell<Option<Error>>,
+    /// The first few non-null byte values, read from one small page batch when
+    /// a text rule can reject the column without decoding the whole chunk.
+    // aipnaming: allow(aip-140/plural)
+    prefix_bytes: OnceCell<Vec<ByteArray>>,
+    /// The sample chunk's pages, read from the file once and shared by the
+    /// codec, page-size, fell-back, and dictionary-cardinality checks.
+    // aipnaming: allow(aip-140/plural)
+    pages: OnceCell<Vec<ChunkPage>>,
+    /// Whether the sample chunk's data pages fell back to PLAIN, once the page
+    /// headers have answered for a footer that counts no page encodings.
+    fell_back_cache: Cell<Option<bool>>,
+    /// The fraction of non-null values that are distinct, hashed once and
+    /// reused by the dictionary-like and Delta rules.
+    distinct_fraction: Cell<Option<f64>>,
     /// A `FIXED_LEN_BYTE_ARRAY` leaf's value width.
     fixed_len: Option<i32>,
     /// The sample chunk's real on-disk compressed bytes.
     chunk_compressed_bytes: u64,
     /// The sample chunk wrote a dictionary page.
     chunk_has_dictionary: bool,
+    /// The sample chunk's non-null value count from the footer.
+    chunk_non_null: u64,
+    /// The footer records the sample chunk's null count, so `chunk_non_null` is
+    /// a non-null count rather than every value.
+    non_null_recorded: bool,
+    /// Exact `BYTE_ARRAY` min/max values recorded in the footer.
+    byte_bounds: Vec<ByteArray>,
+    /// The sample chunk's recorded `INT64` value range, when the footer holds
+    /// one.
+    int64_bounds: Option<(i64, i64)>,
+    /// The sample chunk's recorded `FIXED_LEN_BYTE_ARRAY` value bounds, when the
+    /// footer holds them.
+    fixed_bounds: Option<(Vec<u8>, Vec<u8>)>,
     /// Bytes from the sample chunk's dictionary page offset to its first data
     /// page.
     chunk_dictionary_page_size: Option<usize>,
@@ -359,9 +394,19 @@ impl<'a> ColumnSample<'a> {
             parquet,
             column_index,
             cells: OnceCell::new(),
+            error: RefCell::new(None),
+            prefix_bytes: OnceCell::new(),
+            pages: OnceCell::new(),
+            fell_back_cache: Cell::new(None),
+            distinct_fraction: Cell::new(None),
             fixed_len: chunk.fixed_len,
             chunk_compressed_bytes: chunk.compressed_bytes,
             chunk_has_dictionary: chunk.dictionary.present,
+            chunk_non_null: chunk.non_null_value_count,
+            non_null_recorded: chunk.non_null_recorded,
+            byte_bounds: chunk.byte_bounds,
+            int64_bounds: chunk.int64_bounds,
+            fixed_bounds: chunk.fixed_bounds,
             chunk_dictionary_page_size: chunk
                 .dictionary
                 .page_size
@@ -372,14 +417,55 @@ impl<'a> ColumnSample<'a> {
         }))
     }
 
-    /// Decode the sample's cells, once, for the first value rule that asks.
-    fn ensure_cells(&self) -> Result<(), Error> {
-        if self.cells.get().is_none() {
-            let _ = self
-                .cells
-                .set(self.parquet.decode_cells(self.column_index)?);
+    /// The sample's cells, decoded once on the first value rule that asks. A
+    /// decode error is held for the caller that runs the rule, so the accessor
+    /// stays infallible: a rule never sees a corrupt chunk as values.
+    fn decoded(&self) -> &DecodedCells {
+        self.cells
+            .get_or_init(|| match self.parquet.decode_cells(self.column_index) {
+                Ok(cells) => cells,
+                Err(error) => {
+                    let _ = self.error.replace(Some(error));
+                    DecodedCells::None
+                }
+            })
+    }
+
+    /// The decode error a value accessor recorded, if any.
+    fn take_error(&self) -> Result<(), Error> {
+        match self.error.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    /// The first [`PREFIX_VALUES`] non-null byte values, so a text rule can
+    /// reject a column without decoding its whole chunk. Read from the chunk's
+    /// first pages when no rule has decoded the cells yet.
+    pub(super) fn prefix_bytes(&self) -> &[ByteArray] {
+        if !self.byte_bounds.is_empty() && self.cells.get().is_none() {
+            return &self.byte_bounds;
+        }
+        self.prefix_bytes.get_or_init(|| {
+            if let Some(DecodedCells::Bytes(cells)) = self.cells.get() {
+                return cells
+                    .iter()
+                    .flatten()
+                    .take(PREFIX_VALUES)
+                    .cloned()
+                    .collect();
+            }
+            match self
+                .parquet
+                .decode_prefix_bytes(self.column_index, PREFIX_VALUES)
+            {
+                Ok(prefix) => prefix,
+                Err(error) => {
+                    let _ = self.error.replace(Some(error));
+                    Vec::new()
+                }
+            }
+        })
     }
 
     /// Whether the leaf is a `BYTE_ARRAY`, the physical type the text rules
@@ -399,7 +485,7 @@ impl<'a> ColumnSample<'a> {
     /// The values one arm writes, in the leaf's physical shape. `None` for a
     /// leaf no rule re-encodes, so a rule that needs values never prices one.
     fn values(&self) -> Option<Values<'_>> {
-        match self.cells.get()? {
+        match self.decoded() {
             DecodedCells::Bytes(cells) => bytes_values(cells, self.physical(), self.fixed_len),
             DecodedCells::Int32(cells) if !cells.is_empty() => Some(Values::Int32(cells)),
             DecodedCells::Int64(cells) if !cells.is_empty() => Some(Values::Int64(cells)),
@@ -412,15 +498,15 @@ impl<'a> ColumnSample<'a> {
     /// The decoded byte cells: a byte leaf's values, as the text rules read
     /// them.
     fn cells(&self) -> &[Option<ByteArray>] {
-        match self.cells.get() {
-            Some(DecodedCells::Bytes(cells)) => cells,
+        match self.decoded() {
+            DecodedCells::Bytes(cells) => cells,
             _ => &[],
         }
     }
 
     /// The leaf's `INT64` values, as the narrowing rules read them.
     fn int64s(&self) -> Option<&[Option<i64>]> {
-        match self.cells.get()? {
+        match self.decoded() {
             DecodedCells::Int64(cells) => Some(cells),
             _ => None,
         }
@@ -428,7 +514,7 @@ impl<'a> ColumnSample<'a> {
 
     /// The leaf's values as `i64`, for the integer rules: an `INT32` widens.
     fn integers(&self) -> Option<Vec<Option<i64>>> {
-        match self.cells.get()? {
+        match self.decoded() {
             DecodedCells::Int32(cells) if !cells.is_empty() => {
                 Some(cells.iter().map(|cell| cell.map(i64::from)).collect())
             }
@@ -440,20 +526,71 @@ impl<'a> ColumnSample<'a> {
     /// The non-null values the sample decoded; 0 for a leaf no rule
     /// re-encodes.
     fn sampled_values(&self) -> usize {
-        self.cells.get().map_or(0, DecodedCells::non_null)
+        self.decoded().non_null()
     }
 
     /// The fraction of sampled non-null values that are distinct within the
     /// chunk (Parquet builds one dictionary per row-group column chunk).
     fn distinct_fraction(&self) -> f64 {
-        self.cells
-            .get()
-            .map_or(0.0, DecodedCells::distinct_fraction)
+        if let Some(fraction) = self.distinct_fraction.get() {
+            return fraction;
+        }
+        let fraction = self.decoded().distinct_fraction();
+        self.distinct_fraction.set(Some(fraction));
+        fraction
     }
 
-    /// The sample chunk's pages, read from the in-memory Parquet buffer.
-    pub(super) fn chunk_pages(&self) -> Result<Vec<ChunkPage>, Error> {
-        self.parquet.chunk_pages(self.column_index)
+    /// An upper bound on the distinct fraction, when the chunk's data pages are
+    /// all dictionary encoded: every value is an index into the one dictionary
+    /// page, so its entry count bounds the distinct values without decoding a
+    /// cell.
+    pub(super) fn dictionary_distinct_upper_bound(&self) -> Option<f64> {
+        if !self.chunk_has_dictionary || self.chunk_non_null == 0 || !self.non_null_recorded {
+            return None;
+        }
+        let pages = self.chunk_pages().ok()?;
+        let dictionary = pages.iter().find(|page| !page.data)?;
+        let mut data_pages = pages.iter().filter(|page| page.data).peekable();
+        data_pages.peek()?;
+        if !data_pages.all(|page| {
+            matches!(
+                page.encoding,
+                Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
+            )
+        }) {
+            return None;
+        }
+        let entry_bytes = match self.physical() {
+            "BYTE_ARRAY" | "INT32" | "FLOAT" => 4,
+            "INT64" | "DOUBLE" => 8,
+            "FIXED_LEN_BYTE_ARRAY" => usize::try_from(self.fixed_len?).ok()?.max(1),
+            _ => return None,
+        };
+        let max_distinct = dictionary.payload.len() / entry_bytes;
+        Some(max_distinct as f64 / self.chunk_non_null as f64)
+    }
+
+    /// The sample chunk's recorded `INT64` value range, when its footer holds
+    /// one.
+    fn int64_bounds(&self) -> Option<(i64, i64)> {
+        self.int64_bounds
+    }
+
+    /// The sample chunk's recorded `FIXED_LEN_BYTE_ARRAY` bounds, when its
+    /// footer holds them.
+    fn fixed_bounds(&self) -> Option<(&[u8], &[u8])> {
+        self.fixed_bounds
+            .as_ref()
+            .map(|(first, last)| (first.as_slice(), last.as_slice()))
+    }
+
+    /// The sample chunk's pages, read from the in-memory Parquet buffer once.
+    pub(super) fn chunk_pages(&self) -> Result<&[ChunkPage], Error> {
+        if let Some(pages) = self.pages.get() {
+            return Ok(pages.as_slice());
+        }
+        let pages = self.parquet.chunk_pages(self.column_index)?;
+        Ok(self.pages.get_or_init(|| pages).as_slice())
     }
 
     /// Open a typed column reader on the sample chunk.
@@ -465,12 +602,35 @@ impl<'a> ColumnSample<'a> {
     /// dictionary. The footer's page encoding stats answer without a page read;
     /// a footer that counts no page encodings leaves it to the page headers.
     fn fell_back(&self) -> bool {
-        if let Some(fell_back) = self.chunk_fell_back {
+        if let Some(fell_back) = self.fell_back_cache.get() {
             return fell_back;
         }
-        self.parquet
-            .pages_fell_back(self.column_index, self.chunk_has_dictionary)
-            .unwrap_or(false)
+        let fell_back = match self.chunk_fell_back {
+            Some(recorded) => recorded,
+            None => self.pages_show_fallback(),
+        };
+        self.fell_back_cache.set(Some(fell_back));
+        fell_back
+    }
+
+    /// Whether the chunk's own data pages mix PLAIN with a dictionary encoding.
+    fn pages_show_fallback(&self) -> bool {
+        if !self.chunk_has_dictionary {
+            return false;
+        }
+        let Ok(pages) = self.chunk_pages() else {
+            return false;
+        };
+        let mut plain = false;
+        let mut dictionary = false;
+        for page in pages.iter().filter(|page| page.data) {
+            match page.encoding {
+                Encoding::PLAIN => plain = true,
+                Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => dictionary = true,
+                _ => {}
+            }
+        }
+        plain && dictionary
     }
 
     /// The dictionary page size limit that reproduces the sample chunk's own
@@ -779,15 +939,17 @@ fn first_rule(
         if (rule.scope)(target, Choice::None).is_none() {
             continue;
         }
-        if rule.values {
-            sample.ensure_cells()?;
-        }
-        let Some(outcome) = measure_rule(rule, sample, target)? else {
+        let outcome = measure_rule(rule, sample, target)?;
+        // A value rule may have hit a corrupt chunk while detecting; surface it
+        // rather than letting the next rule read an empty sample.
+        sample.take_error()?;
+        let Some(outcome) = outcome else {
             continue;
         };
         *claimed = true;
         return Ok(Some(outcome));
     }
+    sample.take_error()?;
     Ok(None)
 }
 
@@ -799,7 +961,9 @@ fn stats_outcome(sample: &ColumnSample<'_>, target: Target) -> Result<Option<Out
     if (rule.scope)(target, Choice::None).is_none() {
         return Ok(None);
     }
-    measure_rule(rule, sample, target)
+    let outcome = measure_rule(rule, sample, target)?;
+    sample.take_error()?;
+    Ok(outcome)
 }
 
 /// One rule's detection and control over `sample`, when the control proves a
@@ -809,7 +973,11 @@ fn measure_rule(
     sample: &ColumnSample<'_>,
     target: Target,
 ) -> Result<Option<Outcome>, Error> {
-    let Some(finding) = (rule.detect)(sample) else {
+    let finding = (rule.detect)(sample);
+    // Detection is what decodes a column's cells, so a corrupt chunk surfaces
+    // here, before the control could measure an empty sample.
+    sample.take_error()?;
+    let Some(finding) = finding else {
         return Ok(None);
     };
     let Some(measurement) = (finding.measure)(sample)? else {

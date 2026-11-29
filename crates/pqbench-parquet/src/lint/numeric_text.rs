@@ -95,13 +95,25 @@ pub(super) fn setting(target: Target, entries: &[&Verified<'_>]) -> Option<Strin
 /// What the column's values spell, and the fraction that spells it, when the
 /// leaf is a scalar text leaf whose values are nearly all canonical numbers.
 fn numeric_text(sample: &ColumnSample<'_>) -> Option<(Numbers, f64)> {
-    if !sample.byte_array() || sample.cells().is_empty() || !text_leaf(sample) {
+    if !sample.byte_array() || !text_leaf(sample) {
+        return None;
+    }
+    let prefix = sample.prefix_bytes();
+    if prefix.is_empty()
+        || !prefix
+            .iter()
+            .all(|bytes| parse_number(bytes.data()).is_some())
+    {
+        return None;
+    }
+    let cells = sample.cells();
+    if cells.is_empty() {
         return None;
     }
     let mut counted = 0usize;
     let mut integers = 0usize;
     let mut numbers = 0usize;
-    for bytes in sample.cells().iter().flatten() {
+    for bytes in cells.iter().flatten() {
         counted += 1;
         match parse_number(bytes.data()) {
             Some(Number::Integer(_)) => {

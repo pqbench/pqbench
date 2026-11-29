@@ -19,6 +19,14 @@ pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
     if !sample.byte_array() {
         return None;
     }
+    let prefix = sample.prefix_bytes();
+    if prefix.is_empty()
+        || !prefix
+            .iter()
+            .all(|bytes| parse_uuid(bytes.data()).is_some())
+    {
+        return None;
+    }
     let mut annotated = true;
     for bytes in sample.cells().iter().flatten() {
         let uuid = parse_uuid(bytes.data())?;

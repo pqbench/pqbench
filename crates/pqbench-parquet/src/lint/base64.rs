@@ -41,7 +41,14 @@ const PRINTABLE_FRACTION: f64 = 0.75;
 /// The finding this column earns when nearly every sampled non-null value is
 /// Base64 text of binary bytes.
 pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
-    if !sample.byte_array() || sample.cells().is_empty() {
+    if !sample.byte_array() {
+        return None;
+    }
+    let prefix = sample.prefix_bytes();
+    if prefix.is_empty() || !prefix.iter().all(|bytes| decode(bytes.data()).is_some()) {
+        return None;
+    }
+    if sample.cells().is_empty() {
         return None;
     }
     let mut counted = 0usize;
