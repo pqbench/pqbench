@@ -6,29 +6,59 @@
 //! `_etag` and `_last_processed_time` are the state, and its script is the
 //! transition. A finished partition is an instant no-op; a failed one keeps its
 //! `{directory}.failed/` files and the command that fixes it.
+//!
+//! The run is one thread: it starts child processes while fewer than `jobs` are
+//! active, polls the active ones, and sleeps a few milliseconds between polls.
+//! No worker threads, no channels, no shared queue — the driver's state is the
+//! two lists it walks.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pqbench_model_v1::Partition;
 use serde::Serialize;
 
-use crate::process::Runner;
+use crate::process::{Runner, Spawned};
 use crate::run_control;
 use crate::scripts::{self, Scripts};
 use crate::store;
 use crate::RunArgs;
 
-#[derive(Clone)]
 struct Job {
     directory: PathBuf,
     partition: PathBuf,
     sample: Option<PathBuf>,
     etag: String,
     file_count: u64,
+    /// The file this job's standard error is written to.
+    stderr: PathBuf,
+}
+
+impl Job {
+    /// The script's arguments: the result directory, the partition record, the
+    /// sample record (empty when the walk named none), and the walk's etag.
+    fn arguments(&self) -> Vec<String> {
+        vec![
+            self.directory.to_string_lossy().into_owned(),
+            self.partition.to_string_lossy().into_owned(),
+            self.sample
+                .as_deref()
+                .map(|sample| sample.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            self.etag.clone(),
+        ]
+    }
+
+    /// The environment this job adds to the run's: its file count and the
+    /// moment it started.
+    fn environment(&self, base: &[(String, String)]) -> Vec<(String, String)> {
+        let mut environment = base.to_vec();
+        environment.push(("PQB_FILE_COUNT".into(), self.file_count.to_string()));
+        environment.push(("PQB_NOW_MS".into(), now_ms().to_string()));
+        environment
+    }
 }
 
 pub(crate) fn run(args: &RunArgs) -> Result<(), String> {
@@ -60,7 +90,7 @@ pub(crate) fn run(args: &RunArgs) -> Result<(), String> {
     }
 
     let failures = process(
-        runner,
+        &runner,
         &store,
         &scripts.process,
         &environment,
@@ -99,84 +129,75 @@ fn walk(
             .map(|tables| store::absolute(tables).to_string_lossy().into_owned())
             .unwrap_or_default(),
     ];
-    runner
-        .run_unbounded(&scripts.walk, &arguments, environment)
-        .map(|_| ())
+    runner.run_unbounded(store, &scripts.walk, &arguments, environment)
 }
 
 /// Process the partitions with at most `jobs` scripts at once, preserving each
 /// failure's files and returning its message.
+///
+/// One loop: start jobs while there is room, poll the active ones, and sleep
+/// briefly only when nothing finished on this pass. A finished job's stages are
+/// removed; a failed one keeps its files under `{directory}.failed/`.
 fn process(
-    runner: Runner,
+    runner: &Runner,
     store: &Path,
     process_script: &Path,
     environment: &[(String, String)],
     jobs: Vec<Job>,
     parallel: usize,
 ) -> Vec<String> {
-    if jobs.is_empty() {
-        return Vec::new();
-    }
-    let count = jobs.len();
-    let queue = Arc::new(Mutex::new(VecDeque::from(jobs)));
-    let failures = Arc::new(Mutex::new(Vec::new()));
-    let workers = parallel.max(1).min(count);
-    let runner = Arc::new(runner);
-    let mut handles = Vec::new();
-    for _ in 0..workers {
-        let queue = Arc::clone(&queue);
-        let failures = Arc::clone(&failures);
-        let runner = Arc::clone(&runner);
-        let store = store.to_path_buf();
-        let process_script = process_script.to_path_buf();
-        let environment = environment.to_vec();
-        handles.push(std::thread::spawn(move || loop {
-            let job = queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pop_front();
-            let Some(job) = job else {
+    let workers = parallel.max(1);
+    let mut pending: VecDeque<Job> = jobs.into();
+    let mut active: Vec<(Job, Spawned)> = Vec::new();
+    let mut failures = Vec::new();
+    loop {
+        while active.len() < workers {
+            let Some(job) = pending.pop_front() else {
                 break;
             };
-            let arguments = vec![
-                job.directory.to_string_lossy().into_owned(),
-                job.partition.to_string_lossy().into_owned(),
-                job.sample
-                    .as_deref()
-                    .map(|sample| sample.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                job.etag.clone(),
-            ];
-            let mut job_environment = environment.clone();
-            job_environment.push(("PQB_FILE_COUNT".into(), job.file_count.to_string()));
-            job_environment.push(("PQB_NOW_MS".into(), now_ms().to_string()));
-            let outcome = runner.run(&process_script, &arguments, &job_environment);
+            match runner.spawn(
+                process_script,
+                &job.arguments(),
+                &job.environment(environment),
+                &job.stderr,
+            ) {
+                Ok(spawned) => active.push((job, spawned)),
+                Err(error) => {
+                    store::remove_stages(&job.directory);
+                    failures.push(preserve(store, &job, &error));
+                }
+            }
+        }
+        if active.is_empty() {
+            break;
+        }
+        let mut finished = false;
+        let mut index = 0;
+        while index < active.len() {
+            let outcome = active[index].1.poll();
+            let outcome = match outcome {
+                Ok(None) => {
+                    index += 1;
+                    continue;
+                }
+                Ok(Some(outcome)) => outcome,
+                Err(error) => Err(error),
+            };
+            let (job, spawned) = active.swap_remove(index);
+            // Dropping the handle kills the script's process group, so a stray
+            // background command cannot outlive the step.
+            drop(spawned);
             store::remove_stages(&job.directory);
             if let Err(error) = outcome {
-                let message = preserve(&store, &job, &error);
-                failures
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(message);
+                failures.push(preserve(store, &job, &error));
             }
-        }));
-    }
-    for handle in handles {
-        if let Err(error) = handle.join() {
-            let message = error
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| error.downcast_ref::<&str>().map(|text| (*text).to_string()))
-                .unwrap_or_else(|| "a worker panicked".to_string());
-            failures
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(message);
+            finished = true;
+        }
+        if !finished {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
-    Arc::try_unwrap(failures)
-        .map(|failures| failures.into_inner().unwrap_or_default())
-        .unwrap_or_default()
+    failures
 }
 
 /// Keep a failed partition's input files under `{directory}.failed/`, and say
@@ -244,6 +265,7 @@ fn create_job(
         sample: sample_file,
         etag: partition.etag.clone(),
         file_count: partition.file_count,
+        stderr: jobs_directory.join(format!("{at}.stderr")),
     })
 }
 
@@ -255,17 +277,10 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
 }
 
 fn base_environment(args: &RunArgs) -> Vec<(String, String)> {
-    let mut environment = vec![(
+    vec![(
         "PQB_LOW_NETWORK".to_string(),
         if args.low_network { "1" } else { "0" }.to_string(),
-    )];
-    if let Some(socket) = &args.daemon_socket {
-        environment.push((
-            "PQB_DAEMON_SOCK".to_string(),
-            store::absolute(socket).to_string_lossy().into_owned(),
-        ));
-    }
-    environment
+    )]
 }
 
 fn now_ms() -> u64 {

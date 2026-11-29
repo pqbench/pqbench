@@ -64,21 +64,21 @@ The environment overrides the selected profile:
 | `PQB_TOKEN` | bearer PAT (`dapi-…`) or OAuth token; catalog reads and vending |
 | `PQB_CLIENT_ID` / `PQB_CLIENT_SECRET` | a service principal, minting the bearer when no token is set |
 | `PQB_TABLE_FORMAT` | `unity` (the default) or `iceberg` |
-| `PQB_TABLE_FAN_OUT` | tables in flight for `get table` (default: the core count) |
+| `PQB_CATALOG_RPS` | catalog requests a second (default: 15 under Unity, unpaced under Iceberg; `0` is unpaced) |
+| `PQB_TABLE_FAN_OUT` | tables in flight for `get table` (default: 8) |
 | `DATABRICKS_HOST` / `DATABRICKS_TOKEN` | a lower-priority fallback for the endpoint and bearer |
 | `DATABRICKS_CLIENT_ID` / `DATABRICKS_CLIENT_SECRET` | the same fallback for a service principal |
 | `AWS_*` | object-store region and ambient credentials, read by the storage client |
-| `PQB_DAEMON_SOCK` | override the daemon socket path (a sidecar or a test) |
 
 `pqb setup` prints the resolved endpoint, bearer, and dialect for the shell to
 evaluate; a service principal's bearer is minted for the export, and the secret
 is never printed. `pqb setup --check` prints no exports: it reports the resolved
 configuration, the credential, and the endpoint's answer as three `ok`/`fail`
 lines, and exits non-zero when any check failed. A later layer wins, so the
-environment can override the profile. `pqb daemon start` runs the daemon for
-those values, minting and refreshing a service principal's bearer; without it
-each command vends directly, which is correct but asks the catalog once per
-stage.
+environment can override the profile. A command mints a service principal's
+bearer in the process and refreshes it before it expires; its lease cache asks
+the catalog once per table, and its pacer spaces the catalog requests at
+`catalog-rps` (15/s under Unity by default).
 
 ```console run
 $ PQB_CONFIG_FILE=examples/pqbenchrc pqb setup --profile iceberg

@@ -24,7 +24,7 @@ pub(crate) struct PriceArgs {
 /// reported and writes nothing; the others still do.
 pub(crate) async fn run(
     lake: &pqbench::Lake,
-    daemon: &crate::daemon::Daemon,
+    leases: &crate::leases::Leases,
     args: &PriceArgs,
 ) -> Result<(), CliError> {
     let parents = parse::parents::<v1::Partition>("get partition-price").await?;
@@ -36,7 +36,7 @@ pub(crate) async fn run(
             let table = v1::Partition::parse_name(&reference)
                 .map(|(catalog, schema, table, _)| v1::name::table(&catalog, &schema, &table))
                 .unwrap_or_default();
-            let env = daemon.resolve_env(&table).await?;
+            let env = leases.resolve_env(&table).await?;
             let credentials = v1::Credentials::from_env(&env);
             let lake = lake.with_lease(Some(&credentials));
             pqbench::partition::price::price(&lake, &partition)

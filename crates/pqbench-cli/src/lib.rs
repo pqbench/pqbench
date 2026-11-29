@@ -9,7 +9,6 @@ mod bytemass;
 mod catalog;
 mod compression;
 mod config;
-mod daemon;
 mod diff;
 mod document;
 mod emit;
@@ -18,6 +17,7 @@ mod file;
 mod format;
 mod get;
 mod help;
+mod leases;
 mod lint;
 mod list;
 mod lz;
@@ -123,13 +123,6 @@ enum Command {
     )]
     Sample(sample::SampleArgs),
     #[command(
-        about = help::DAEMON_ABOUT,
-        long_about = help::DAEMON_LONG_ABOUT,
-        after_help = help::DAEMON_AFTER,
-        after_long_help = help::DAEMON_AFTER
-    )]
-    Daemon(daemon::DaemonArgs),
-    #[command(
         about = help::PROFILE_ABOUT,
         long_about = help::PROFILE_LONG_ABOUT,
         after_help = help::PROFILE_AFTER,
@@ -179,14 +172,6 @@ pub async fn run() -> ExitCode {
 
 /// Resolve the shared configuration and context once, then run the command.
 async fn dispatch(cli: Cli) -> Result<(), CliError> {
-    // `daemon stop/status` with an explicit socket need no profile, endpoint,
-    // or token; resolve them from an empty configuration.
-    if let Command::Daemon(args) = &cli.command {
-        if args.socket_only() {
-            let workspace = pqbench::Workspace::new(pqbench::Config::default())?;
-            return daemon::run(&workspace, args).await;
-        }
-    }
     let config = config::resolve(
         cli.command.name(),
         &cli.config,
@@ -194,22 +179,20 @@ async fn dispatch(cli: Cli) -> Result<(), CliError> {
     )?;
     let workspace = pqbench::Workspace::new(config)?;
     let lake = pqbench::Lake::new(&workspace);
-    let daemon = daemon::Daemon::client(workspace.clone());
-    // The catalog levels send their requests through the daemon; the daemon
-    // itself keeps the plain workspace, which reads its own endpoint.
-    let catalog_workspace = daemon.http_workspace();
+    // The lease cache shares the workspace: one catalog identity, one pacer,
+    // one minted bearer. Catalog levels take the workspace itself.
+    let leases = leases::Leases::new(workspace.clone());
     match cli.command {
         Command::Diff(args) => diff::run(&lake, &args).await,
         Command::Lz(args) => lz::run(&args).await,
         Command::Compression(args) => compression::run(&args).await,
-        Command::Bytemass(args) => bytemass::run(&lake, &daemon, &args).await,
-        Command::Get(args) => get::run(&catalog_workspace, &lake, &daemon, &args).await,
+        Command::Bytemass(args) => bytemass::run(&lake, &leases, &args).await,
+        Command::Get(args) => get::run(&workspace, &lake, &leases, &args).await,
         Command::Format(args) => format::run(&args).await,
         Command::TableFile(args) => table_file::run(&args).await,
-        Command::Download(args) => file::download::run(&lake, &daemon, &args).await,
-        Command::List(args) => list::run(&catalog_workspace, &lake, &daemon, &args).await,
+        Command::Download(args) => file::download::run(&lake, &leases, &args).await,
+        Command::List(args) => list::run(&workspace, &lake, &leases, &args).await,
         Command::Sample(args) => sample::run(&args).await,
-        Command::Daemon(args) => daemon::run(&workspace, &args).await,
         Command::Profile(args) => profile::run(&args).await,
         Command::Summarize(args) => summarize::run(&args).await,
         Command::Skill(args) => skill::run(&args),
@@ -231,7 +214,6 @@ impl Command {
             Command::Download(_) => "download",
             Command::List(args) => args.name(),
             Command::Sample(args) => args.name(),
-            Command::Daemon(_) => "daemon",
             Command::Profile(_) => "profile",
             Command::Summarize(args) => args.name(),
             Command::Skill(_) => "skill",
@@ -244,7 +226,6 @@ impl Command {
     fn requires_endpoint(&self) -> bool {
         match self {
             Command::Get(args) => args.requires_endpoint(),
-            Command::Daemon(args) => args.requires_endpoint(),
             Command::List(args) => args.requires_endpoint(),
             _ => false,
         }

@@ -27,7 +27,7 @@ pub(crate) struct ListArgs {
 /// and writes nothing; the others still do.
 pub(crate) async fn run(
     lake: &pqbench::Lake,
-    daemon: &crate::daemon::Daemon,
+    leases: &crate::leases::Leases,
     args: &ListArgs,
 ) -> Result<(), CliError> {
     let parents = parse::parents::<v1::Table>("list partitions").await?;
@@ -36,7 +36,7 @@ pub(crate) async fn run(
         args.fan_out,
         move |table: v1::Table| async move {
             let reference = table.name.clone();
-            let env = daemon.resolve_env(&reference).await?;
+            let env = leases.resolve_env(&reference).await?;
             let credentials = v1::Credentials::from_env(&env);
             let lake = lake.with_lease(Some(&credentials));
             let partitions = pqbench::partition::list::list(&lake, &table)

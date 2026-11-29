@@ -6,7 +6,7 @@
 //! bounds concurrency and preserves a failure; the scripts are the work and can
 //! be run by hand.
 //!
-//! There is no daemon, socket, map, state machine, retry, or checkpoint. A
+//! There is no socket, map, state machine, retry, or checkpoint. A
 //! partition is done when its directory's `_etag` equals the walk's etag and it
 //! has `_last_processed_time`; running its script again is an instant no-op.
 //!
@@ -75,9 +75,6 @@ pub(crate) struct RunArgs {
     /// the driver's store: its scripts, listing, and result directories
     #[arg(long, env = store::STORE_ENV, value_name = "DIR")]
     pub store: PathBuf,
-    /// the daemon socket the worker commands talk to
-    #[arg(long, value_name = "PATH")]
-    pub daemon_socket: Option<PathBuf>,
     /// the pqbench binary the scripts run (default: the one beside this executable)
     #[arg(long, value_name = "BIN")]
     pub pqbench: Option<PathBuf>,

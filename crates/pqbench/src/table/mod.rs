@@ -11,12 +11,11 @@
 //! `bytemass`.
 //!
 //! Enable the `delta` feature to load Delta logs; Iceberg needs `iceberg`
-//! (`iceberg-s3` for S3).
+//! (`iceberg-s3` for S3). Both loaders live in `third_party`.
 
 pub mod get;
 pub mod list;
 
-mod iceberg;
 mod selection;
 pub use selection::FileSelection;
 
@@ -29,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::third_party::delta;
+use crate::third_party::iceberg;
 use crate::third_party::object_store;
 use crate::v1;
 use crate::Lake;
@@ -55,7 +55,12 @@ pub enum Error {
     /// A log record or metadata document was not valid JSON.
     Json(serde_json::Error),
     /// An Avro manifest could not be read.
-    Avro(crate::third_party::avro::Error),
+    Avro {
+        /// What was being read (`"manifest list"`, `"manifest"`).
+        kind: &'static str,
+        /// The underlying Avro failure.
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     /// The object store or a backend store failed.
     Storage(Box<dyn std::error::Error + Send + Sync>),
     /// The snapshot could not be resolved by the format's own loader.
@@ -74,7 +79,7 @@ impl std::fmt::Display for Error {
             Error::Uri(_) => write!(f, "invalid table URI"),
             Error::Io { path, .. } => write!(f, "cannot read {path}"),
             Error::Json(_) => write!(f, "the document was not valid JSON"),
-            Error::Avro(_) => write!(f, "an Avro manifest could not be read"),
+            Error::Avro { kind, .. } => write!(f, "cannot read the {kind}"),
             Error::Storage(_) => write!(f, "object storage failed"),
             Error::Snapshot(_) => write!(f, "the snapshot could not be resolved"),
         }
@@ -87,7 +92,7 @@ impl std::error::Error for Error {
             Error::Uri(error) => Some(error),
             Error::Io { source, .. } => Some(source),
             Error::Json(error) => Some(error),
-            Error::Avro(error) => Some(error),
+            Error::Avro { source, .. } => Some(source.as_ref()),
             Error::Storage(error) => Some(error.as_ref()),
             Error::Snapshot(error) => Some(error.as_ref()),
             Error::Missing(_) | Error::Unrecognized(_) | Error::Invalid(_) => None,
@@ -116,6 +121,9 @@ pub type FileStream<'a> = BoxStream<'a, Result<v1::TableFile, Error>>;
 /// The variants can arrive in any order: a `Removed` entry for a path may
 /// follow a live `Active` entry for the same path, so a caller cancels
 /// tombstones by path, not by the order the stream yields them in.
+// Neither loader compiled: nothing constructs the variants, but the stream
+// types stay for the featureless stubs.
+#[cfg_attr(not(any(feature = "delta", feature = "iceberg")), allow(dead_code))]
 pub(crate) enum SnapshotFile {
     /// An active data file in the snapshot.
     Active(v1::TableFile),
@@ -433,6 +441,7 @@ async fn probe(lake: &Lake, uri: &str, relative: &str) -> Result<bool, Error> {
 
 /// A data path that stays inside the table: empty, absolute, or URI paths
 /// are rejected here, once, for both the local and the object adapters.
+#[cfg_attr(not(any(feature = "delta", feature = "iceberg")), allow(dead_code))]
 pub(crate) fn relative_data_path(relative: &str) -> Result<&Path, Error> {
     let path = Path::new(relative);
     if relative.is_empty()

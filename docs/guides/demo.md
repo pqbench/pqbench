@@ -61,8 +61,8 @@ $ cat docker/e2e-lakehouse/table.ndjson \
 ```
 
 The `list files` stream carries no credentials. `bytemass` resolves the
-table's lease for itself — through the daemon when one is running, else from
-the catalog — and reads the file its `blob` names.
+table's lease for itself — a direct catalog call, cached in the process — and
+reads the file its `blob` names.
 
 ## A table's files
 
@@ -93,13 +93,13 @@ label   BYTE_ARRAY  SNAPPY  dict         72          43      24.00       3
 
 The catalog comes from the environment (`PQB_ENDPOINT`, `PQB_TOKEN`). The
 dialect is declared, not probed: `PQB_TABLE_FORMAT` is `unity` (the default) or
-`iceberg`. `pqb daemon start` keeps the vended leases across the pipeline, then
-the walk descends `list catalogs` → `list schemas` → `list tables`, enriches
-each table, and lists its files:
+`iceberg`. Each command caches the leases it resolves and paces its own
+catalog requests (`--catalog-rps`, 15/s under Unity), then the walk descends
+`list catalogs` → `list schemas` → `list tables`, enriches each table, and
+lists its files:
 
 ```console no-run
 $ export PQB_ENDPOINT=… PQB_TOKEN=…
-$ pqb daemon start
 $ echo '"CAT.SCHEMA"' | pqb ls tables |
     pqb get table |
     pqb ls files |

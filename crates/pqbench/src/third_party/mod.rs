@@ -7,7 +7,7 @@
 //! (the `parquet` crate and the codecs it reads) is not wrapped: it sits behind
 //! `pqbench-parquet`'s own modules, with no feature flag to isolate.
 
-pub mod avro;
 pub mod delta;
+pub mod iceberg;
 pub mod object_store;
 pub mod reqwest;

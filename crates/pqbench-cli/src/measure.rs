@@ -31,7 +31,7 @@ pub(crate) async fn blob(
 /// sample rate is outside `(0, 1]`, or the footer cannot be read.
 pub(crate) async fn table_file(
     lake: &pqbench::Lake,
-    daemon: &crate::daemon::Daemon,
+    leases: &crate::leases::Leases,
     file: &v1::TableFile,
     local: Option<&std::path::Path>,
 ) -> Result<bytemass::MeasuredFile, CliError> {
@@ -47,7 +47,7 @@ pub(crate) async fn table_file(
             return Err(format!("a table file's sample rate must be in (0, 1], not {rate}").into());
         }
     }
-    let env = daemon.resolve_env(&table).await?;
+    let env = leases.resolve_env(&table).await?;
     let credentials = v1::Credentials::from_env(&env);
     let lake = lake.with_lease(Some(&credentials));
     let measured = blob(&lake, name, local).await?;

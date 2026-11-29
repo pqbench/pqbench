@@ -36,17 +36,17 @@ enum ListCollection {
 pub(crate) async fn run(
     workspace: &pqbench::Workspace,
     lake: &pqbench::Lake,
-    daemon: &crate::daemon::Daemon,
+    leases: &crate::leases::Leases,
     args: &ListArgs,
 ) -> Result<(), CliError> {
     match &args.collection {
         ListCollection::Catalogs(args) => crate::catalog::list::run(workspace, args).await,
         ListCollection::Schemas(args) => crate::schema::list::run(workspace, args).await,
         ListCollection::Tables(args) => crate::table::list::run(workspace, args).await,
-        ListCollection::Files(args) => crate::file::list::run(lake, daemon, args).await,
-        ListCollection::Partitions(args) => crate::partition::list::run(lake, daemon, args).await,
+        ListCollection::Files(args) => crate::file::list::run(lake, leases, args).await,
+        ListCollection::Partitions(args) => crate::partition::list::run(lake, leases, args).await,
         ListCollection::PartitionVersions(args) => crate::partition::version::run(args).await,
-        ListCollection::Columns(args) => crate::bytemass::run(lake, daemon, args).await,
+        ListCollection::Columns(args) => crate::bytemass::run(lake, leases, args).await,
         ListCollection::Suggestions(args) => crate::lint::run(args).await,
     }
 }

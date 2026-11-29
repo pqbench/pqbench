@@ -2,7 +2,7 @@
 
 //! The driver's blackbox tests: the two scripts, the idempotency they give,
 //! pruning, the CLI readers, and the manual re-run that fixes a failed
-//! partition. No catalog daemon runs here, so every table is local.
+//! partition. No catalog runs here, so every table is local.
 
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -22,7 +22,6 @@ fn pqbench() -> Command {
         .env("PQB_CONFIG_FILE", "/dev/null")
         .env("PQB_ENDPOINT", "http://127.0.0.1:1")
         .env_remove("PQB_PROFILE")
-        .env_remove("PQB_DAEMON_SOCK")
         .env_remove("PQB_DRIVER_STORE");
     command
 }
@@ -33,7 +32,6 @@ fn driver() -> Command {
         .env("PQB_CONFIG_FILE", "/dev/null")
         .env("PQB_ENDPOINT", "http://127.0.0.1:1")
         .env_remove("PQB_PROFILE")
-        .env_remove("PQB_DAEMON_SOCK")
         .env_remove("PQB_DRIVER_STORE");
     command
 }

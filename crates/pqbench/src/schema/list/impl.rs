@@ -101,10 +101,9 @@ async fn unity_page(
             dialect::encode(catalog)
         ),
     };
-    let page: SchemasPage =
-        crate::http::get_json(workspace, &url, workspace.config().token.as_deref())
-            .await
-            .map_err(Error::Http)?;
+    let page: SchemasPage = crate::http::get_json(workspace, &url)
+        .await
+        .map_err(Error::Http)?;
     let rows = page
         .schemas
         .into_iter()
@@ -140,10 +139,9 @@ async fn iceberg_page(
         ),
         None => format!("{base}/namespaces"),
     };
-    let page: NamespacesPage =
-        crate::http::get_json(workspace, &url, workspace.config().token.as_deref())
-            .await
-            .map_err(Error::Http)?;
+    let page: NamespacesPage = crate::http::get_json(workspace, &url)
+        .await
+        .map_err(Error::Http)?;
     let rows = page
         .namespaces
         .into_iter()

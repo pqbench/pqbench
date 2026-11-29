@@ -12,7 +12,6 @@ use apache_avro::{Schema, Writer};
 use futures_util::TryStreamExt;
 use pqbench::bytemass::read_file_masses;
 use pqbench::table::{self, LoadRequest};
-use pqbench::third_party::avro::Value as Avro2;
 use pqbench::v1::{self, TableFormat};
 use serde::Serialize;
 use serde_json::json;
@@ -925,73 +924,6 @@ async fn every_known_format_version_loads_and_no_other_does() {
         .to_string();
         assert!(err.contains("unsupported Iceberg format version"), "{err}");
     }
-}
-
-#[test]
-fn avro_values_keep_their_types() {
-    const SCHEMA: &str = r#"{
-      "type": "record", "name": "entry", "fields": [
-        {"name": "nothing", "type": "null"},
-        {"name": "flag", "type": "boolean"},
-        {"name": "small", "type": "int"},
-        {"name": "big", "type": "long"},
-        {"name": "text", "type": "string"},
-        {"name": "blob", "type": "bytes"},
-        {"name": "day", "type": {"type": "int", "logicalType": "date"}},
-        {"name": "moment", "type": {"type": "long", "logicalType": "timestamp-micros"}},
-        {"name": "local", "type": {"type": "long", "logicalType": "local-timestamp-micros"}},
-        {"name": "amount", "type": {"type": "bytes", "logicalType": "decimal", "precision": 9, "scale": 2}},
-        {"name": "maybe", "type": ["null", "string"]},
-        {"name": "body", "type": {"type": "record", "name": "inner", "fields": [{"name": "leaf", "type": "int"}]}}
-      ]
-    }"#;
-    let schema = Schema::parse_str(SCHEMA).unwrap();
-    let mut writer = Writer::new(&schema, Vec::new());
-    writer
-        .append(Avro::Record(vec![
-            ("nothing".into(), Avro::Null),
-            ("flag".into(), Avro::Boolean(true)),
-            ("small".into(), Avro::Int(-3)),
-            ("big".into(), Avro::Long(1 << 40)),
-            ("text".into(), Avro::String("eu".into())),
-            ("blob".into(), Avro::Bytes(vec![0x0f])),
-            ("day".into(), Avro::Date(20_089)),
-            (
-                "moment".into(),
-                Avro::TimestampMicros(1_735_689_600_000_000),
-            ),
-            (
-                "local".into(),
-                Avro::LocalTimestampMicros(1_735_689_600_000_000),
-            ),
-            (
-                "amount".into(),
-                Avro::Decimal(apache_avro::Decimal::from(vec![0x30, 0x39])),
-            ),
-            (
-                "maybe".into(),
-                Avro::Union(1, Box::new(Avro::String("yes".into()))),
-            ),
-            (
-                "body".into(),
-                Avro::Record(vec![("leaf".into(), Avro::Int(7))]),
-            ),
-        ]))
-        .unwrap();
-    let bytes = writer.into_inner().unwrap();
-    let row = &pqbench::third_party::avro::read_avro_values(&bytes, "value").unwrap()[0];
-    assert_eq!(row.get("nothing"), Some(&Avro2::Null));
-    assert_eq!(row.str("flag"), Some("true"));
-    assert_eq!(row.int("small"), Some(-3));
-    assert_eq!(row.int("big"), Some(1 << 40));
-    assert_eq!(row.str("text"), Some("eu"));
-    assert_eq!(row.get("blob"), Some(&Avro2::Bytes(vec![0x0f])));
-    assert_eq!(row.str("day"), Some("2025-01-01"));
-    assert_eq!(row.str("moment"), Some("2025-01-01T00:00:00Z"));
-    assert_eq!(row.str("local"), Some("2025-01-01T00:00:00Z"));
-    assert_eq!(row.get("amount"), Some(&Avro2::Bytes(vec![0x30, 0x39])));
-    assert_eq!(row.str("maybe"), Some("yes"));
-    assert_eq!(row.get("body").unwrap().int("leaf"), Some(7));
 }
 
 #[tokio::test]

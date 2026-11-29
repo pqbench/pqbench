@@ -190,7 +190,6 @@ import subprocess
 PQB = "pqbench"
 script = f"""
 set -euo pipefail
-{PQB} daemon start
 {PQB} list catalogs \
   | {PQB} list schemas \
   | {PQB} list tables \
@@ -202,14 +201,14 @@ mv .files.jsonl.zst files.jsonl.zst
 subprocess.run(["bash", "-o", "pipefail", "-c", script], check=True)
 ```
 
-The daemon makes the catalog requests for `list schemas`, `list tables`, and
-`get table`, and paces them at 15/s. The catalog endpoints allow about 15
-requests per second, and every record at these levels is one request. Without
-a daemon each level makes its own request. The storage-reading stages resolve
-the table's vended lease themselves — through the daemon when one is running,
-else directly from the catalog — and the lease never rides a document. The
-hidden temp name plus `mv` keeps a reader from seeing a partial file; it is
-required only when something reads the directory while the pipeline runs.
+Each stage makes its own catalog requests for `list schemas`, `list tables`,
+and `get table`, and paces them at 15/s (`--catalog-rps`): the catalog
+endpoints allow about 15 requests per second, and every record at these levels
+is one request. The storage-reading stages resolve the table's vended lease
+themselves — a direct catalog call, cached in the process for the command — and
+the lease never rides a document. The hidden temp name plus `mv` keeps a reader
+from seeing a partial file; it is required only when something reads the
+directory while the pipeline runs.
 
 ## Read the stream
 

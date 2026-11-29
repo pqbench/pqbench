@@ -1,7 +1,7 @@
 //! `list partition-versions`: the store's partition versions, one record each.
 //!
 //! The store is the state: these commands read the result directories under
-//! `PQB_DRIVER_STORE` directly, so no daemon or socket is involved.
+//! `PQB_DRIVER_STORE` directly, so no catalog or socket is involved.
 
 use std::io::Write;
 use std::path::PathBuf;

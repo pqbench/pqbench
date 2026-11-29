@@ -39,7 +39,6 @@ so the walk is one bash pipeline.
 $ set -euo pipefail
 $ export PQB_ENDPOINT=https://<workspace>.cloud.databricks.com PQB_TOKEN=dapi-…
 $ pqb setup --check
-$ pqb daemon start
 $ pqb ls catalogs \
     | pqb ls schemas \
     | pqb ls tables \
@@ -53,23 +52,20 @@ $ pqb ls catalogs \
 Read it left to right:
 
 - `list catalogs`, `list schemas`, `list tables`, and `get table` descend the
-  catalog. A live endpoint rate-limits its REST calls, so the daemon that the
-  next bullet starts owns those requests and paces Unity at 15/s, the catalog's
-  per-endpoint ceiling.
+  catalog. A live endpoint rate-limits its REST calls, so each stage paces its
+  own at 15/s (`--catalog-rps`), the catalog's per-endpoint ceiling.
 - `setup --check` is the preflight: it reports the resolved configuration, the
   credential, and the endpoint's answer to the walk's first level as three
   `ok`/`fail` lines and exits non-zero on a failure, so a misconfigured run
   fails before it starts.
 - With no static token, a Databricks service principal authenticates with
-  `PQB_CLIENT_ID` and `PQB_CLIENT_SECRET`: the daemon mints the OAuth M2M
-  bearer, holds it, and mints the next one five minutes before it expires.
-  Neither the secret nor the bearer is printed. See
+  `PQB_CLIENT_ID` and `PQB_CLIENT_SECRET`: the process mints the OAuth M2M
+  bearer on its first catalog request and mints the next one five minutes
+  before it expires. Neither the secret nor the bearer is printed. See
   [Authentication](https://pqbench.github.io/pqbench/reference/authentication/).
-- `daemon start` runs one daemon for the walk. It makes every catalog request
-  and caches the storage lease each table is read under, serving both to every
-  stage, so the catalog vends each table once rather than once per command.
-  A stage that needs the catalog and finds no daemon fails with a hint to
-  start one; the leases are held in memory and never appear in a document.
+- A storage-reading stage resolves the table's vended lease itself, once per
+  table rather than once per file, and caches it for the command. The leases
+  are held in memory and never appear in a document.
 - `get table` enriches each ref with its format and snapshot; the Delta log is
   read with `without_files()`, so the read is O(1) in files. `list files` then
   resolves each snapshot and writes its active files, one `TableFile` per line.
@@ -328,8 +324,8 @@ The page lands at `/tmp/report.html`. Open it in a browser.
 `pqbench-driver` writes two plain bash scripts into a store and runs them:
 `walk.sh` lists every partition into `partitions.ndjson.zst`, and
 `process-partition.sh` prices and measures one partition. The runner only
-bounds concurrency (`--jobs`) and preserves failures; there is no daemon, no
-socket, no state machine, and no retry. A partition is done when its
+bounds concurrency (`--jobs`) and preserves failures; there is no socket, no
+state machine, and no retry, and the runner is one thread. A partition is done when its
 `_etag` matches the walk and it has `_last_processed_time`, so rerunning is an
 instant no-op, and a changed etag is reprocessed in place:
 
@@ -349,8 +345,8 @@ Running that by hand populates `DIR` and removes `DIR.failed/`, so the next
 driver run treats it as a no-op. One operator setting — `step-timeout` —
 changes rarely enough to live only in `~/.pqbenchrc`; see
 [Configuration](https://pqbench.github.io/pqbench/reference/configuration/#driver-settings).
-The catalog daemon is independent: the scripts' commands talk to it when one
-is running, and local tables need none.
+Each script's commands resolve their own leases and pace their own catalog
+requests; local tables need neither.
 
 ## Documentation
 

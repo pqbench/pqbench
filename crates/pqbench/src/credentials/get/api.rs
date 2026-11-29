@@ -1,4 +1,4 @@
-//! Vending one table's read credentials for the lease daemon.
+//! Vending one table's read credentials, cached by the caller's lease cache.
 
 use std::fmt;
 

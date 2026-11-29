@@ -7,32 +7,40 @@
 //! module — and each command takes only the capability it uses, so no command
 //! depends on another's needs and no library code reaches for a process global.
 //!
-//! A workspace may also carry an HTTP GET hook: a caller-supplied transport for
-//! its catalog GETs, which is how the CLI sends every catalog read through its
-//! daemon. Everything above the transport — the status policy and the JSON
-//! decoding — stays the same, so a hooked workspace and a plain one answer
-//! identically.
+//! A workspace also owns the two pieces of catalog state a process needs: the
+//! bearer, static or minted once from a service principal's client credentials
+//! and reused until it is nearly expired ([`Workspace::bearer`]), and the
+//! proactive pacer that spaces its catalog requests at the configured rate
+//! (`catalog_rps`, [`Workspace::pace`]). Both live in this process and are
+//! shared by every clone of the workspace — no socket, no daemon, no file.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use futures_util::future::{BoxFuture, FutureExt};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::config::Config;
+use crate::oauth::Token;
+use crate::rate::CatalogRate;
 use crate::third_party::object_store::r#impl::Stores;
 use crate::third_party::reqwest::r#impl::Http;
-use crate::third_party::reqwest::{Error, Response};
 
-/// The transport one hooked GET runs, and the answer it reports.
-pub(crate) type HttpGet =
-    Arc<dyn Fn(String) -> BoxFuture<'static, Result<Response, Error>> + Send + Sync>;
+/// One minted bearer and when it was minted, so [`Token::fresh`] can say
+/// whether it may still be sent.
+struct Minted {
+    minted: Instant,
+    token: Token,
+}
 
 /// The metadata capability: the catalog identity and the one pooled client.
-/// Cloning is cheap — the client and the hook are `Arc`s inside.
+/// Cloning is cheap — the client, the bearer cache, and the pacer are `Arc`s
+/// inside, so a clone keeps pacing and token refreshes continuous.
 #[derive(Clone)]
 pub struct Workspace {
     config: Config,
     http: Http,
-    http_get: Option<HttpGet>,
+    bearer: Arc<AsyncMutex<Option<Minted>>>,
+    rate: Option<Arc<CatalogRate>>,
 }
 
 impl Workspace {
@@ -42,10 +50,14 @@ impl Workspace {
     /// Fails when the operating system's TLS trust store cannot be read.
     pub fn new(config: Config) -> Result<Self, crate::third_party::reqwest::Error> {
         let http = Http::new(config.request_timeout)?;
+        let rate = config
+            .catalog_rps
+            .map(|requests_per_second| Arc::new(CatalogRate::new(requests_per_second)));
         Ok(Self {
             config,
             http,
-            http_get: None,
+            bearer: Arc::new(AsyncMutex::new(None)),
+            rate,
         })
     }
 
@@ -55,8 +67,8 @@ impl Workspace {
     }
 
     /// This workspace with `token` as its bearer, for a caller that minted one:
-    /// the same client, the same pool, a configuration that carries the token
-    /// every catalog request reads.
+    /// the same client, the same pool, and the same pacer, a configuration that
+    /// carries the token every catalog request reads.
     // aipnaming: allow(aip-136/method-prepositions)
     #[must_use]
     pub fn with_token(&self, token: impl Into<String>) -> Self {
@@ -69,32 +81,52 @@ impl Workspace {
         }
     }
 
-    /// This workspace with `http_get` sending its catalog GETs: the transport
-    /// is called with the URL and answers as the pool would (a status, headers,
-    /// and a body), so the status policy and the JSON decoding above it do not
-    /// change. The hook owns its state and is called concurrently, since a walk
-    /// has many requests in flight.
-    // aipnaming: allow(aip-136/method-prepositions)
-    #[must_use]
-    pub fn with_http_get<F, Fut>(&self, http_get: F) -> Self
-    where
-        F: Fn(String) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Result<Response, Error>> + Send + 'static,
-    {
-        let http_get: HttpGet = Arc::new(move |url| http_get(url).boxed());
-        Self {
-            http_get: Some(http_get),
-            ..self.clone()
-        }
-    }
-
     pub(crate) fn http(&self) -> &Http {
         &self.http
     }
 
-    /// The hook this workspace's catalog GETs run, when one is attached.
-    pub(crate) fn http_get(&self) -> Option<&HttpGet> {
-        self.http_get.as_ref()
+    /// The bearer a catalog request sends: the static token when the
+    /// configuration carries one, else a service principal's token — reused
+    /// while [`Token::fresh`] says it may still be sent, minted otherwise —
+    /// else `None`.
+    ///
+    /// The mint is serialized, so a walk with many requests in flight mints one
+    /// token, not one per request.
+    pub(crate) async fn bearer(&self) -> Result<Option<String>, crate::oauth::Error> {
+        if let Some(token) = &self.config.token {
+            return Ok(Some(token.clone()));
+        }
+        if self.config.client_id.is_none() || self.config.client_secret.is_none() {
+            return Ok(None);
+        }
+        let mut cached = self.bearer.lock().await;
+        let now = Instant::now();
+        if let Some(minted) = cached
+            .as_ref()
+            .filter(|minted| minted.token.fresh(minted.minted, now))
+        {
+            return Ok(Some(minted.token.access_token().to_string()));
+        }
+        let token = crate::oauth::mint(self).await?;
+        let access_token = token.access_token().to_string();
+        *cached = Some(Minted { minted: now, token });
+        Ok(Some(access_token))
+    }
+
+    /// Wait for this workspace's catalog slot; an unpaced workspace returns at
+    /// once.
+    pub(crate) async fn pace(&self) {
+        if let Some(rate) = &self.rate {
+            rate.wait().await;
+        }
+    }
+
+    /// Hold the workspace's catalog slot after an HTTP `429`: the catalog's
+    /// `Retry-After`, or a default backoff when it named none.
+    pub(crate) async fn backoff(&self, retry_delay: Option<Duration>) {
+        if let Some(rate) = &self.rate {
+            rate.backoff(retry_delay).await;
+        }
     }
 }
 
@@ -183,5 +215,42 @@ mod tests {
             .with_lease(Some(&crate::v1::Credentials::default()))
             .options()
             .is_empty());
+    }
+
+    /// A static token is the bearer, and a workspace without one mints none.
+    #[tokio::test]
+    async fn a_static_token_is_the_bearer() {
+        let workspace = Workspace::new(Config {
+            token: Some("dapi-static".to_string()),
+            ..Config::default()
+        })
+        .expect("a workspace");
+        assert_eq!(
+            workspace.bearer().await.expect("a token").as_deref(),
+            Some("dapi-static")
+        );
+
+        let anonymous = Workspace::new(Config::default()).expect("a workspace");
+        assert!(anonymous.bearer().await.expect("no bearer").is_none());
+    }
+
+    /// A token handed to `with_token` shadows the configuration's own, while
+    /// the pacer and the pooled client stay the same.
+    #[tokio::test]
+    async fn with_token_keeps_the_shared_pacer() {
+        let workspace = Workspace::new(Config {
+            catalog_rps: Some(15),
+            ..Config::default()
+        })
+        .expect("a workspace");
+        let scoped = workspace.with_token("minted");
+        assert_eq!(
+            scoped.bearer().await.expect("a token").as_deref(),
+            Some("minted")
+        );
+        assert!(Arc::ptr_eq(
+            workspace.rate.as_ref().expect("a pacer"),
+            scoped.rate.as_ref().expect("a pacer")
+        ));
     }
 }

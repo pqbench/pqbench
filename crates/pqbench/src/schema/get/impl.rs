@@ -53,10 +53,9 @@ async fn unity_schema(workspace: &Workspace, catalog: &str, schema: &str) -> Res
         dialect::api_root(workspace.config().endpoint.as_str()),
         dialect::encode(&full_name)
     );
-    let record: UnityRecord =
-        crate::http::get_json(workspace, &url, workspace.config().token.as_deref())
-            .await
-            .map_err(Error::Http)?;
+    let record: UnityRecord = crate::http::get_json(workspace, &url)
+        .await
+        .map_err(Error::Http)?;
     let name = record
         .name
         .filter(|name| !name.is_empty())
@@ -83,10 +82,9 @@ async fn iceberg_schema(
         dialect::iceberg_root(workspace.config().endpoint.as_str()),
         dialect::iceberg_namespace(schema)
     );
-    let namespace: Namespace =
-        crate::http::get_json(workspace, &url, workspace.config().token.as_deref())
-            .await
-            .map_err(Error::Http)?;
+    let namespace: Namespace = crate::http::get_json(workspace, &url)
+        .await
+        .map_err(Error::Http)?;
     let mut properties = namespace.properties.unwrap_or_default();
     let location = properties
         .remove("location")

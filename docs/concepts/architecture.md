@@ -29,14 +29,15 @@ tidyings; this page covers structure.
 
 The walk's resource commands (`metastore`, `catalog`, `schema`, `table`,
 `file`) are folders — one per resource, with a subcommand folder per verb. The
-`credentials` folder is the vending implementation behind the daemon, not
+`credentials` folder is the vending implementation the lease cache calls, not
 a walk stage. The measurement commands (`bytemass`, `compression`, `lz`) keep an
 `api.rs` and split the implementation across named modules; `profile`, `diff`,
 and `skill` are single modules, and `summarize` is a small folder;
 the library's `viz` renders the HTML page. The shared support (`report`, `mass`, `stats`, `time`, `config`,
-`dialect`, `http`, `capability`, `codecs`) sits at the crate root. The CLI
-adds the `daemon` command and its socket client; the library never opens a
-socket.
+`dialect`, `http`, `capability`, `rate`, `codecs`) sits at the crate root. The
+CLI adds the lease cache (`leases.rs`); the library opens no socket and starts
+no thread — a `Workspace` holds its own pacer and its minted-bearer cache, and
+the CLI resolves a table's vended lease once and keeps it for the command.
 
 ```text
 crates/pqbench/src/
@@ -79,9 +80,10 @@ one resource.
 
 `pqbench-driver run` writes `{store}/walk.sh` and
 `{store}/process-partition.sh`, runs the walk, and runs the processor once per
-partition with `--jobs` at a time. There is no daemon, socket, map, state
-machine, retry, or checkpoint: a version's `_etag` and `_last_processed_time`
-are the state, and the script is the transition.
+partition with `--jobs` at a time. There is no socket, map, state machine,
+retry, or checkpoint: a version's `_etag` and `_last_processed_time` are the
+state, and the script is the transition. The driver runs on one thread: it
+starts child processes, polls them, and sleeps briefly between polls.
 
 ```mermaid
 flowchart TD

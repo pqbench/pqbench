@@ -25,10 +25,9 @@ pub(crate) async fn get(workspace: &Workspace) -> Result<Metastore, Error> {
         "{}/metastore_summary",
         dialect::api_root(workspace.config().endpoint.as_str())
     );
-    let summary: Summary =
-        crate::http::get_json(workspace, &url, workspace.config().token.as_deref())
-            .await
-            .map_err(Error::Http)?;
+    let summary: Summary = crate::http::get_json(workspace, &url)
+        .await
+        .map_err(Error::Http)?;
     Ok(Metastore {
         name: crate::v1::name::metastore(metastore_id(workspace)),
         uid: Some(summary.metastore_id),

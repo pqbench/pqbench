@@ -17,7 +17,6 @@ Commands compose on pipes: each writes a resource the next command reads.
   list          → Catalog / Schema / Table / TableFile / Column
                   a collection of the walk
   sample        → TableFile           keep a rate of them, by size
-  daemon        → leases               cache and refresh catalog-vended leases
   bytemass      → Blob + Column        footer byte masses (alias for list columns)
   summarize     → ColumnMass           estimate each column's mass (summarize columns)
   skill         → markdown             bundled agent recipes (write / DDL / codec)
@@ -38,9 +37,9 @@ Examples:
   pqbench table-file data.parquet | pqbench bytemass
   cat docker/e2e-lakehouse/table.ndjson | pqbench list files | pqbench bytemass
   pqbench list catalogs | pqbench list schemas | pqbench list tables
-  pqbench daemon start
   pqbench list catalogs | pqbench list schemas | pqbench list tables \\
     | pqbench get table | pqbench list files | pqbench bytemass
+  pqbench list tables --catalog-rps 30 | pqbench get table
   pqbench lz file.bin -c zstd@3 --samples 10
   pqbench compression data.parquet --per-column
   pqbench profile data.parquet --columns 'text' --top 5
@@ -90,11 +89,16 @@ Auth (how to reach data):
     Unity OSS / Iceberg REST URL. The token is a Bearer for catalog reads and
     for storage-lease vending; a PAT is not an S3 key.
 
+    Service-principal OAuth (PQB_CLIENT_ID / PQB_CLIENT_SECRET) mints a
+    bearer in this process, reused until it is nearly expired. The walk paces
+    its catalog requests (--catalog-rps; 15/s under Unity, unpaced under
+    Iceberg), so the endpoint's ceiling is never reached.
+
   Databricks-governed tables
-    Each storage-reading stage resolves the table's vended lease itself —
-    through `pqbench daemon` when one is running, else by calling the
-    catalog — and reads under it. The keys stay in memory; a table the
-    catalog will not vend for is dropped with the cause.
+    Each storage-reading stage resolves the table's vended lease itself — a
+    direct call to the catalog, cached in the process for the command — and
+    reads under it. The keys stay in memory; a table the catalog will not
+    vend for is dropped with the cause.
     https://docs.databricks.com/api/workspace/temporarytablecredentials/generatetemporarytablecredentials
 
   Producer pipe
@@ -182,8 +186,8 @@ table loadTable refuses as not Iceberg compatible falls back to the Unity
 record and its own log (Delta wins UniForm), as the Unity dialect reads it.
 
 The emitted record carries no credentials. Each catalog-backed stage resolves
-the table's vended lease itself — through the daemon when one is running, else
-directly from the catalog — so a table the catalog will not vend for is dropped
+the table's vended lease itself — directly from the catalog, cached in the
+process for the command — so a table the catalog will not vend for is dropped
 there with the cause, and the level exits non-zero.
 
 The stream is NDJSON.";
@@ -355,37 +359,6 @@ See also:
   pqbench table-file --help        name a path as a table-file record
   pqbench list suggestions --help  read a copy with --local";
 
-pub const DAEMON_ABOUT: &str = "Own the catalog calls and cache storage leases";
-
-pub const DAEMON_LONG_ABOUT: &str = "\
-Own every catalog request the walk makes and cache the storage lease each table
-is read under. One daemon per resolved identity (endpoint, dialect, and a token
-fingerprint); its socket is derived from that identity, so a reader finds it
-without an environment variable.
-
-  start   run it in the background, or reuse the one already running
-  stop    stop it
-  status  report whether it is running, and where its socket is
-  serve   run it in the foreground, for a sidecar or a service manager
-
-`list catalogs`, `list schemas`, `list tables`, and every `get` level ask the
-daemon, which paces Unity at 15 requests a second, the catalog's per-endpoint
-ceiling; the storage levels (`list files`, `list columns`) ask it only for the
-table's lease. A command that needs the catalog and finds no daemon fails with a
-hint to start one; a read of local files needs none. Vended leases are session
-state and never ride a Table or TableFile document.";
-
-pub const DAEMON_AFTER: &str = "\
-Examples:
-  pqbench daemon start
-  pqbench list tables | pqbench get table | pqbench list files | pqbench bytemass
-  pqbench daemon status
-  pqbench daemon stop
-
-See also:
-  pqbench --help  catalog auth, PQB_* config
-  docs/reference/authentication.md";
-
 pub const SUMMARIZE_ABOUT: &str = "Fold a stream into totals: column masses, or partition stats";
 
 pub const SUMMARIZE_LONG_ABOUT: &str = "\
@@ -546,8 +519,8 @@ the caller to evaluate:
 The endpoint and token resolve the way the Databricks SDKs do: the flag, then
 PQB_ENDPOINT / PQB_TOKEN, then DATABRICKS_HOST / DATABRICKS_TOKEN. A workspace
 with a service principal's client id and secret and no token exports a bearer
-minted for this run; the secret itself is never printed, so a daemon that
-refreshes the token reads the credentials from the configuration. A notebook
+minted for this run; the secret itself is never printed, so a later command
+reads the credentials from the configuration and mints its own bearer. A notebook
 kernel's dbutils context is not visible to a subprocess, so a notebook sets
 DATABRICKS_* from it first. AWS_REGION comes from the flag or AWS_REGION (a
 vended lease carries no region); AWS_EC2_METADATA_DISABLED=true keeps the AWS
@@ -557,6 +530,7 @@ SDK from probing EC2 metadata, which hangs where that endpoint is blackholed.
   token     --token    | PQB_TOKEN    | DATABRICKS_TOKEN
   client    --client-id / --client-secret | PQB_CLIENT_ID / PQB_CLIENT_SECRET
   format    --table-format | PQB_TABLE_FORMAT (unity default)
+  pacing    --catalog-rps  | PQB_CATALOG_RPS (15 under unity, unpaced under iceberg)
   region    --region   | AWS_REGION
 
 With --check, setup prints no exports: it reports the resolved configuration,
@@ -572,7 +546,6 @@ Examples:
   pqbench setup --table-format iceberg --region us-west-2
 
 See also:
-  pqbench daemon --help       cache and refresh vended leases
   pqbench get --help          read a listed table's record
   pqbench --help              auth, PQB_* config
   docs/reference/cli.md";

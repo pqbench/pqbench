@@ -16,7 +16,7 @@ fn usage() {
 #[rustfmt::skip]
 #[test]
 fn document() {
-    // document, from line 79
-    support::run("cat docker/e2e-lakehouse/table.ndjson | pqb ls files > /tmp/partition.ndjson", 80, None);
-    support::run("pqb bytemass < /tmp/partition.ndjson | pqb fmt", 81, Some(&["column  type        codec   encoding  bytes  dict bytes  bytes/row  values", "------  ----------  ------  --------  -----  ----------  ---------  ------", "id      INT64       SNAPPY  dict         66          37      22.00       3", "label   BYTE_ARRAY  SNAPPY  dict         72          43      24.00       3"]));
+    // document, from line 80
+    support::run("cat docker/e2e-lakehouse/table.ndjson | pqb ls files > /tmp/partition.ndjson", 81, None);
+    support::run("pqb bytemass < /tmp/partition.ndjson | pqb fmt", 82, Some(&["column  type        codec   encoding  bytes  dict bytes  bytes/row  values", "------  ----------  ------  --------  -----  ----------  ---------  ------", "id      INT64       SNAPPY  dict         66          37      22.00       3", "label   BYTE_ARRAY  SNAPPY  dict         72          43      24.00       3"]));
 }

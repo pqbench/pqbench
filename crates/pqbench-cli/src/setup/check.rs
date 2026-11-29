@@ -150,11 +150,9 @@ async fn authorize(workspace: &Workspace, report: &mut Report) -> Result<Workspa
 async fn reach(workspace: &Workspace, report: &mut Report) -> Result<(), CliError> {
     let config = workspace.config();
     let url = config.dialect.listing_url(&config.endpoint);
-    match pqbench::http::fetch(workspace, &url).await {
-        Ok(answer) if answer.status == 200 => {
-            report.passed("catalog", format!("GET {url} answered 200"))
-        }
-        Ok(answer) => report.failed("catalog", format!("GET {url} answered {}", answer.status)),
+    match pqbench::http::probe(workspace, &url).await {
+        Ok(200) => report.passed("catalog", format!("GET {url} answered 200")),
+        Ok(status) => report.failed("catalog", format!("GET {url} answered {status}")),
         Err(error) => report.failed("catalog", format!("GET {url} failed: {}", summary(&error))),
     }
 }

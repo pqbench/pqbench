@@ -10,7 +10,6 @@ template).
 Each command resolves one level and streams its children to the next stage:
 
 ```console no-run
-$ pqb daemon start
 $ pqb ls catalogs \
     | pqb ls schemas \
     | pqb ls tables \
@@ -29,8 +28,9 @@ that level exits non-zero; `scripts/dbx-walk.sh` filters the listing to
 catalog with many tables, not one big table — the design target is "jobs are
 limited not by big tables, but by the number of tables in a catalog".
 
-The daemon is what keeps the stages from asking the catalog for the same
-table once per process, and paces the catalog requests they do make.
+Each stage caches the leases it resolves and pages its catalog requests at
+15/s (`--catalog-rps`), so a wide fan-out queues instead of tripping the
+endpoint's rate limit; a stage never asks the catalog for the same table twice.
 
 ## Point it at a target
 
@@ -44,10 +44,10 @@ $ eval "$(pqb setup --endpoint <url> --token <token> --region us-east-2)"
 `make dbx-walk` drives the live Databricks workspace and its external
 fixture: `pqbench_ext`, whose external Delta tables on customer S3 are the
 synthetic `events`/`sales`/`reference` plus real sample data copied server-side
-from `dbx_samples` (`scripts/dbx-ext/`). `scripts/dbx-walk.sh` starts a lease
-daemon per dialect, runs the whole walk through Unity Catalog and again through
-Iceberg REST, prints each level's record count, checks that both summaries
-agree, and ends with the treemap page (the `dbx-walk` CI job); `make dbx-e2e`
+from `dbx_samples` (`scripts/dbx-ext/`). `scripts/dbx-walk.sh` runs the whole
+walk through Unity Catalog and again through Iceberg REST, prints each level's
+record count, checks that both summaries agree, and ends with the treemap page
+(the `dbx-walk` CI job); `make dbx-e2e`
 runs the live correctness e2e from Python (`scripts/dbx_e2e.py`), and
 `make lakehouse` drives the compose stand for the file-level commands.
 
@@ -55,8 +55,8 @@ The walk's catalog levels span the whole Unity Catalog; the table levels
 descend the one catalog this principal may read outside compute
 (`PQB_WALK_CATALOG`, default `pqbench_ext`). Unity refuses
 `EXTERNAL USE SCHEMA` on the sample and managed-default catalogs, and a live run
-shares the endpoint and is rate-limited, so the daemon paces every catalog
-request at 15/s and the script retries the walk on a transient failure.
+shares the endpoint and is rate-limited, so every catalog level paces its own
+requests at 15/s and the script retries the walk on a transient failure.
 
 ## Run perf
 
@@ -90,21 +90,21 @@ time and bytes read as well.
 - Flag obvious latency (retries, serial round trips beyond one per command,
   whole-object reads) and fix the obvious cause. No micro-optimization.
 
-## Lease daemon
+## Lease cache and pacing
 
-The numbers below compare the same pipeline through the daemon and with each
-command making its own catalog calls, the mode pqbench had before every catalog
-call went through the daemon. They were taken on the synthetic suite (10 tables x 1,000 files,
-Iceberg) and the live `pqbench_ext` Unity catalog, release builds.
+Every process resolves the leases it reads under and keeps them for the
+command: a stage asks the catalog once per table, not once per file, and
+refreshes a lease five minutes before its expiry. The cache is bounded and
+remembers a failure briefly, so one broken table's thousand files cost one
+call rather than a thousand. There is no cross-process cache and no socket: a
+pipeline's stages each own what they ask for, which keeps every stage a plain
+process that can be run, timed, and profiled on its own.
 
-| Workload | without daemon | with daemon |
-| --- | ---: | ---: |
-| Iceberg, per table | 221.0 ms | 184.0 ms |
-| Unity `tpch_sf1` (8 tables) | 8.34 s | 6.10 s |
-| Unity `tpcds_sf1` (24 tables) | ~8.8 s | 7.56 s |
+Catalog requests are paced in the process, too: `--catalog-rps` (15/s by
+default under Unity, the catalog's per-endpoint ceiling) spaces them at a
+strict interval, so a wide `--fan-out` queues instead of answering `429`, and a
+`429` that arrives holds the queue for its `Retry-After`. A `catalogs/local/…`
+read never vends and never asks the catalog.
 
-The Delta suite (local paths) is unchanged: a `catalogs/local/...` read never
-vends a lease. The no-daemon Iceberg case asks the catalog once per stage; the
-daemon caches the answer, so the walk vends each table once. Unity vends from
-the daemon are paced at 15/s, the catalog's per-endpoint ceiling, so a wide
-fan-out queues instead of tripping the rate limit.
+Measure the walk on your own catalog: the cache turns a per-file question into
+a per-table one, and the pacer turns a burst into a rate the endpoint allows.

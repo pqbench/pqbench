@@ -8,11 +8,11 @@
 #     | list columns | summarize columns | format --html
 #
 # The catalog levels fan out — one Unity Catalog request per record — and
-# Databricks rate-limits REST calls. `daemon start` owns those requests and
-# paces them at 15/s, the catalog's per-endpoint ceiling, so no `ratelimit`
-# stage is needed. The same daemon shares the vended lease with `list files`
-# and `list columns`; the storage levels read object storage, not the catalog.
-# The last two stages fold the measured columns into the sample-weighted rows
+# Databricks rate-limits REST calls. Each level paces its own requests
+# (`--catalog-rps`, 15/s by default, the catalog's per-endpoint ceiling), so no
+# `ratelimit` stage is needed, and each storage level caches the vended lease
+# it resolves. The last two stages fold the measured columns into the
+# sample-weighted rows
 # and draw the treemap page, so one pass covers the whole
 # `list columns | summarize columns | format --html` pipeline.
 #
@@ -49,12 +49,12 @@
 #   scripts/dbx-walk.sh
 #   PQB_WALK_DIALECT=iceberg scripts/dbx-walk.sh
 #
-# The table stages keep a small fan-out on top of the daemon's pace: the daemon
-# serializes the catalog calls, so more refs in flight only queue.
+# The table stages keep a small fan-out on top of the pace: a level's pacer
+# serializes its catalog calls, so more refs in flight only queue.
 #
 # Tunables (environment): PQB, PQB_WALK_RETRIES, PQB_WALK_CATALOG,
 # PQB_WALK_DIALECT, PQB_WALK_FAN_OUT, PQB_WALK_PAGE, PQB_WALK_ICEBERG_PAGE,
-# PQB_ENDPOINT, PQB_TOKEN, PQB_DAEMON_SOCK, AWS_REGION.
+# PQB_ENDPOINT, PQB_TOKEN, PQB_CATALOG_RPS, AWS_REGION.
 
 set -euo pipefail
 
@@ -67,13 +67,9 @@ REGION="${AWS_REGION:-us-east-2}"
 
 WORK="$(mktemp -d)"
 
-# Stop both identities' daemons, then drop the working tree.
+# Drop the working tree.
 cleanup() {
     rm -rf "$WORK"
-    "$PQB" daemon stop >/dev/null 2>&1 || true
-    if [ "${ICEBERG_ENDPOINT:-}" ]; then
-        "$PQB" daemon stop --table-format iceberg --endpoint "$ICEBERG_ENDPOINT" >/dev/null 2>&1 || true
-    fi
 }
 trap cleanup EXIT
 
@@ -223,13 +219,6 @@ main() {
     export PQB_ENDPOINT PQB_TOKEN AWS_REGION="$REGION" PQB_TABLE_FORMAT=unity
     unset PQB_PROFILE PQB_CONFIG_FILE
     ICEBERG_ENDPOINT="${PQB_ENDPOINT%/}/iceberg-rest/v1/catalogs/$CATALOG"
-
-    # One daemon per identity: the Unity pass and the Iceberg pass speak
-    # different dialects, so each gets its own socket and cache.
-    "$PQB" daemon start
-    if [ "$DIALECT" != "unity" ]; then
-        "$PQB" daemon start --table-format iceberg --endpoint "$ICEBERG_ENDPOINT"
-    fi
 
     case "$DIALECT" in
         unity) retry walk_unity ;;

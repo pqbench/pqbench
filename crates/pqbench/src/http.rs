@@ -3,11 +3,9 @@
 //! listed through.
 //!
 //! The transport is [`crate::third_party::reqwest`]; this module owns the
-//! response policy (a 200 status and a JSON body), so each command's `impl`
-//! names neither the status nor the JSON error type. A workspace carrying an
-//! HTTP GET hook (a reader's daemon) answers through the hook and the policy
-//! still applies to that answer; [`fetch`] is the daemon's own side, which
-//! reports the answer before any policy runs.
+//! response policy (a 200 status and a JSON body), the bearer the workspace
+//! resolves, and the pacing that keeps the catalog under its ceiling, so each
+//! command's `impl` names neither the status nor the JSON error type.
 
 use std::fmt;
 use std::future::Future;
@@ -26,6 +24,8 @@ use crate::Workspace;
 pub enum Error {
     /// The request could not be sent.
     Transport(TransportError),
+    /// The bearer could not be minted.
+    Oauth(crate::oauth::Error),
     /// The endpoint answered with a non-200 status.
     Status {
         /// The HTTP status.
@@ -41,6 +41,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Transport(_) => write!(f, "the request could not be sent"),
+            Error::Oauth(_) => write!(f, "the catalog's bearer could not be minted"),
             Error::Status { status, body } => {
                 write!(f, "the endpoint returned HTTP {status}: {body}")
             }
@@ -53,32 +54,65 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Transport(error) => Some(error),
+            Error::Oauth(error) => Some(error),
             Error::Body(error) => Some(error),
             Error::Status { .. } => None,
         }
     }
 }
 
-/// One GET returning a parsed JSON document, through the workspace's hook when
-/// it carries one and the pooled transport otherwise.
+/// One GET returning a parsed JSON document: paced, under the workspace's
+/// bearer, through the pooled transport.
+///
+/// # Errors
+/// Fails when the bearer cannot be minted, the request cannot be sent, the
+/// endpoint answers a status other than 200, or the body is not the expected
+/// JSON document.
 pub(crate) async fn get_json<T: DeserializeOwned>(
     workspace: &Workspace,
     url: &str,
-    token: Option<&str>,
 ) -> Result<T, Error> {
-    let response = match workspace.http_get() {
-        // The hook sends the request as whoever it speaks for, so the token the
-        // caller's workspace would have used is not sent a second time.
-        Some(http_get) => http_get(url.to_string()).await,
-        None => {
-            workspace
-                .http()
-                .request(Request::get(url, token.map(str::to_owned)))
-                .await
-        }
-    }
-    .map_err(Error::Transport)?;
+    let token = workspace.bearer().await.map_err(Error::Oauth)?;
+    let response = get(workspace, url, token).await?;
     document(&response)
+}
+
+/// One GET's HTTP status, the reachability probe `pqbench setup --check`
+/// reports. Paced and sent under the workspace's bearer, like every other
+/// catalog request.
+///
+/// # Errors
+/// Fails when the bearer cannot be minted or the request cannot be sent.
+pub async fn probe(workspace: &Workspace, url: &str) -> Result<u16, Error> {
+    let token = workspace.bearer().await.map_err(Error::Oauth)?;
+    Ok(get(workspace, url, token).await?.status)
+}
+
+/// Send one GET after the workspace's pacing turn, and hold the pacer when the
+/// answer was throttled.
+pub(crate) async fn get(
+    workspace: &Workspace,
+    url: &str,
+    token: Option<String>,
+) -> Result<Response, Error> {
+    workspace.pace().await;
+    let response = workspace
+        .http()
+        .request(Request::get(url, token))
+        .await
+        .map_err(Error::Transport)?;
+    throttled(workspace, &response).await;
+    Ok(response)
+}
+
+/// Hold the workspace's pacing after the catalog answered HTTP `429`: its
+/// `Retry-After`, or a default backoff when it named none.
+pub(crate) async fn throttled(workspace: &Workspace, response: &Response) {
+    if response.status == 429 {
+        workspace
+            .backoff(parse_retry_delay(&response.headers))
+            .await;
+    }
 }
 
 /// The parsed JSON document a 200 answer carries.
@@ -90,41 +124,6 @@ fn document<T: DeserializeOwned>(response: &Response) -> Result<T, Error> {
         });
     }
     serde_json::from_slice(&response.bytes).map_err(Error::Body)
-}
-
-/// One GET's answer, before any policy runs: the endpoint's status and a body
-/// decoded as text.
-pub struct Answer {
-    /// The HTTP status.
-    pub status: u16,
-    /// The body, lossily decoded.
-    pub body: String,
-    /// How long a throttled answer asks the caller to wait, from its
-    /// `Retry-After` header (the delta-seconds form; the HTTP-date form is
-    /// ignored, since it needs a clock the answer may not share).
-    pub retry_delay: Option<Duration>,
-}
-
-/// Send one GET with the workspace's own bearer and report the answer as the
-/// endpoint gave it.
-///
-/// This is the daemon's side of the hook: it serves another process's catalog
-/// GET under its own identity and returns the status unchanged, so the caller's
-/// status policy and JSON decoding still apply to it.
-///
-/// # Errors
-/// Fails when the request cannot be sent.
-pub async fn fetch(workspace: &Workspace, url: &str) -> Result<Answer, Error> {
-    let response = workspace
-        .http()
-        .request(Request::get(url, workspace.config().token.clone()))
-        .await
-        .map_err(Error::Transport)?;
-    Ok(Answer {
-        status: response.status,
-        body: String::from_utf8_lossy(&response.bytes).into_owned(),
-        retry_delay: parse_retry_delay(&response.headers),
-    })
 }
 
 /// The hold a `Retry-After` header names, in its delta-seconds form.
@@ -181,39 +180,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A workspace whose GETs answer with `status` and `body`.
-    fn hooked(status: u16, body: &'static str) -> Workspace {
-        Workspace::new(Default::default())
-            .expect("a workspace")
-            .with_http_get(move |url: String| async move {
-                let document = serde_json::json!({ "url": url, "body": body });
-                Ok(Response {
-                    status,
-                    headers: Vec::new(),
-                    bytes: document.to_string().into_bytes(),
-                })
-            })
-    }
-
-    #[tokio::test]
-    async fn a_hooked_workspace_reads_through_the_hook() {
-        let workspace = hooked(200, "page");
-        let value: serde_json::Value = get_json(&workspace, "http://endpoint.test/catalogs", None)
-            .await
-            .expect("the hook answers");
-        assert_eq!(value["url"], "http://endpoint.test/catalogs");
-    }
-
-    #[tokio::test]
-    async fn a_hooked_status_is_still_a_status_error() {
-        let workspace = hooked(403, "denied");
-        let error =
-            get_json::<serde_json::Value>(&workspace, "http://endpoint.test/catalogs", None)
-                .await
-                .expect_err("a 403 is a failure");
-        assert!(matches!(error, Error::Status { status: 403, .. }));
-    }
 
     /// A throttled answer's `Retry-After` header is read case-insensitively,
     /// and its HTTP-date form is ignored rather than guessed at.

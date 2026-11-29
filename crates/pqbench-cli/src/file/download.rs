@@ -22,7 +22,7 @@ pub(crate) struct DownloadArgs {
 /// the path is the one the caller named.
 pub(crate) async fn run(
     lake: &pqbench::Lake,
-    daemon: &crate::daemon::Daemon,
+    leases: &crate::leases::Leases,
     args: &DownloadArgs,
 ) -> Result<(), CliError> {
     let mut parents = parse::parents::<v1::TableFile>("download").await?;
@@ -39,7 +39,7 @@ pub(crate) async fn run(
     let table = v1::name::parse_table_file(&file.name)
         .map(|(table, _)| table)
         .ok_or("a table-file record needs a catalogs/…/tables/… name")?;
-    let env = daemon.resolve_env(&table).await?;
+    let env = leases.resolve_env(&table).await?;
     let credentials = v1::Credentials::from_env(&env);
     let lake = lake.with_lease(Some(&credentials));
     download(&lake, name, &args.output).await?;

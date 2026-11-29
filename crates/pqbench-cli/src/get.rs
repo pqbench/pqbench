@@ -61,16 +61,16 @@ impl GetArgs {
 pub(crate) async fn run(
     workspace: &pqbench::Workspace,
     lake: &pqbench::Lake,
-    daemon: &crate::daemon::Daemon,
+    leases: &crate::leases::Leases,
     args: &GetArgs,
 ) -> Result<(), CliError> {
     match &args.resource {
         GetResource::Metastore(args) => crate::metastore::get::run(workspace, args).await,
         GetResource::Catalog(args) => crate::catalog::get::run(workspace, args).await,
         GetResource::Schema(args) => crate::schema::get::run(workspace, args).await,
-        GetResource::Table(args) => crate::table::get::run(workspace, lake, daemon, args).await,
+        GetResource::Table(args) => crate::table::get::run(workspace, lake, leases, args).await,
         GetResource::PartitionVersion(args) => crate::partition::version::get(args).await,
-        GetResource::PartitionPrice(args) => crate::partition::price::run(lake, daemon, args).await,
+        GetResource::PartitionPrice(args) => crate::partition::price::run(lake, leases, args).await,
         GetResource::Suggestion(args) => crate::lint::verify(args).await,
     }
 }

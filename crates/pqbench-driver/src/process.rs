@@ -7,22 +7,29 @@
 //!
 //! A child runs in its own process group and dies with the driver (Linux's
 //! `PR_SET_PDEATHSIG`). A step that outlives its timeout kills the whole group,
-//! so no `pqbench` a script started outlives the step. Dropping the guard kills
+//! so no `pqbench` a script started outlives the step. Dropping the handle kills
 //! the group even after a successful script, so a stray background command
 //! cannot leak.
+//!
+//! Everything here is single-threaded: a child's standard error goes straight to
+//! a file the driver owns, and the driver polls the child with `try_wait`. No
+//! waiter thread, no channel, no shared state.
 
 use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::Duration;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 /// The most of a failed script's standard error kept as its error.
 const ERROR_BYTES: usize = 2000;
+
+/// How long the driver waits between polls of a running child.
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 pub(crate) struct Runner {
     binary: PinnedBinary,
@@ -37,35 +44,15 @@ impl Runner {
         }
     }
 
-    /// Run `script` with `arguments` and `environment`, killing its process
-    /// group at `self.step_timeout`.
-    pub(crate) fn run(
+    /// Start `script` with `arguments` and `environment`, its standard error
+    /// written to `stderr_path`, killing its process group at the step timeout.
+    pub(crate) fn spawn(
         &self,
         script: &Path,
         arguments: &[String],
         environment: &[(String, String)],
-    ) -> Result<Output, String> {
-        self.execute(script, arguments, environment, Some(self.step_timeout))
-    }
-
-    /// Run `script` with no step limit: the walk runs table after table, so a
-    /// per-step limit would kill a healthy one halfway.
-    pub(crate) fn run_unbounded(
-        &self,
-        script: &Path,
-        arguments: &[String],
-        environment: &[(String, String)],
-    ) -> Result<Output, String> {
-        self.execute(script, arguments, environment, None)
-    }
-
-    fn execute(
-        &self,
-        script: &Path,
-        arguments: &[String],
-        environment: &[(String, String)],
-        limit: Option<Duration>,
-    ) -> Result<Output, String> {
+        stderr_path: &Path,
+    ) -> Result<Spawned, String> {
         let name = format!(
             "{} {}",
             script.display(),
@@ -75,14 +62,16 @@ impl Runner {
                 .collect::<Vec<_>>()
                 .join(" ")
         );
+        let stderr = File::create(stderr_path)
+            .map_err(|error| format!("cannot write {}: {error}", stderr_path.display()))?;
         let mut command = Command::new(script);
         command
             .args(arguments)
             .env("PQB_BIN", self.binary.program())
             .envs(environment.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr));
         #[cfg(unix)]
         command.process_group(0);
         #[cfg(target_os = "linux")]
@@ -110,40 +99,97 @@ impl Runner {
             .spawn()
             .map_err(|error| format!("cannot start {name}: {error}"))?;
         let pid = child.id() as i32;
-        let guard = KillGroup { pid };
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = sender.send(child.wait_with_output());
-        });
-        let output = match limit {
-            None => receiver
-                .recv()
-                .map_err(|_| format!("{name} was lost"))?
-                .map_err(|error| format!("{name} was lost: {error}"))?,
-            Some(limit) => match receiver.recv_timeout(limit) {
-                Ok(output) => output.map_err(|error| format!("{name} was lost: {error}"))?,
-                Err(RecvTimeoutError::Timeout) => {
-                    guard.kill();
-                    let output = receiver
-                        .recv()
-                        .map_err(|_| format!("{name} was lost"))?
-                        .map_err(|error| format!("{name} was lost: {error}"))?;
-                    return Err(format!(
-                        "{name} timed out after {limit:?} and was killed{}",
-                        tail(&output.stderr)
-                    ));
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(format!("{name} was lost"));
-                }
-            },
-        };
-        drop(guard);
-        if output.status.success() {
-            Ok(output)
-        } else {
-            Err(failure(&name, output.status, &output.stderr))
+        Ok(Spawned {
+            child,
+            group: KillGroup { pid },
+            started: Instant::now(),
+            stderr_path: stderr_path.to_path_buf(),
+            limit: Some(self.step_timeout),
+            name,
+        })
+    }
+
+    /// Run `script` with no step limit: the walk runs table after table, so a
+    /// per-step limit would kill a healthy one halfway. Its standard error goes
+    /// to `{store}/.driver-jobs/walk.stderr`, so a failed walk can be read.
+    pub(crate) fn run_unbounded(
+        &self,
+        store: &Path,
+        script: &Path,
+        arguments: &[String],
+        environment: &[(String, String)],
+    ) -> Result<(), String> {
+        let directory = store.join(".driver-jobs");
+        std::fs::create_dir_all(&directory)
+            .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
+        let mut spawned = self.spawn_unbounded(
+            script,
+            arguments,
+            environment,
+            &directory.join("walk.stderr"),
+        )?;
+        loop {
+            match spawned.poll()? {
+                Some(outcome) => return outcome,
+                None => std::thread::sleep(POLL_INTERVAL),
+            }
         }
+    }
+
+    fn spawn_unbounded(
+        &self,
+        script: &Path,
+        arguments: &[String],
+        environment: &[(String, String)],
+        stderr_path: &Path,
+    ) -> Result<Spawned, String> {
+        let mut spawned = self.spawn(script, arguments, environment, stderr_path)?;
+        spawned.limit = None;
+        Ok(spawned)
+    }
+}
+
+/// One started script: the child, its process group, and the file its standard
+/// error is written to.
+pub(crate) struct Spawned {
+    child: Child,
+    group: KillGroup,
+    started: Instant,
+    stderr_path: PathBuf,
+    limit: Option<Duration>,
+    name: String,
+}
+
+impl Spawned {
+    /// Whether the child finished: `None` while it runs, `Some` with its
+    /// outcome when it exited. A step past its limit is killed and reaped here.
+    ///
+    /// # Errors
+    /// Fails when the child cannot be waited on.
+    pub(crate) fn poll(&mut self) -> Result<Option<Result<(), String>>, String> {
+        let lost = |error: std::io::Error| format!("{} was lost: {error}", self.name);
+        if let Some(status) = self.child.try_wait().map_err(lost)? {
+            return Ok(Some(outcome(&self.name, status, &self.stderr())));
+        }
+        let Some(limit) = self.limit else {
+            return Ok(None);
+        };
+        if self.started.elapsed() <= limit {
+            return Ok(None);
+        }
+        self.group.kill();
+        self.child.wait().map_err(lost)?;
+        let stderr = self.stderr();
+        Ok(Some(Err(format!(
+            "{} timed out after {limit:?} and was killed{}",
+            self.name,
+            tail(&stderr)
+        ))))
+    }
+
+    /// The last [`ERROR_BYTES`] of the script's standard error.
+    fn stderr(&self) -> Vec<u8> {
+        read_tail(&self.stderr_path)
     }
 }
 
@@ -229,7 +275,16 @@ impl Drop for KillGroup {
     }
 }
 
-fn failure(name: &str, status: std::process::ExitStatus, stderr: &[u8]) -> String {
+/// A finished script's outcome, naming the script and its status.
+fn outcome(name: &str, status: ExitStatus, stderr: &[u8]) -> Result<(), String> {
+    if status.success() {
+        Ok(())
+    } else {
+        Err(failure(name, status, stderr))
+    }
+}
+
+fn failure(name: &str, status: ExitStatus, stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let text = text.trim();
     if text.is_empty() {
@@ -237,6 +292,23 @@ fn failure(name: &str, status: std::process::ExitStatus, stderr: &[u8]) -> Strin
     } else {
         format!("{name} {status}: {}", tail(stderr))
     }
+}
+
+/// The last [`ERROR_BYTES`] of `path`, or nothing when it cannot be read.
+fn read_tail(path: &Path) -> Vec<u8> {
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let length = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+    let skip = length.saturating_sub(ERROR_BYTES as u64);
+    if skip > 0 && file.seek(SeekFrom::Start(skip)).is_err() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    bytes
 }
 
 /// The last [`ERROR_BYTES`] of a script's standard error, with the newline a

@@ -31,10 +31,8 @@ import contextlib
 import io
 import json
 import os
-import subprocess
 import sys
 import tempfile
-import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -71,7 +69,6 @@ SCRUBBED = [
 ]
 
 _WORK = tempfile.TemporaryDirectory(prefix="pqbench-e2e-")
-_SOCKET = os.path.join(_WORK.name, "daemon.sock")
 
 # The schemas `dbx_samples` answers with over Iceberg REST.
 DBX_SAMPLES_SCHEMAS = [
@@ -130,14 +127,11 @@ def iceberg_endpoint(host: str, catalog: str = "dbx_samples") -> str:
 def scrub_environment() -> None:
     """Give every child the tests' environment, not the caller's.
 
-    The daemon socket is pinned too, so no test can attach to a developer's
-    daemon; each run then starts its own (`daemon`). Each `run`/`pipeline`
-    adds its own context on top; the base stays read-only, so test cases can
-    run concurrently.
+    Each `run`/`pipeline` adds its own context on top; the base stays
+    read-only, so test cases can run concurrently.
     """
     for name in SCRUBBED:
         local.env.pop(name, None)
-    local.env["PQB_DAEMON_SOCK"] = _SOCKET
     # There is no instance metadata service here; point the AWS credential
     # chain at a closed local port so a credential-less read fails at once
     # instead of waiting out the link-local address. Vended leases bring their
@@ -148,42 +142,12 @@ def scrub_environment() -> None:
 scrub_environment()
 
 
-@contextlib.contextmanager
-def daemon(env: dict[str, str] | None):
-    """A `pqbench daemon serve` for one run, on a private socket and with the
-    run's environment; yields the environment that points the run at it.
-
-    Every catalog call goes through a daemon, so each run gets its own: runs
-    stay independent and can go concurrently. A daemon that cannot start (no
-    endpoint) is skipped, and the run reports what it would without one.
-    """
-    directory = tempfile.mkdtemp(dir=_WORK.name)
-    socket = os.path.join(directory, "d.sock")
-    merged = {**local.env.getdict(), **(env or {})}
-    process = subprocess.Popen(
-        [PQ_BENCH, "daemon", "serve", "--socket", socket],
-        env=merged,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    deadline = time.monotonic() + 10
-    while not os.path.exists(socket) and process.poll() is None and time.monotonic() < deadline:
-        time.sleep(0.01)
-    try:
-        yield {**(env or {}), "PQB_DAEMON_SOCK": socket}
-    finally:
-        process.terminate()
-        process.wait()
-
-
 def run(args: list[str], stdin: str | None = None, env: dict[str, str] | None = None):
     """Run pqbench and return `(status, stdout, stderr)`."""
     command = local[PQ_BENCH][args]
     if stdin is not None:
         command = command << stdin
-    with daemon(env) as env:
-        return command.run(retcode=None, env=env)
+    return command.run(retcode=None, env=env)
 
 
 def pipeline(
@@ -212,8 +176,7 @@ def pipeline(
     combined = commands[0]
     for command in commands[1:]:
         combined = combined | command
-    with daemon(env) as env:
-        return combined.run(retcode=None, env=env)
+    return combined.run(retcode=None, env=env)
 
 
 def ndjson(text: str) -> list[dict]:
@@ -382,10 +345,9 @@ class LiveE2E(unittest.TestCase):
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "walk_metastore.py")
         env = source(host, token)
         env.update({"PQB_CONFIG_FILE": "/dev/null"})
-        with daemon(env) as env:
-            status, out, err = (
-                local[sys.executable][script, "--pqbench", PQ_BENCH, "--fan-out", "64"]
-            ).run(retcode=None, env=env)
+        status, out, err = (
+            local[sys.executable][script, "--pqbench", PQ_BENCH, "--fan-out", "64"]
+        ).run(retcode=None, env=env)
         self.assertEqual(status, 0, f"walk stderr: {err}")
         self.assertIn("walk: 1 catalog,", out, "the walk did not finish")
         print(out, end="")

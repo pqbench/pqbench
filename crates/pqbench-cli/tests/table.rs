@@ -9,7 +9,6 @@ fn pqbench() -> Command {
         "PQB_TOKEN",
         "PQB_PROFILE",
         "PQB_CONFIG_FILE",
-        "PQB_DAEMON_SOCK",
         "DATABRICKS_HOST",
         "DATABRICKS_TOKEN",
     ] {
@@ -55,7 +54,6 @@ fn pipe_env(args: &[&str], stdin: &[u8], env: &[(&str, &str)]) -> std::process::
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let _daemon = crate::common::attach_daemon(&mut command);
     let mut child = command.spawn().unwrap();
     child.stdin.take().unwrap().write_all(stdin).unwrap();
     child.wait_with_output().unwrap()
@@ -899,7 +897,7 @@ fn table_ls_reads_a_schema_stream() {
     assert!(records[0].get("kind").is_none(), "{}", records[0]);
 }
 
-/// The refs' requests overlap: the reply takes longer than the daemon's
+/// The refs' requests overlap: the reply takes longer than the workspace's
 /// Unity pace (15/s), so a second request starts while the first waits.
 #[test]
 fn table_ls_multiplexes_its_refs() {

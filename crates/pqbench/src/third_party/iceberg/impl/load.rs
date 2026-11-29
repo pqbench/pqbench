@@ -1,28 +1,36 @@
-//! Iceberg metadata loader: the only module that reads Iceberg metadata.
+//! The only module that names `apache-avro`: the Iceberg manifest walk.
 //!
-//! [`load`] reads the metadata JSON and Avro manifests and returns a
-//! [`TableInfo`]. Nothing here is behind a `#[cfg]`: the Avro reader and the
-//! object store enforce the `iceberg` and `aws` features at runtime.
+//! A manifest list and a manifest are Avro object containers with a fixed
+//! envelope (`manifest_path`, `content`, `status`, `file_path`, `file_size_in_bytes`,
+//! …) and one dynamic sub-record: a partition's values, whose column names and
+//! types are the table's partition spec. The envelope is decoded by a
+//! `#[derive(Deserialize)]` struct through [`apache_avro::from_value`]; the
+//! partition sub-record is taken from the raw record and formatted by its
+//! declared transform and source type, so any partition spec — dates,
+//! timestamps, decimals, binary, UUIDs — reads the same.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::fmt;
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use apache_avro::types::Value as Avro;
 use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, Utc};
 use futures_util::stream::{self, BoxStream};
 use futures_util::{StreamExt, TryStreamExt};
+use serde::de::{self, Deserializer, Visitor};
 use serde::Deserialize;
-use serde_json::Value as JsonValue;
 use url::Url;
 
-use crate::table::{is_local, join_uri, local_path, relative_data_path};
-use crate::third_party::avro::{read_avro_values, Value as AvroValue};
+use super::{Snapshot, TableMetadata};
+use crate::table::{
+    is_local, join_uri, local_path, relative_data_path, Error, LoadRequest, SnapshotFile,
+    SnapshotStream, TableInfo,
+};
 use crate::third_party::object_store;
 use crate::v1;
 use crate::Lake;
-
-use super::{Error, LoadRequest, SnapshotFile, SnapshotStream, TableInfo};
 
 const STATUS_DELETED: i32 = 2;
 const CONTENT_DATA: i32 = 0;
@@ -33,76 +41,7 @@ const VERSION_LAST: i32 = 3;
 /// round trip and a table can name thousands.
 const MANIFEST_CONCURRENCY: usize = 8;
 
-/// The metadata JSON, shared with Iceberg REST `loadTable`.
-#[derive(Debug, Deserialize)]
-pub(super) struct TableMetadata {
-    #[serde(rename = "format-version", default)]
-    format_version: i32,
-    #[serde(default)]
-    location: String,
-    #[serde(rename = "current-snapshot-id", default)]
-    pub(super) current_snapshot_id: Option<i64>,
-    #[serde(rename = "current-schema-id", default)]
-    current_schema_id: i32,
-    #[serde(rename = "default-spec-id", default)]
-    default_spec_id: i32,
-    #[serde(rename = "partition-specs", default)]
-    partition_specs: Vec<PartitionSpec>,
-    #[serde(default)]
-    schemas: Vec<Schema>,
-    #[serde(default)]
-    pub(super) properties: BTreeMap<String, String>,
-    #[serde(default)]
-    snapshots: Vec<Snapshot>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct Schema {
-    #[serde(rename = "schema-id", default)]
-    schema_id: i32,
-    #[serde(default)]
-    fields: Vec<Field>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct Field {
-    #[serde(default)]
-    id: i32,
-    name: String,
-    #[serde(rename = "type")]
-    data_type: JsonValue,
-    #[serde(default)]
-    required: bool,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct PartitionSpec {
-    #[serde(rename = "spec-id", default)]
-    spec_id: i32,
-    #[serde(default)]
-    fields: Vec<PartitionField>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct PartitionField {
-    #[serde(rename = "source-id", default)]
-    source_id: i32,
-    name: String,
-    // aipnaming: allow(aip-140/verbs)
-    #[serde(default)]
-    transform: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct Snapshot {
-    #[serde(rename = "snapshot-id")]
-    snapshot_id: i64,
-    #[serde(rename = "manifest-list")]
-    manifest_list: String,
-    #[serde(rename = "timestamp-ms", default)]
-    snapshot_time: Option<i64>,
-}
-
+/// One manifest from a manifest list, as the walk needs it.
 #[derive(Debug, Clone)]
 struct ManifestFile {
     manifest_path: String,
@@ -111,6 +50,49 @@ struct ManifestFile {
     added_snapshot_id: Option<i64>,
 }
 
+/// One manifest-list entry, as its envelope names it.
+#[derive(Deserialize)]
+struct ManifestListEntry {
+    #[serde(default)]
+    manifest_path: String,
+    /// Optional in v2 and absent in v1 (every v1 manifest is a data manifest).
+    #[serde(default, deserialize_with = "optional_i64")]
+    content: Option<i64>,
+    #[serde(default, deserialize_with = "optional_i64")]
+    partition_spec_id: Option<i64>,
+    #[serde(default, deserialize_with = "optional_i64")]
+    added_snapshot_id: Option<i64>,
+}
+
+/// One manifest entry: the status, the snapshot that added it, and the data
+/// file it names.
+#[derive(Deserialize)]
+struct ManifestEntry {
+    #[serde(default)]
+    status: i32,
+    #[serde(default, deserialize_with = "optional_i64")]
+    snapshot_id: Option<i64>,
+    data_file: DataFileRecord,
+}
+
+/// The fixed part of a manifest entry's `data_file`; its `partition`
+/// sub-record is dynamic and read from the raw record instead.
+#[derive(Deserialize)]
+struct DataFileRecord {
+    #[serde(default, deserialize_with = "optional_i64")]
+    content: Option<i64>,
+    #[serde(default)]
+    file_path: String,
+    #[serde(default)]
+    file_format: String,
+    #[serde(rename = "file_size_in_bytes", default)]
+    size_bytes: i64,
+    #[serde(default, deserialize_with = "optional_i64")]
+    record_count: Option<i64>,
+}
+
+/// One manifest entry, as the walk needs it: the envelope plus the raw
+/// partition values.
 struct EntryRecord {
     status: i32,
     snapshot_id: Option<i64>,
@@ -119,7 +101,46 @@ struct EntryRecord {
     file_format: String,
     size_bytes: i64,
     record_count: i64,
-    partition: Vec<(String, AvroValue)>,
+    partition: Vec<(String, Avro)>,
+}
+
+/// An Avro `optional` field, which is a union with `null` in a v2 document and
+/// a plain value in a v1 one.
+fn optional_i64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+    struct OptionalInteger;
+
+    impl<'de> Visitor<'de> for OptionalInteger {
+        type Value = Option<i64>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("null or an integer")
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            i64::deserialize(deserializer).map(Some)
+        }
+
+        fn visit_i32<E: de::Error>(self, value: i32) -> Result<Self::Value, E> {
+            Ok(Some(i64::from(value)))
+        }
+
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            Ok(Some(value))
+        }
+    }
+
+    deserializer.deserialize_any(OptionalInteger)
 }
 
 pub(super) async fn load(lake: &Lake, request: &LoadRequest) -> Result<TableInfo, Error> {
@@ -137,10 +158,10 @@ pub(super) async fn load(lake: &Lake, request: &LoadRequest) -> Result<TableInfo
         v1::TableFormat::Iceberg,
         request.uri.clone(),
         snapshot_version,
-        partition_columns(&metadata),
+        super::partition_columns(&metadata),
         files,
     );
-    info.columns = columns(&metadata);
+    info.columns = super::columns(&metadata);
     info.iceberg_properties = metadata.properties;
     Ok(info)
 }
@@ -200,7 +221,7 @@ async fn removed_manifests(
     current: &[ManifestFile],
 ) -> Result<Vec<((i64, bool), ManifestFile)>, Error> {
     let snapshot_id = snapshot.snapshot_id;
-    let mut read_lists = BTreeSet::from([snapshot.manifest_list.clone()]);
+    let mut read_lists = std::collections::BTreeSet::from([snapshot.manifest_list.clone()]);
     let lists: Vec<(i64, String)> = metadata
         .snapshots
         .iter()
@@ -217,7 +238,7 @@ async fn removed_manifests(
         .buffered(MANIFEST_CONCURRENCY)
         .try_collect()
         .await?;
-    let mut seen: BTreeSet<String> = current
+    let mut seen: std::collections::BTreeSet<String> = current
         .iter()
         .map(|manifest| manifest.manifest_path.clone())
         .collect();
@@ -269,61 +290,18 @@ fn classify_entry(
     }
 }
 
-/// The partition columns of the table: the default spec's non-`void` fields
-/// first, then any non-`void` field another spec in `partition-specs` declares.
-pub(super) fn partition_columns(metadata: &TableMetadata) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    let (default, rest): (Vec<_>, Vec<_>) = metadata
-        .partition_specs
-        .iter()
-        .partition(|spec| spec.spec_id == metadata.default_spec_id);
-    default
-        .into_iter()
-        .chain(rest)
-        .flat_map(|spec| &spec.fields)
-        .filter(|field| field.transform != "void" && seen.insert(field.name.as_str()))
-        .map(|field| field.name.clone())
-        .collect()
-}
-
-/// The columns of the current schema; the first schema when none is marked.
-pub(super) fn columns(metadata: &TableMetadata) -> Vec<v1::DeclaredColumn> {
-    current_schema(metadata)
-        .map(|schema| {
-            schema
-                .fields
-                .iter()
-                .map(|field| v1::DeclaredColumn {
-                    column: field.name.clone(),
-                    data_type: super::non_empty(&type_name(&field.data_type)),
-                    nullable: !field.required,
-                    position: None,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn current_schema(metadata: &TableMetadata) -> Option<&Schema> {
-    metadata
-        .schemas
-        .iter()
-        .find(|schema| schema.schema_id == metadata.current_schema_id)
-        .or_else(|| metadata.schemas.first())
-}
-
 fn source_type(metadata: &TableMetadata, source_id: i32) -> Option<String> {
-    current_schema(metadata)
+    super::current_schema(metadata)
         .into_iter()
         .chain(&metadata.schemas)
         .find_map(|schema| field_type(&schema.fields, source_id))
 }
 
-fn field_type(fields: &[Field], id: i32) -> Option<String> {
+fn field_type(fields: &[super::Field], id: i32) -> Option<String> {
     fields
         .iter()
         .find(|field| field.id == id)
-        .map(|field| type_name(&field.data_type))
+        .map(|field| super::type_name(&field.data_type))
         .or_else(|| {
             fields
                 .iter()
@@ -331,20 +309,13 @@ fn field_type(fields: &[Field], id: i32) -> Option<String> {
         })
 }
 
-fn nested_field_type(value: &JsonValue, id: i32) -> Option<String> {
+fn nested_field_type(value: &serde_json::Value, id: i32) -> Option<String> {
     value.get("fields")?.as_array()?.iter().find_map(|item| {
         (item.get("id")?.as_i64() == Some(i64::from(id)))
-            .then(|| item.get("type").map(type_name))
+            .then(|| item.get("type").map(super::type_name))
             .flatten()
             .or_else(|| item.get("type").and_then(|ty| nested_field_type(ty, id)))
     })
-}
-
-fn type_name(value: &JsonValue) -> String {
-    match value {
-        JsonValue::String(name) => name.clone(),
-        other => other.to_string(),
-    }
 }
 
 async fn read_metadata(lake: &Lake, uri: &str) -> Result<TableMetadata, Error> {
@@ -603,62 +574,102 @@ fn entry_content(manifest: &ManifestFile, entry: &EntryRecord) -> i32 {
     }
 }
 
+/// Every record of an Avro object container, `kind` naming what was read.
+fn avro_rows(bytes: &[u8], kind: &'static str) -> Result<Vec<Avro>, Error> {
+    use std::io::Cursor;
+
+    apache_avro::Reader::new(Cursor::new(bytes))
+        .map_err(|error| avro_error(kind, error))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| avro_error(kind, error))
+}
+
+/// One Avro failure, naming what was being read.
+fn avro_error(kind: &'static str, error: apache_avro::Error) -> Error {
+    Error::Avro {
+        kind,
+        source: Box::new(error),
+    }
+}
+
 async fn manifests(lake: &Lake, manifest_list: &str) -> Result<Vec<ManifestFile>, Error> {
-    read_avro_values(&read_location(lake, manifest_list).await?, "manifest list")
-        .map_err(Error::Avro)?
-        .into_iter()
+    avro_rows(&read_location(lake, manifest_list).await?, "manifest list")?
+        .iter()
         .map(|row| {
+            let entry: ManifestListEntry =
+                apache_avro::from_value(row).map_err(|error| avro_error("manifest list", error))?;
+            if entry.manifest_path.is_empty() {
+                return Err(Error::Invalid(
+                    "an Iceberg manifest-list entry names no manifest_path".into(),
+                ));
+            }
             Ok(ManifestFile {
-                manifest_path: row
-                    .str("manifest_path")
-                    .ok_or_else(|| {
-                        Error::Invalid(
-                            "an Iceberg manifest-list entry names no manifest_path".into(),
-                        )
-                    })?
-                    .to_owned(),
-                content: row.int("content").unwrap_or(0) as i32,
-                partition_spec_id: row.int("partition_spec_id").unwrap_or(0) as i32,
-                added_snapshot_id: row.int("added_snapshot_id"),
+                manifest_path: entry.manifest_path,
+                content: i32::try_from(entry.content.unwrap_or(0)).unwrap_or(0),
+                partition_spec_id: i32::try_from(entry.partition_spec_id.unwrap_or(0)).unwrap_or(0),
+                added_snapshot_id: entry.added_snapshot_id,
             })
         })
         .collect()
 }
 
 async fn manifest_entries(lake: &Lake, manifest: &ManifestFile) -> Result<Vec<EntryRecord>, Error> {
-    read_avro_values(
+    avro_rows(
         &read_location(lake, &manifest.manifest_path).await?,
         "manifest",
-    )
-    .map_err(Error::Avro)?
-    .into_iter()
+    )?
+    .iter()
     .map(|row| {
-        let data_file = row
-            .get("data_file")
-            .filter(|value| value.fields().is_some())
-            .ok_or_else(|| Error::Invalid("an Iceberg manifest entry names no data_file".into()))?;
+        let entry: ManifestEntry =
+            apache_avro::from_value(row).map_err(|error| avro_error("manifest", error))?;
+        let data_file = entry.data_file;
         Ok(EntryRecord {
-            status: row.int("status").unwrap_or(0) as i32,
-            snapshot_id: row.int("snapshot_id"),
-            content: data_file.int("content").unwrap_or(0) as i32,
-            file_path: data_file.str("file_path").unwrap_or_default().to_owned(),
-            file_format: data_file.str("file_format").unwrap_or_default().to_owned(),
-            size_bytes: data_file.int("file_size_in_bytes").unwrap_or(0),
-            record_count: data_file.int("record_count").unwrap_or(-1),
-            partition: data_file
-                .get("partition")
-                .and_then(AvroValue::fields)
-                .unwrap_or_default()
-                .to_vec(),
+            status: entry.status,
+            snapshot_id: entry.snapshot_id,
+            content: i32::try_from(data_file.content.unwrap_or(0)).unwrap_or(0),
+            file_path: data_file.file_path,
+            file_format: data_file.file_format,
+            size_bytes: data_file.size_bytes,
+            record_count: data_file.record_count.unwrap_or(-1),
+            partition: raw_partition(row),
         })
     })
     .collect()
 }
 
+/// The raw `data_file.partition` sub-record: its column names and values are
+/// the table's partition spec, which no fixed struct can name.
+fn raw_partition(row: &Avro) -> Vec<(String, Avro)> {
+    record_field(row, "data_file")
+        .and_then(|data_file| record_field(data_file, "partition"))
+        .and_then(record_fields)
+        .map_or_else(Vec::new, |fields| fields.to_vec())
+}
+
+fn record_fields(value: &Avro) -> Option<&Vec<(String, Avro)>> {
+    match strip_union(value) {
+        Avro::Record(fields) => Some(fields),
+        _ => None,
+    }
+}
+
+fn record_field<'a>(value: &'a Avro, name: &str) -> Option<&'a Avro> {
+    record_fields(value)?
+        .iter()
+        .find_map(|(field, value)| (field == name).then_some(value))
+}
+
+fn strip_union(value: &Avro) -> &Avro {
+    match value {
+        Avro::Union(_, inner) => strip_union(inner),
+        other => other,
+    }
+}
+
 fn partition_values(
     metadata: &TableMetadata,
     manifest: &ManifestFile,
-    partition: &[(String, AvroValue)],
+    partition: &[(String, Avro)],
 ) -> BTreeMap<String, Option<String>> {
     let spec = metadata
         .partition_specs
@@ -676,70 +687,136 @@ fn partition_values(
         .filter_map(|(name, value)| {
             let field = spec.and_then(|spec| spec.fields.iter().find(|f| &f.name == name));
             let transform = field.map_or("identity", |f| f.transform.as_str());
-            if transform == "void" && matches!(value, AvroValue::Null) {
+            if transform == "void" && is_null(value) {
                 return None;
             }
             let source = field.and_then(|f| source_type(metadata, f.source_id));
-            let text = (!matches!(value, AvroValue::Null))
-                .then(|| partition_text(transform, source.as_deref(), value));
+            let text =
+                (!is_null(value)).then(|| partition_text(transform, source.as_deref(), value));
             Some((name.clone(), text))
         })
         .collect()
 }
 
-fn partition_text(transform: &str, source_type: Option<&str>, value: &AvroValue) -> String {
+fn is_null(value: &Avro) -> bool {
+    matches!(strip_union(value), Avro::Null)
+}
+
+fn partition_text(transform: &str, source_type: Option<&str>, value: &Avro) -> String {
     let iso = |time: DateTime<Utc>| time.to_rfc3339_opts(SecondsFormat::AutoSi, true);
-    match (
-        transform.split('[').next().unwrap_or(transform),
-        source_type,
-        value,
-    ) {
-        ("year", _, AvroValue::Int(years)) => format!("{:04}", 1970 + years),
-        ("month", _, AvroValue::Int(months)) => format!(
-            "{:04}-{:02}",
-            1970 + months.div_euclid(12),
-            months.rem_euclid(12) + 1
-        ),
-        ("day", _, AvroValue::Int(days))
-        | ("" | "identity", Some("date"), AvroValue::Int(days)) => {
-            civil_date(*days).unwrap_or_else(|| days.to_string())
+    let value = strip_union(value);
+    // A logical type renders as itself: the manifest stored the date or
+    // timestamp the table's type means, not a bare count.
+    let logical = match value {
+        Avro::Date(days) => Some(civil_date(i64::from(*days)).unwrap_or_else(|| days.to_string())),
+        Avro::TimestampMillis(millis) | Avro::LocalTimestampMillis(millis) => {
+            Some(DateTime::from_timestamp_millis(*millis).map_or_else(|| millis.to_string(), iso))
         }
-        ("hour", _, AvroValue::Int(hours)) => hours
-            .checked_mul(3_600)
-            .and_then(|secs| DateTime::from_timestamp(secs, 0))
-            .map_or_else(
-                || hours.to_string(),
-                |time| time.format("%Y-%m-%d-%H").to_string(),
-            ),
-        ("" | "identity", Some("timestamp" | "timestamptz"), AvroValue::Int(micros)) => {
-            DateTime::from_timestamp_micros(*micros).map_or_else(|| micros.to_string(), iso)
+        Avro::TimestampMicros(micros) | Avro::LocalTimestampMicros(micros) => {
+            Some(DateTime::from_timestamp_micros(*micros).map_or_else(|| micros.to_string(), iso))
         }
-        ("" | "identity", Some("timestamp_ms"), AvroValue::Int(millis)) => {
-            DateTime::from_timestamp_millis(*millis).map_or_else(|| millis.to_string(), iso)
+        Avro::TimestampNanos(nanos) | Avro::LocalTimestampNanos(nanos) => {
+            Some(iso(DateTime::from_timestamp_nanos(*nanos)))
         }
-        ("" | "identity", Some("timestamp_ns" | "timestamptz_ns"), AvroValue::Int(nanos)) => {
-            iso(DateTime::from_timestamp_nanos(*nanos))
-        }
-        ("" | "identity", Some("uuid"), AvroValue::Bytes(bytes)) if bytes.len() == 16 => {
-            let digits = hex(bytes);
-            format!(
-                "{}-{}-{}-{}-{}",
-                &digits[0..8],
-                &digits[8..12],
-                &digits[12..16],
-                &digits[16..20],
-                &digits[20..32]
-            )
-        }
-        ("" | "identity", Some("uuid"), AvroValue::Text(text)) => text.to_lowercase(),
-        (_, Some(ty), AvroValue::Bytes(bytes)) if ty.starts_with("decimal(") => {
-            decimal_text(ty, bytes).unwrap_or_else(|| hex(bytes))
-        }
-        (_, _, AvroValue::Int(number)) => number.to_string(),
-        (_, _, AvroValue::Text(text)) => text.clone(),
-        (_, _, AvroValue::Bytes(bytes)) => hex(bytes),
-        (_, _, AvroValue::Null | AvroValue::Record(_)) => String::new(),
+        _ => None,
+    };
+    if let Some(text) = logical {
+        return text;
     }
+    let transform = transform.split('[').next().unwrap_or(transform);
+    if let Some(number) = whole(value) {
+        if transform == "year" {
+            return format!("{:04}", 1970 + number);
+        }
+        if transform == "month" {
+            return format!(
+                "{:04}-{:02}",
+                1970 + number.div_euclid(12),
+                number.rem_euclid(12) + 1
+            );
+        }
+        if transform == "day" {
+            return civil_date(number).unwrap_or_else(|| number.to_string());
+        }
+        if transform == "hour" {
+            return number
+                .checked_mul(3_600)
+                .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
+                .map_or_else(
+                    || number.to_string(),
+                    |time| time.format("%Y-%m-%d-%H").to_string(),
+                );
+        }
+        if transform.is_empty() || transform == "identity" {
+            match source_type {
+                Some("date") => return civil_date(number).unwrap_or_else(|| number.to_string()),
+                Some("timestamp" | "timestamptz") => {
+                    return DateTime::from_timestamp_micros(number)
+                        .map_or_else(|| number.to_string(), iso)
+                }
+                Some("timestamp_ms") => {
+                    return DateTime::from_timestamp_millis(number)
+                        .map_or_else(|| number.to_string(), iso)
+                }
+                Some("timestamp_ns" | "timestamptz_ns") => {
+                    return iso(DateTime::from_timestamp_nanos(number))
+                }
+                _ => {}
+            }
+        }
+        return number.to_string();
+    }
+    if let Some(bytes) = byte_value(value) {
+        return bytes_text(transform, source_type, &bytes);
+    }
+    match value {
+        Avro::Boolean(flag) => flag.to_string(),
+        Avro::Float(number) => number.to_string(),
+        Avro::Double(number) => number.to_string(),
+        Avro::String(text) | Avro::Enum(_, text) => text.clone(),
+        Avro::Uuid(uuid) => uuid.to_string(),
+        Avro::BigDecimal(decimal) => decimal.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// An Avro integer, in any of the forms a partition value is stored as.
+fn whole(value: &Avro) -> Option<i64> {
+    match value {
+        Avro::Int(number) | Avro::TimeMillis(number) => Some(i64::from(*number)),
+        Avro::Long(number) | Avro::TimeMicros(number) => Some(*number),
+        _ => None,
+    }
+}
+
+/// An Avro byte string, in any of the forms a partition value is stored as.
+fn byte_value(value: &Avro) -> Option<Vec<u8>> {
+    match value {
+        Avro::Bytes(bytes) | Avro::Fixed(_, bytes) => Some(bytes.clone()),
+        Avro::Decimal(decimal) => Vec::<u8>::try_from(decimal.clone()).ok(),
+        _ => None,
+    }
+}
+
+fn bytes_text(transform: &str, source_type: Option<&str>, bytes: &[u8]) -> String {
+    let identity = transform.is_empty() || transform == "identity";
+    if identity && source_type == Some("uuid") && bytes.len() == 16 {
+        let digits = hex(bytes);
+        return format!(
+            "{}-{}-{}-{}-{}",
+            &digits[0..8],
+            &digits[8..12],
+            &digits[12..16],
+            &digits[16..20],
+            &digits[20..32]
+        );
+    }
+    if let Some(source_type) = source_type.filter(|ty| ty.starts_with("decimal(")) {
+        if let Some(text) = decimal_text(source_type, bytes) {
+            return text;
+        }
+    }
+    hex(bytes)
 }
 
 fn civil_date(days: i64) -> Option<String> {
@@ -946,57 +1023,57 @@ mod tests {
             0x56, 0x78,
         ];
         let cases = [
-            ("year", None, AvroValue::Int(55), "2025"),
-            ("month", None, AvroValue::Int(661), "2025-02"),
-            ("month", None, AvroValue::Int(0), "1970-01"),
-            ("day", Some("date"), AvroValue::Int(20_089), "2025-01-01"),
+            ("year", None, Avro::Int(55), "2025"),
+            ("month", None, Avro::Int(661), "2025-02"),
+            ("month", None, Avro::Int(0), "1970-01"),
+            ("day", Some("date"), Avro::Int(20_089), "2025-01-01"),
             (
                 "day",
                 Some("date"),
-                AvroValue::Text("2025-01-01".into()),
+                Avro::String("2025-01-01".into()),
                 "2025-01-01",
             ),
             (
                 "hour",
                 Some("timestamp"),
-                AvroValue::Int(481_321),
+                Avro::Int(481_321),
                 "2024-11-28-01",
             ),
             (
                 "identity",
                 Some("timestamptz"),
-                AvroValue::Int(1_735_689_600_000_000),
+                Avro::Long(1_735_689_600_000_000),
                 "2025-01-01T00:00:00Z",
             ),
             (
                 "identity",
                 Some("uuid"),
-                AvroValue::Bytes(uuid),
+                Avro::Fixed(16, uuid),
                 "12345678-9abc-4def-8abc-def012345678",
             ),
             (
                 "identity",
                 Some("decimal(9, 2)"),
-                AvroValue::Bytes(vec![0x30, 0x39]),
+                Avro::Bytes(vec![0x30, 0x39]),
                 "123.45",
             ),
             (
                 "identity",
                 Some("decimal(9, 2)"),
-                AvroValue::Bytes(vec![0xfb]),
+                Avro::Bytes(vec![0xfb]),
                 "-0.05",
             ),
             (
                 "identity",
                 Some("binary"),
-                AvroValue::Bytes(vec![0x0f, 0xff]),
+                Avro::Bytes(vec![0x0f, 0xff]),
                 "0fff",
             ),
-            ("bucket[16]", Some("long"), AvroValue::Int(7), "7"),
+            ("bucket[16]", Some("long"), Avro::Int(7), "7"),
             (
                 "truncate[3]",
                 Some("string"),
-                AvroValue::Text("abc".into()),
+                Avro::String("abc".into()),
                 "abc",
             ),
         ];

@@ -126,7 +126,8 @@ them, and a table's files come from the walk, `pqbench get table |
 pqbench list files`. The walk's context is the environment: `PQB_ENDPOINT`,
 `PQB_TOKEN`, `PQB_TABLE_FORMAT` for the catalog, and `AWS_*` for storage.
 pqbench keeps no catalog dependency. A reader resolves the table's vended
-lease itself, from the daemon or the catalog; no record carries credentials. Only `AWS_ENDPOINT` is read: pqbench builds the bucket's store once and hands it
+lease itself, from the catalog, cached for the command; no record carries
+credentials. Only `AWS_ENDPOINT` is read: pqbench builds the bucket's store once and hands it
 to every reader, so the Delta kernel's own `AWS_ENDPOINT_URL` never applies.
 Against real AWS neither is needed.
 

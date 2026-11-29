@@ -294,6 +294,7 @@ mod tests {
             request_timeout: None,
             client_id: Some("client-id".to_string()),
             client_secret: Some(Secret::new(client_secret)),
+            ..Config::default()
         })
         .expect("the workspace builds")
     }

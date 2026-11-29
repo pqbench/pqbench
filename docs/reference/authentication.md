@@ -11,7 +11,7 @@ flow.
 
 Needs `--features aws` (or `delta-s3` / `iceberg-s3`). The storage adapter
 builds an `AmazonS3Builder` from the default AWS provider chain, then applies
-the table's vended lease (or the daemon's answer for it), when there is one.
+the table's vended lease, when there is one.
 
 | Name | Role |
 | --- | --- |
@@ -78,12 +78,12 @@ client-secret = …
 table_format  = unity
 ```
 
-With no static `token`, pqbench mints the bearer from
+With no static `token`, pqbench mints the bearer in the process from
 `POST {endpoint}/oidc/v1/token` — HTTP Basic over `client_id:client_secret`,
-`grant_type=client_credentials`, `scope=all-apis` — when the daemon needs one.
-The daemon holds the token and mints the next one five minutes before it
-expires, or at half its lifetime for a token shorter than ten minutes; a walk
-therefore mints one token an hour rather than one per request. `pqb setup`
+`grant_type=client_credentials`, `scope=all-apis` — on the first catalog request
+that needs one. The workspace holds the token and mints the next one five
+minutes before it expires, or at half its lifetime for a token shorter than ten
+minutes; a command therefore mints one token, not one per request. `pqb setup`
 mints one for the exports, and `pqb setup --check` proves one end to end.
 
 A static `token` always wins, so a workspace with both configured uses the
@@ -122,9 +122,10 @@ fault — is dropped by the level: it names the ref and the cause on standard
 error, finishes the stream, and exits non-zero with the count, so one bad ref
 does not truncate a walk. The drop is only the read: a ref that does not name a
 resource, a record whose fields are wrong, or an output failure still fails the
-level. With a daemon running, it makes every catalog request and paces Unity at
-15/s, so the levels do not answer 429 in the first place; a transient failure
-can still make a level fail, and the shell can retry the pipeline as it is.
+level. Each level paces its own catalog requests — `--catalog-rps`, 15/s under
+Unity by default — so the levels do not answer 429 in the first place; a 429
+that does arrive holds the pacer for its `Retry-After`. A transient failure can
+still make a level fail, and the shell can retry the pipeline as it is.
 
 `list catalogs | list schemas` lists every schema at the endpoint; `list
 catalogs | get catalog` enriches each catalog instead. `get` emits the same
@@ -153,14 +154,13 @@ addresses; the
 walk context (endpoint, token, storage options) comes from the environment
 (`PQB_*`, `AWS_*`). The walk is a plain pipeline: every command streams refs
 and keeps `--fan-out` in flight. Each storage-reading command resolves the
-table's lease for itself — through the daemon when one is running, else by
-calling the catalog's vending route — and keeps it in memory. A view, a system
+table's lease for itself — by calling the catalog's vending route, once per
+table for the command — and keeps it in memory. A view, a system
 table, or Databricks default storage has no lease the catalog will mint; that
 command fails for that ref, names the cause, drops it, and keeps the stream:
 
 ```console no-run
 $ export PQB_ENDPOINT=… PQB_TOKEN=…
-$ pqb daemon start
 $ echo '"dbx_samples.nyctaxi"' |
 >     pqb ls tables |
 >     pqb get table |
@@ -205,41 +205,32 @@ is one page of the endpoint's first listing level under that credential: the
 Unity catalogs, or the Iceberg REST base's namespaces. A failed check does not
 stop the next one, so one run reports every problem.
 
-## The daemon
+## Lease cache and pacing
 
-Each stage of a pipeline is its own process, so a process-local cache would
-still ask the catalog for the same table once per stage. `pqbench daemon start`
-runs one daemon for the resolved identity and every stage uses it:
-
-```console no-run
-$ pqbench daemon start
-$ pqbench daemon status
-running /run/user/1000/pqbench/d-0123456789abcdef.sock
-$ pqbench daemon stop
-```
-
-The socket path is derived from the endpoint, dialect, and a fingerprint of
-the token, under `$XDG_RUNTIME_DIR` (Linux) or `$TMPDIR`; two principals on the
-same workspace get different daemons, and no environment variable is needed.
-`PQB_DAEMON_SOCK` overrides the path for a sidecar or a test. The socket is 0600
-in a 0700 directory, so only the same user can connect.
-
-The daemon makes every catalog request for the walk — the `list` levels and
-every `get` level — and paces Unity at 15/s, the catalog's per-endpoint ceiling,
-so a walk with many refs in flight does not trip the rate limit. It caches the
-lease per table and refreshes it five minutes before the catalog's expiry — or at half the remaining lifetime when the lease is shorter
+Each stage of a pipeline is its own process, so the lease cache is
+process-local: a stage resolves a table's lease once and keeps it for the
+command, so `list columns` over a table's thousand files asks the catalog once,
+not once per file. The cache refreshes a lease five minutes before the
+catalog's expiry — or at half its remaining lifetime when the lease is shorter
 than ten minutes. Unity reports `expiration_time` in epoch milliseconds;
 Iceberg reports `s3.session-token-expires-at-ms`; when neither is present the
-daemon assumes the usual one-hour lifetime and refreshes at 55 minutes. A
-catalog that vends nothing is remembered for five minutes, so a file walk does
-not ask once per file.
+cache assumes the usual one-hour lifetime and refreshes at 55 minutes. A
+catalog that vends nothing is remembered for five minutes, and a failed vending
+call for thirty seconds, so a file walk does not retry the same answer once per
+file. A `catalogs/local/…` table is a path, not a catalog: it is read with the
+process's own `AWS_*` and never vends.
 
-Every catalog call goes through the daemon: a command that needs the catalog
-and finds no daemon on its socket fails with a hint to run `pqbench daemon
-start`, and makes no call of its own. A notebook, a serverless job, or a
-scheduler task starts one first (`pqbench daemon start`, or `pqbench daemon
-serve` as a sidecar). A read of local files names no endpoint and needs no
-daemon.
+The same workspace holds the pacer. `--catalog-rps` (or `PQB_CATALOG_RPS`, or
+`catalog-rps` in a profile) sets how many catalog requests a second a command
+makes; the default is 15 under the Unity dialect, the catalog's per-endpoint
+ceiling, and unpaced under Iceberg REST. `0` turns pacing off. The pacer is a
+strict interval — one request per `1 / rps` seconds, no burst — so a wide
+`--fan-out` queues its requests instead of tripping the rate limit, and a `429`
+holds the queue for its `Retry-After` (one second when the answer names none,
+capped at a minute).
+
+Service-principal tokens are cached the same way: one minted bearer per
+workspace, reused until it is nearly expired.
 
 A ref the catalog will not vend for is dropped with the cause on standard
 error, and that stage exits non-zero; run the walk over a catalog that is
@@ -250,7 +241,8 @@ externally readable, or filter the refs first.
 `pqbench-driver run --store DIR` writes two standalone bash scripts into DIR
 and runs them: `walk.sh` lists every partition into `partitions.ndjson.zst`,
 and `process-partition.sh` prices and measures one partition. The runner is
-stateless: it has no daemon, socket, map, state machine, retry, or checkpoint.
+stateless and single-threaded: it has no socket, map, state machine, retry, or
+checkpoint.
 The result directories are the state, and `PQB_DRIVER_STORE` points
 `pqbench list partition-versions`, `get partition-version`, and
 `summarize partition-versions` at them.
@@ -347,7 +339,7 @@ A governed table has two access modes, and pqbench is the second one:
 - **Credential-mediated.** An external reader calls the catalog's vending route
   and reads storage itself under a short-lived, downscoped lease — the
   `get table` → `list files` → `bytemass` walk, with the lease held by the
-  reader (or the daemon) rather than carried on the documents.
+  reader's process rather than carried on the documents.
 
 Whether the second mode exists is the storage's property, not the caller's:
 

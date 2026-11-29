@@ -25,7 +25,6 @@ fn pipe_env(args: &[&str], stdin: &[u8], env: &[(&str, &str)]) -> std::process::
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let _daemon = crate::common::attach_daemon(&mut command);
     let mut child = command.spawn().unwrap();
     let _ = child.stdin.take().unwrap().write_all(stdin);
     child.wait_with_output().unwrap()
@@ -412,4 +411,129 @@ fn catalog_ls_and_get_name_the_iceberg_rest_catalog() {
     );
     assert!(got.status.success());
     assert_eq!(ndjson(&got.stdout), [json!({"name": "catalogs/demo"})]);
+}
+
+/// One request a fake workspace answered: its path, the bearer it carried, and
+/// when it arrived.
+#[derive(Clone, Debug)]
+struct Hit {
+    path: String,
+    authorization: Option<String>,
+    request_time: std::time::Instant,
+}
+
+/// The `Authorization` header a request carried, as the fake endpoint read it.
+fn bearer(request: &str) -> Option<String> {
+    request.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("authorization")
+            .then(|| value.trim().to_string())
+    })
+}
+
+/// A fake Unity workspace: it serves the OAuth token route and a one-item
+/// `list schemas` page, and records every request it answers.
+fn workspace_routes() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Hit>>>) {
+    use std::sync::{Arc, Mutex};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&hits);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buffer = [0u8; 8192];
+            let read = stream.read(&mut buffer).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+            let path = request
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_string();
+            recorded.lock().unwrap().push(Hit {
+                path: path.clone(),
+                authorization: bearer(&request),
+                request_time: std::time::Instant::now(),
+            });
+            let body = if path.ends_with("/oidc/v1/token") {
+                r#"{"access_token":"minted","expires_in":3600}"#
+            } else {
+                r#"{"schemas":[{"name":"s1"}]}"#
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    (address, hits)
+}
+
+/// Unity's ceiling is a proactive pace, not a discovery: a walk asks for two
+/// schemas at two requests a second and the endpoint sees them that far apart.
+#[test]
+fn catalog_requests_are_paced_at_the_configured_rate() {
+    let (address, hits) = workspace_routes();
+    let output = pipe_env(
+        &["list", "schemas", "--catalog-rps", "2"],
+        CATALOG_REFS.as_bytes(),
+        &source(&address),
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(ndjson(&output.stdout).len(), 2);
+    let hits = hits.lock().unwrap().clone();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    let gap = hits[1].request_time - hits[0].request_time;
+    assert!(
+        gap >= std::time::Duration::from_millis(400),
+        "two requests at 2/s were {gap:?} apart"
+    );
+}
+
+/// A service principal needs no daemon: the command mints its own bearer with
+/// the client credentials, sends it on the catalog request, and prints neither
+/// the secret nor the token.
+#[test]
+fn a_service_principal_mints_a_bearer_and_lists_catalogs() {
+    let (address, hits) = workspace_routes();
+    let output = pipe_env(
+        &["list", "schemas"],
+        CATALOG_REFS.as_bytes(),
+        &[
+            ("PQB_ENDPOINT", address.as_str()),
+            ("PQB_CLIENT_ID", "0123-4567"),
+            ("PQB_CLIENT_SECRET", "oauth-secret-value"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("oauth-secret-value"), "stderr: {stderr}");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("minted"),
+        "the bearer reached the output"
+    );
+    assert_eq!(ndjson(&output.stdout).len(), 2);
+
+    let hits = hits.lock().unwrap().clone();
+    let tokens = hits
+        .iter()
+        .filter(|hit| hit.path.ends_with("/oidc/v1/token"))
+        .count();
+    assert_eq!(tokens, 1, "one minted bearer serves the command: {hits:?}");
+    for listing in hits
+        .iter()
+        .filter(|hit| !hit.path.ends_with("/oidc/v1/token"))
+    {
+        assert_eq!(listing.authorization.as_deref(), Some("Bearer minted"));
+    }
 }

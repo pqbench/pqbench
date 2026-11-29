@@ -113,10 +113,9 @@ async fn unity_page(
 ) -> Result<crate::http::Page<Table, String>, Error> {
     let root = dialect::api_root(workspace.config().endpoint.as_str());
     let url = unity_tables_url(&root, catalog, schema, page_token);
-    let page: UnityPage =
-        crate::http::get_json(workspace, &url, workspace.config().token.as_deref())
-            .await
-            .map_err(Error::Http)?;
+    let page: UnityPage = crate::http::get_json(workspace, &url)
+        .await
+        .map_err(Error::Http)?;
     let rows = page
         .tables
         .into_iter()
@@ -185,10 +184,9 @@ async fn iceberg_page(
         ),
         None => format!("{base}/namespaces/{namespace}/tables"),
     };
-    let page: IdentifiersPage =
-        crate::http::get_json(workspace, &url, workspace.config().token.as_deref())
-            .await
-            .map_err(Error::Http)?;
+    let page: IdentifiersPage = crate::http::get_json(workspace, &url)
+        .await
+        .map_err(Error::Http)?;
     let rows = page
         .identifiers
         .into_iter()
