@@ -5,7 +5,6 @@ This document contains the help content for the `pqbench` command-line program.
 **Command Overview:**
 
 * [`pqbench`↴](#pqbench)
-* [`pqbench diff`↴](#pqbench-diff)
 * [`pqbench lz`↴](#pqbench-lz)
 * [`pqbench compression`↴](#pqbench-compression)
 * [`pqbench bytemass`↴](#pqbench-bytemass)
@@ -160,7 +159,6 @@ Format skills (read these when the input is Parquet or a table):
 
 ###### **Subcommands:**
 
-* `diff` — Compare compressed column bytes from Parquet files or bytemass streams
 * `lz` — Codec sweep over raw file bytes (lzbench-style)
 * `compression` — Codec sweep over encoded Parquet pages (NONE-compressed input only)
 * `bytemass` — Per-column on-disk bytes from Parquet footers (alias for `list columns`)
@@ -183,24 +181,6 @@ Format skills (read these when the input is Parquet or a table):
 * `--client-id <ID>` — service-principal OAuth client id; mints the bearer when no token is set [env: PQB_CLIENT_ID]
 * `--client-secret <SECRET>` — service-principal OAuth client secret [env: PQB_CLIENT_SECRET]
 * `--table-format <FORMAT>` — catalog dialect: unity (the default) or iceberg [env: PQB_TABLE_FORMAT]
-
-
-
-## `pqbench diff`
-
-Compare compressed column bytes from Parquet files or bytemass streams
-
-**Usage:** `pqbench diff [OPTIONS] <LEFT> <RIGHT>`
-
-
-###### **Arguments:**
-
-* `<LEFT>`
-* `<RIGHT>`
-
-###### **Options:**
-
-* `--depth <DEPTH>` — Roll up dotted physical column paths to N components (positive)
 
 
 

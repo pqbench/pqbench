@@ -21,9 +21,6 @@ mod compression_e2e;
 #[path = "delta.rs"]
 mod delta;
 
-#[path = "diff.rs"]
-mod diff;
-
 #[path = "file_metadata.rs"]
 mod file_metadata;
 

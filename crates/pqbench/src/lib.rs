@@ -18,7 +18,7 @@ extern crate self as pqbench;
 
 pub use pqbench_model_v1 as v1;
 pub(crate) use pqbench_parquet::price;
-pub use pqbench_parquet::{bench, codecs, compression, diff, lint, lz, mass, report, stats};
+pub use pqbench_parquet::{bench, codecs, compression, lint, lz, mass, report, stats};
 
 pub mod blob;
 pub mod bytemass;

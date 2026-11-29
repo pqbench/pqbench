@@ -34,8 +34,8 @@ The walk's resource commands (`metastore`, `catalog`, `schema`, `table`,
 `file`) are folders — one per resource, with a subcommand folder per verb. The
 `credentials` folder is the vending implementation a storage level calls, not a
 walk stage. The measurement commands (`bytemass`, `compression`, `lz`) keep an
-`api.rs` and split the implementation across named modules; `diff` and `skill`
-are single modules, and `summarize` is a small folder;
+`api.rs` and split the implementation across named modules; `skill` is a
+single module, and `summarize` is a small folder;
 the library's `viz` renders the HTML page. The shared support (`report`, `mass`, `stats`, `time`, `config`,
 `dialect`, `http`, `capability`, `codecs`) sits at the crate root. The
 CLI adds the credential resolution (`credentials.rs`) and the proxy
@@ -54,7 +54,7 @@ crates/pqbench/src/
     <crate>/impl/<module>.rs
 
 crates/pqbench-parquet/src/
-  lint/, compression/, codecs.rs, mass.rs, diff.rs
+  lint/, compression/, codecs.rs, mass.rs
   footer.rs, pages.rs, bytemass/
 ```
 

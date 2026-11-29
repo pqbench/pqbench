@@ -10,7 +10,6 @@ mod catalog;
 mod compression;
 mod config;
 mod credentials;
-mod diff;
 mod document;
 mod emit;
 mod error;
@@ -59,7 +58,6 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    Diff(diff::DiffArgs),
     #[command(
         about = help::LZ_ABOUT,
         long_about = help::LZ_LONG_ABOUT,
@@ -218,12 +216,6 @@ impl Command {
             Command::Format(args) => run_future(format::run(&args)),
             Command::List(args) => list::run(config, &args),
             Command::Get(args) => get::run(config, &args),
-            Command::Diff(args) => {
-                run_remote(
-                    config,
-                    |_, lake| async move { diff::run(&lake, &args).await },
-                )
-            }
             Command::Bytemass(args) => run_remote(config, |workspace, lake| async move {
                 bytemass::run(&lake, &workspace, &args).await
             }),
@@ -256,7 +248,6 @@ impl Command {
     /// resource verbs above never reach it.
     fn fixed_name(&self) -> &'static str {
         match self {
-            Command::Diff(_) => "diff",
             Command::Lz(_) => "lz",
             Command::Compression(_) => "compression",
             Command::Bytemass(_) => "bytemass",

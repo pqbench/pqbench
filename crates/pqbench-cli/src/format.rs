@@ -7,15 +7,14 @@
 //! and takes its columns from [`crate::render`]. A summarized column has no
 //! name, so its shape is what places it. A record the curated type cannot hold,
 //! or whose name has no columns yet, still renders from its own keys; a record
-//! with no name and no summarized columns (a `diff` delta) is not table data.
+//! with no name and no summarized columns is not table data.
 //!
 //! `--html` reads `ColumnMass` rows and writes the treemap page to standard
 //! output instead.
 
 use clap::Args;
 use futures_util::StreamExt;
-use pqbench::{diff, mass, v1};
-use serde::Deserialize as _;
+use pqbench::{mass, v1};
 use serde_json::Value;
 
 use crate::document::{self, Input, Record};
@@ -47,8 +46,6 @@ enum Class {
     Suggestion,
     /// A summarized table column: no name, recognized by its shape.
     Mass,
-    /// A `diff` column delta: no name, recognized by its shape.
-    Delta,
     /// A record with no curated columns, grouped by its key set.
     Other(String),
 }
@@ -139,9 +136,6 @@ fn classify(record: &Value) -> Option<Class> {
         if mass::ColumnMass::from_document(record).is_some() {
             return Some(Class::Mass);
         }
-        if record.get("delta_bytes").is_some() && diff::ColumnDelta::deserialize(record).is_ok() {
-            return Some(Class::Delta);
-        }
         return None;
     };
     Some(if is_suggestion(record, name) {
@@ -226,7 +220,6 @@ impl Section {
             Class::CompressionColumn => Self::curated::<render::ColumnSweepRow>(),
             Class::Suggestion => Self::curated::<v1::Suggestion>(),
             Class::Mass => Self::curated::<mass::ColumnMass>(),
-            Class::Delta => Self::curated::<diff::ColumnDelta>(),
             Class::Other(_) => Self::Other(Vec::new()),
         }
     }

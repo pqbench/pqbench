@@ -91,8 +91,8 @@ title                                 18488
 
 `context` alone is 8.5 MB of the 14.5 MB file (59%); `context` and `question`
 together are 80%. A nested list column shows up as a dotted **physical** path
-(`answers.text.list.item`), and `diff --depth` sums such prefixes when you
-compare two layouts.
+(`answers.text.list.item`), so a shell can roll such prefixes up when
+comparing two layouts.
 
 A real table with a non-default encoding reads the same way:
 

@@ -44,7 +44,7 @@ columns from the curated type, and any record the type cannot hold rendered
 from its own keys. A `ColumnMass` row has no `name`, so its shape places it in
 a column-mass table: the table, the column, its bytes and values, bytes per
 value, compression ratio, files, storage class, and monthly cost. A record with
-no name and no summarized columns (a `diff` delta) is not table data.
+no name and no summarized columns is not table data.
 
 ```console run
 $ pqb table-file examples/quickstart.parquet | pqb list columns | pqb format

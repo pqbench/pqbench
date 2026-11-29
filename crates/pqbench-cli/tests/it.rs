@@ -29,9 +29,6 @@ mod catalog;
 #[path = "compression_e2e.rs"]
 mod compression_e2e;
 
-#[path = "diff.rs"]
-mod diff;
-
 #[path = "file.rs"]
 mod file;
 

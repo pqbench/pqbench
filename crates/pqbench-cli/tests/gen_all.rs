@@ -30,9 +30,6 @@ mod gen_docs_reference_authentication;
 #[path = "gen_docs_reference_configuration.rs"]
 mod gen_docs_reference_configuration;
 
-#[path = "gen_docs_reference_diff.rs"]
-mod gen_docs_reference_diff;
-
 #[path = "gen_docs_reference_documents.rs"]
 mod gen_docs_reference_documents;
 

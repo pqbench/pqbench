@@ -19,7 +19,6 @@ pub mod bench;
 pub mod bytemass;
 pub mod codecs;
 pub mod compression;
-pub mod diff;
 pub mod footer;
 pub mod lint;
 pub mod lz;
