@@ -250,10 +250,8 @@ impl Row for v1::Column {
 }
 
 impl Row for v1::Suggestion {
-    const HEADER: &'static [&'static str] =
-        &["COLUMN", "RULE", "VERIFIED", "SAVINGS", "REMEDY", "MESSAGE"];
+    const HEADER: &'static [&'static str] = &["COLUMN", "RULE", "SAVINGS", "REMEDY", "MESSAGE"];
     const ALIGN: &[Align] = &[
-        Align::Left,
         Align::Left,
         Align::Left,
         Align::Right,
@@ -263,23 +261,21 @@ impl Row for v1::Suggestion {
 
     fn cells(&self) -> Vec<String> {
         vec![
-            self.column.clone(),
+            cell_or_dash(&self.column),
             self.rule.clone(),
-            verdict(self.verified).to_string(),
-            self.savings_bytes.map_or_else(String::new, bytes),
-            self.remedy.clone(),
-            self.message.clone(),
+            self.savings_bytes.map_or_else(|| "-".to_string(), bytes),
+            cell_or_dash(&self.remedy),
+            cell_or_dash(&self.message),
         ]
     }
 }
 
-/// The control's verdict: `yes` when the rewrite confirmed a saving, `no` when
-/// it measured none, and `-` while the suggestion is only potential.
-fn verdict(verified: Option<bool>) -> &'static str {
-    match verified {
-        Some(true) => "yes",
-        Some(false) => "no",
-        None => "-",
+/// A cell that is empty on a file- or partition-wide suggestion: `-`.
+fn cell_or_dash(value: &str) -> String {
+    if value.is_empty() {
+        "-".to_string()
+    } else {
+        value.to_string()
     }
 }
 

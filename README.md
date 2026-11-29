@@ -112,7 +112,7 @@ username_encoded  BYTE_ARRAY  UNCOMPRESSED  dict      446197      441331     148
 url_encoded       BYTE_ARRAY  UNCOMPRESSED  dict      907117      901963     302.37    3000
 ```
 
-`list suggestions` and `compression` explain it. The
+`lint` and `compression` explain it. The
 [Showcases](https://pqbench.github.io/pqbench/guides/showcases/) page walks them end to
 end.
 
@@ -187,22 +187,32 @@ c_last_review_date     BYTE_ARRAY  UNCOMPRESSED  DELTA_BYTE_ARRAY   3511        
 Filtering which files to measure is a shell job on the `list files` stream —
 see [Visual demos](https://pqbench.github.io/pqbench/guides/demo/).
 
-### list suggestions
+### lint
 
-The storage a file's values do not need. One suggestion per column the file's
-footer and a representative row group make plausible, each with the change that
-recovers the bytes:
+The storage a file's values do not need. `lint` measures every rewrite the
+file's footer and one representative row group make plausible, and writes one
+suggestion per winning change with the bytes it saves:
 
 ```console run
-$ pqb list suggestions crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet | pqb fmt
-COLUMN            RULE        VERIFIED  SAVINGS  REMEDY                                                                               MESSAGE
-----------------  ----------  --------  -------  -----------------------------------------------------------------------------------  ------------------------------
-url_encoded       codec-zstd  -                  compression={'url_encoded': 'zstd'}, compression_level={'url_encoded': 3}            uncompressed at 302.37 B/value
-text              codec-zstd  -                  compression={'text': 'zstd'}, compression_level={'text': 3}                          uncompressed at 247.86 B/value
-username_encoded  codec-zstd  -                  compression={'username_encoded': 'zstd'}, compression_level={'username_encoded': 3}  uncompressed at 148.73 B/value
+$ pqb lint crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet | pqb fmt
+COLUMN            RULE     SAVINGS  REMEDY                                                                               MESSAGE
+----------------  -----  ---------  -----------------------------------------------------------------------------------  ------------------------------------------------------------------
+text              codec  431.7 KiB  compression={'text': 'zstd'}, compression_level={'text': 3}                          uncompressed at 247.86 B/value; 59%-65% smaller at zstd levels 1-3
+url_encoded       codec  295.9 KiB  compression={'url_encoded': 'zstd'}, compression_level={'url_encoded': 3}            uncompressed at 302.37 B/value; 33% smaller at zstd levels 1-3
+username_encoded  codec  169.5 KiB  compression={'username_encoded': 'zstd'}, compression_level={'username_encoded': 3}  uncompressed at 148.73 B/value; 39% smaller at zstd levels 1-3
 ```
 
-Twelve rules read one column's chunk; the first that detects a column wins, so
+Each rule detects a column, then measures a controlled rewrite — the sample
+written under the candidate setting at the file's own codec and level — in a
+single pass. The first rule that detects a column and verifies a saving claims
+it, so a column's bytes are never priced twice. `--target` selects the engine
+that will rewrite the file — `spark`, `delta`, `iceberg`, `pyarrow`,
+`parquet-rs`, or `duckdb` — and without it the footer's `created_by` writer
+decides. A per-column knob stays one suggestion per column; a file- or
+table-wide knob (Delta's `delta.parquet.compression.codec`, for one) rolls the
+file's verified columns into a single suggestion with no `column`.
+
+Fifteen rules read one column's chunk; the first that detects a column wins, so
 a column's bytes are never priced twice:
 
 | Rule | What it finds | Remedy |
@@ -211,7 +221,10 @@ a column's bytes are never priced twice:
 | `base64-text` | Base64 text of binary payloads, four characters per three bytes | decode it to a binary column |
 | `int96-timestamp` | the deprecated INT96 timestamp | write an `INT64` microsecond timestamp |
 | `text-timestamp` | every value is ISO-8601 timestamp text | write a microsecond `INT64` timestamp |
-| `codec-zstd` | a chunk stored uncompressed, snappy, or gzip | write the column with zstd |
+| `numeric-text` | canonical integer or decimal text, a character per digit | write it as `INT64` or `DOUBLE` |
+| `int64-narrow` | `INT64` values whose whole range fits `INT32` | write the column as `INT32` |
+| `decimal-narrow` | a wide `DECIMAL` whose precision fits an integer | write it as an `INT32` or `INT64` decimal |
+| `codec` | a chunk a stronger or lighter codec stores in fewer bytes | write the column with the winning codec family |
 | `page-size` | many tiny data pages from a low page-size limit | write it with the standard 1 MiB page size |
 | `delta-integer` | dense or monotone integers without `DELTA_BINARY_PACKED` | write the column Delta binary packed (page v2) |
 | `dictionary-unique` | a dictionary page on nearly unique values | write the column without a dictionary |
@@ -232,11 +245,12 @@ one, and a decoded payload that is mostly printable is a text column, not a
 binary one. `stats-truncated` needs no re-encode: a footer's bounds are the
 writer's own bytes, so the bytes past the truncation length are exact.
 
-`uuid-text`, `base64-text`, `text-timestamp`, `delta-integer`,
-`delta-text-encoding`, the dictionary rules, and `page-size` decode and
-re-encode a leaf's values, so they measure scalar leaves only. `codec-zstd` and
-`stats-truncated` read page headers, page bytes, and footer facts, so they
-measure any leaf, nested `list<struct>` columns included.
+`uuid-text`, `base64-text`, `text-timestamp`, `numeric-text`, `int64-narrow`,
+`decimal-narrow`, `delta-integer`, `delta-text-encoding`, the dictionary rules,
+and `page-size` decode and re-encode a leaf's values, so they measure scalar
+leaves only. `codec` and `stats-truncated` read page headers, page bytes, and
+footer facts, so they measure any leaf, nested `list<struct>` columns
+included.
 
 Three more decide from `list partitions` totals (`pqb list partition-suggestions`),
 so they read no file and hold for partitions a host never copies:
@@ -247,14 +261,11 @@ so they read no file and hold for partitions a host never copies:
 | `small-files` | many small files in one partition | `OPTIMIZE` (Delta), `rewrite_data_files` (Iceberg), a coalesce before write |
 | `delete-files` | merge-on-read delete files a scan still applies | `rewrite_data_files` and `rewrite_position_delete_files` (Iceberg) |
 
-A suggestion's `remedy` is the setting in the detected writer's own terms —
-parquet-mr takes per-column keys, pyarrow and parquet-rs write options, Photon
-forwards them unverified — and `remedies` carries the same change for every
-engine pqbench knows: `spark`, `pyarrow`, `parquet-rs`, `delta`, `iceberg`.
-So a table compacted by any of them has its setting without a second lookup.
-`get suggestion` re-writes the sample under the remedy's control and marks the
-suggestion `verified` with the bytes it saves; `list suggestions` only names
-the candidates.
+A suggestion's `remedy` is the setting the selected target takes —
+parquet-mr keys, pyarrow and parquet-rs write options, a Delta table property —
+and `savings_bytes` is the measured difference against the source's own bytes.
+`lint` rewrites the sample under each candidate setting in one pass, so every
+suggestion it emits is verified; nothing is only potential.
 
 ### list files
 

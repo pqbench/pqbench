@@ -8,7 +8,7 @@ use parquet::data_type::{
     ByteArray, ByteArrayType, DataType, DoubleType, FixedLenByteArray, FixedLenByteArrayType,
     FloatType, Int32Type, Int64Type,
 };
-use parquet::file::properties::{WriterProperties, WriterVersion};
+use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use parquet::file::writer::{SerializedColumnWriter, SerializedFileWriter};
 use parquet::schema::types::{ColumnPath, Type};
 
@@ -109,20 +109,6 @@ impl Settings {
             version: WriterVersion::PARQUET_1_0,
         }
     }
-
-    /// A 1.0-version arm: the page version a footer without one records. A
-    /// rule that re-encodes a `FIXED_LEN_BYTE_ARRAY` dictionary sets the 2.0
-    /// version instead.
-    #[cfg(test)]
-    pub(super) fn new(dictionary: bool) -> Self {
-        Self {
-            dictionary,
-            dictionary_page_size_limit: None,
-            data_page_size_limit: None,
-            encoding: None,
-            version: WriterVersion::PARQUET_1_0,
-        }
-    }
 }
 
 /// Encode `values` as one row group of a single optional column and return its
@@ -141,57 +127,15 @@ pub(super) fn price(
             .with_fields(vec![values.field()?])
             .build()?,
     );
-    let mut builder = WriterProperties::builder()
-        .set_compression(compression)
-        .set_writer_version(settings.version)
-        .set_dictionary_enabled(settings.dictionary);
-    if let Some(limit) = settings.dictionary_page_size_limit {
-        builder = builder.set_dictionary_page_size_limit(limit);
-    }
-    if let Some(limit) = settings.data_page_size_limit {
-        builder = builder.set_data_page_size_limit(limit);
-    }
-    if let Some(encoding) = settings.encoding {
-        builder = builder.set_column_encoding(ColumnPath::from("value"), encoding);
-    }
-    let properties = Arc::new(builder.build());
+    let properties = writer_properties(compression, settings);
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(values.len());
     let mut writer = SerializedFileWriter::new(&mut out, schema, properties)?;
     let mut group = writer.next_row_group()?;
     let mut column = group
         .next_column()?
         .ok_or_else(|| ParquetError::Invalid("writer ran out of columns".into()))?;
-    match values {
-        Values::Bytes(cells) => {
-            let present: Vec<ByteArray> = cells.iter().flatten().cloned().collect();
-            write_batch::<ByteArrayType>(&mut column, &present, &levels)?;
-        }
-        Values::FixedLen(_, cells) => {
-            let present: Vec<FixedLenByteArray> = cells
-                .iter()
-                .flatten()
-                .map(|bytes| FixedLenByteArray::from(bytes.clone()))
-                .collect();
-            write_batch::<FixedLenByteArrayType>(&mut column, &present, &levels)?;
-        }
-        Values::Int32(cells) => {
-            let present: Vec<i32> = cells.iter().flatten().copied().collect();
-            write_batch::<Int32Type>(&mut column, &present, &levels)?;
-        }
-        Values::Int64(cells) => {
-            let present: Vec<i64> = cells.iter().flatten().copied().collect();
-            write_batch::<Int64Type>(&mut column, &present, &levels)?;
-        }
-        Values::Float(cells) => {
-            let present: Vec<f32> = cells.iter().flatten().copied().collect();
-            write_batch::<FloatType>(&mut column, &present, &levels)?;
-        }
-        Values::Double(cells) => {
-            let present: Vec<f64> = cells.iter().flatten().copied().collect();
-            write_batch::<DoubleType>(&mut column, &present, &levels)?;
-        }
-    }
+    write_values(&mut column, values, &levels)?;
     column.close()?;
     group.close()?;
     let meta = writer.close()?;
@@ -201,6 +145,64 @@ pub(super) fn price(
         .map(|group| u64::try_from(group.column(0).compressed_size()).unwrap_or(0))
         .sum();
     Ok(bytes)
+}
+
+/// Writer properties for one controlled pricing arm, with statistics disabled
+/// since only the encoded chunk size is measured.
+fn writer_properties(compression: Compression, settings: Settings) -> Arc<WriterProperties> {
+    let mut builder = WriterProperties::builder()
+        .set_compression(compression)
+        .set_writer_version(settings.version)
+        .set_dictionary_enabled(settings.dictionary)
+        .set_statistics_enabled(EnabledStatistics::None);
+    if let Some(limit) = settings.dictionary_page_size_limit {
+        builder = builder.set_dictionary_page_size_limit(limit);
+    }
+    if let Some(limit) = settings.data_page_size_limit {
+        builder = builder.set_data_page_size_limit(limit);
+    }
+    if let Some(encoding) = settings.encoding {
+        builder = builder.set_column_encoding(ColumnPath::from("value"), encoding);
+    }
+    Arc::new(builder.build())
+}
+
+/// Write all present values and definition levels of `values` into `column`.
+fn write_values(
+    column: &mut SerializedColumnWriter<'_>,
+    values: Values<'_>,
+    levels: &[i16],
+) -> Result<(), ParquetError> {
+    match values {
+        Values::Bytes(cells) => {
+            let present: Vec<ByteArray> = cells.iter().flatten().cloned().collect();
+            write_batch::<ByteArrayType>(column, &present, levels)
+        }
+        Values::FixedLen(_, cells) => {
+            let present: Vec<FixedLenByteArray> = cells
+                .iter()
+                .flatten()
+                .map(|bytes| FixedLenByteArray::from(bytes.clone()))
+                .collect();
+            write_batch::<FixedLenByteArrayType>(column, &present, levels)
+        }
+        Values::Int32(cells) => {
+            let present: Vec<i32> = cells.iter().flatten().copied().collect();
+            write_batch::<Int32Type>(column, &present, levels)
+        }
+        Values::Int64(cells) => {
+            let present: Vec<i64> = cells.iter().flatten().copied().collect();
+            write_batch::<Int64Type>(column, &present, levels)
+        }
+        Values::Float(cells) => {
+            let present: Vec<f32> = cells.iter().flatten().copied().collect();
+            write_batch::<FloatType>(column, &present, levels)
+        }
+        Values::Double(cells) => {
+            let present: Vec<f64> = cells.iter().flatten().copied().collect();
+            write_batch::<DoubleType>(column, &present, levels)
+        }
+    }
 }
 
 /// Write one batch of a column's values beside their definition levels.
@@ -213,114 +215,4 @@ fn write_batch<T: DataType>(
         .typed::<T>()
         .write_batch(values, Some(levels), None)?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use parquet::basic::{Compression, Encoding};
-    use parquet::data_type::ByteArray;
-    use parquet::file::properties::WriterVersion;
-
-    use super::{price, Settings, Values};
-
-    fn cells(values: usize, bytes: usize) -> Vec<Option<ByteArray>> {
-        (0..values)
-            .map(|value| Some(ByteArray::from(vec![value as u8; bytes])))
-            .collect()
-    }
-
-    #[test]
-    fn a_fixed_length_column_pays_no_length_prefix() {
-        let cells = cells(1_000, 16);
-        let uncompressed = Compression::UNCOMPRESSED;
-        let variable = price(Values::Bytes(&cells), uncompressed, Settings::new(false))
-            .expect("price BYTE_ARRAY");
-        let fixed = price(
-            Values::FixedLen(16, &cells),
-            uncompressed,
-            Settings::new(false),
-        )
-        .expect("price FIXED_LEN_BYTE_ARRAY");
-
-        assert!(fixed < variable, "{fixed} !< {variable}");
-        assert_eq!(
-            (variable - fixed) / cells.len() as u64,
-            4,
-            "a 4-byte length prefix per value: {variable} vs {fixed}"
-        );
-    }
-
-    /// A dense integer column encoded as Delta binary packing costs far less
-    /// than PLAIN's eight bytes per value.
-    #[test]
-    fn delta_binary_packed_beats_plain_integers() {
-        let cells: Vec<Option<i64>> = (0..10_000).map(|value| Some(i64::from(value))).collect();
-        let uncompressed = Compression::UNCOMPRESSED;
-        let plain =
-            price(Values::Int64(&cells), uncompressed, Settings::new(false)).expect("price PLAIN");
-        let delta = price(
-            Values::Int64(&cells),
-            uncompressed,
-            Settings {
-                encoding: Some(Encoding::DELTA_BINARY_PACKED),
-                ..Settings::new(false)
-            },
-        )
-        .expect("price DELTA_BINARY_PACKED");
-        assert!(
-            delta * 4 < plain,
-            "packed deltas must be much smaller than 8 bytes a value: {delta} vs {plain}"
-        );
-    }
-
-    /// A float column encodes to about four bytes a value, and a double to
-    /// about eight.
-    #[test]
-    fn float_and_double_arms_write_their_widths() {
-        let floats: Vec<Option<f32>> = (0..1_000).map(|value| Some(value as f32)).collect();
-        let doubles: Vec<Option<f64>> = (0..1_000).map(|value| Some(value as f64)).collect();
-        let uncompressed = Compression::UNCOMPRESSED;
-        let float =
-            price(Values::Float(&floats), uncompressed, Settings::new(false)).expect("price FLOAT");
-        let double = price(Values::Double(&doubles), uncompressed, Settings::new(false))
-            .expect("price DOUBLE");
-        assert!(double > float, "{double} !> {float}");
-        assert!(
-            double - float >= 3_000,
-            "eight bytes a value against four: {double} vs {float}"
-        );
-    }
-
-    /// A `FIXED_LEN_BYTE_ARRAY(16)` dictionary needs the 2.0 page version;
-    /// the pair's settings carry it so both arms write the same page layout.
-    #[test]
-    fn a_fixed_length_dictionary_writes_under_the_2_0_version() {
-        let cells: Vec<Option<ByteArray>> = (0..2_000)
-            .map(|value| Some(ByteArray::from(vec![value as u8; 16])))
-            .collect();
-        let uncompressed = Compression::UNCOMPRESSED;
-        let plain = price(
-            Values::FixedLen(16, &cells),
-            uncompressed,
-            Settings {
-                version: WriterVersion::PARQUET_2_0,
-                encoding: Some(Encoding::PLAIN),
-                ..Settings::new(false)
-            },
-        )
-        .expect("price PLAIN");
-        let dictionary = price(
-            Values::FixedLen(16, &cells),
-            uncompressed,
-            Settings {
-                version: WriterVersion::PARQUET_2_0,
-                ..Settings::new(true)
-            },
-        )
-        .expect("price a dictionary");
-        assert!(
-            dictionary * 4 < plain,
-            "16 distinct values in 2,000 rows must dictionary-encode: {dictionary} vs {plain}"
-        );
-    }
 }

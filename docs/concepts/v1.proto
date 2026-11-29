@@ -544,17 +544,19 @@ message CompressionReport {
   double decompress_megabytes_per_second = 6;
 }
 
-// A storage suggestion for a column, or for a whole partition. `list
-// suggestions` emits a column rule's potential (no `verified`); `get
-// suggestion` measures it against a control written by the same writer at the
-// same codec and level, then sets `verified` and, on a win, `savings_bytes`.
-// The partition rules (`tombstones`, `small-files`, `delete-files`) decide from
-// a partition's metadata alone: their `name` is `{partition}/suggestions/{rule}`,
-// their `column` is empty, and `partition` names the partition. The fields
-// below are the wire contract.
+// A storage suggestion for a column, a file, or a whole partition. `lint`
+// measures each candidate against a control written by the same writer at the
+// same codec and level. A file-wide knob (say the page size of every column)
+// yields one suggestion for the file: its `name` is `{blob}/suggestions/{rule}`
+// and its `column` is empty. The partition rules (`tombstones`, `small-files`,
+// `delete-files`) decide from a partition's metadata alone: their `name` is
+// `{partition}/suggestions/{rule}`, their `column` is empty, and `partition`
+// names the partition. The fields below are the wire contract.
 message Suggestion {
   // Format:
   // blobs/{service}/{locator}/columns/{column}/suggestions/{rule}
+  // Format (a file-wide knob):
+  // blobs/{service}/{locator}/suggestions/{rule}
   // Format (a partition rule):
   // catalogs/{catalog}/schemas/{schema}/tables/{table}/partitions/{partition}/suggestions/{rule}
   string name = 1;
@@ -562,7 +564,8 @@ message Suggestion {
   // The stable rule id.
   string rule = 2;
 
-  // The column's dotted leaf path; empty on a partition rule.
+  // The column's dotted leaf path; empty on a file-wide knob or partition
+  // rule.
   string column = 3;
 
   // The table whose file was measured, when measured through a table file.
@@ -589,40 +592,18 @@ message Suggestion {
   // The change that recovers the bytes, in the terms of the file's writer.
   string remedy = 8;
 
-  // The same change as one setting per engine, when the rule has one for that
-  // engine. Ordered by engine; `remedy` is the detected writer's.
-  repeated Remedy remedies = 14;
-
-  // Whether the controlled rewrite confirms a saving, or, on a partition
-  // rule, whether the rule's own count is exact. Absent on a potential from
-  // `list suggestions`, and on `small-files` and `delete-files`, whose saving
-  // is not measured; true when `get suggestion` measured a win (or
-  // `tombstones` counted the removed bytes); false when the measurement
-  // measured none.
-  optional bool verified = 11;
-
   // Estimated bytes saved, conservative across compression levels. Present
-  // only when `verified` is true.
+  // when the control measured a win, and on `tombstones`, whose removed bytes
+  // are the log's own sum.
   optional int64 savings_bytes = 9;
 
-  // Rows the detection decoded, not the rows it asked for: the sample is one
+  // Rows the lint pass decoded, not the rows it asked for: the sample is one
   // whole representative row group.
   optional int64 sample_row_count = 12;
 
-  // Whole row groups the detection decoded: the one group whose row count is
-  // closest to the file's average. `get suggestion` re-reads it, so the
-  // verification measures what the detection did.
+  // Whole row groups the lint pass decoded: the one group whose row count is
+  // closest to the file's average.
   optional int64 sample_row_group_count = 13;
-}
-
-// One engine's setting that applies a suggestion's rewrite.
-message Remedy {
-  // The engine the setting belongs to: `spark`, `pyarrow`, `parquet-rs`,
-  // `delta`, or `iceberg`.
-  string engine = 1;
-
-  // The setting, as that engine spells it.
-  string setting = 2;
 }
 
 // ---------------------------------------------------------------------------

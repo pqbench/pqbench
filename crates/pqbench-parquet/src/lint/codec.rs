@@ -1,376 +1,379 @@
-//! `codec-zstd`: a column chunk zstd is expected to beat, priced by
-//! recompressing the chunk's representative data page with no value decoding.
+//! `codec`: the codec family that stores a column chunk smallest, priced by
+//! recompressing the chunk's dictionary page and representative data page with
+//! no value decoding.
 //!
+//! A chunk's codec compresses both its dictionary page and its data pages.
 //! Compression is per page, so a page's on-disk bytes are its own: the rule
-//! picks the data page whose uncompressed size is closest to the chunk's
-//! average data page and prices that page alone, which is what a codec decision
-//! turns on without recompressing every page of every column.
+//! prices the dictionary page once and the data page whose uncompressed size is
+//! closest to the chunk's average data page, times the chunk's data-page count,
+//! which is what a codec decision turns on without recompressing every page of
+//! every column. The source's own bytes are the baseline: the page's recorded
+//! compressed size when the footer has it, or the dictionary page's recorded
+//! size, and the source codec's own output otherwise. Every candidate family is
+//! priced against that baseline, and the smallest conservative candidate wins.
 
 use crate::codecs::Codec;
-use crate::v1;
 
-use super::control::{self, Measurement};
+use super::control::{Choice, CodecFamily, Measurement};
 use super::decode::ChunkPage;
-use super::writer::Writer;
-use super::{remedy_table, ColumnSample, Error, Finding, RemedyAdvice};
+use super::{py_string, ColumnSample, Detail, Error, Finding, Scope, Target, Verified};
 
 /// The rule id a suggestion carries.
-pub const CODEC_ZSTD_RULE: &str = "codec-zstd";
+pub const CODEC_RULE: &str = "codec";
 
 /// The zstd levels to bracket: a footer does not record the level the file was
 /// written at, so the candidate spans a low level and the common default.
-const LEVELS: [u8; 2] = [1, 3];
+const ZSTD_LEVELS: [u8; 2] = [1, 3];
 
-/// The levels, as a verdict names them.
-const LEVELS_TEXT: &str = "zstd levels 1-3";
+/// The gzip levels to bracket for the source's own baseline.
+const GZIP_LEVELS: [u8; 2] = [1, 6];
 
-/// The codec families zstd is expected to beat on a writer's own pages.
-const WEAK_CODECS: [&str; 3] = ["uncompressed", "snappy", "gzip"];
+/// The smallest data page a codec decision rests on: a page whose header is a
+/// sizeable share of its bytes prices the header, not the codec.
+const MIN_PAGE_BYTES: usize = 256;
 
-/// The remedy: a per-column codec, except that Delta and Iceberg set it on the
-/// table and Photon forwards the Delta property unverified.
-const REMEDY: RemedyAdvice = RemedyAdvice::new("", "delta")
-    .wording(
-        Writer::Photon,
-        "ALTER TABLE <table> SET TBLPROPERTIES ({setting}) (Photon forwarding unverified)",
-    )
-    .wording(Writer::Other, "write the column with zstd ({setting})");
+/// The smallest saving a codec rewrite must show: a few percent is the codec's
+/// own noise.
+const MIN_ADVANTAGE: f64 = 0.10;
 
-/// The finding this column earns when its chunk is stored with a codec weaker
-/// than zstd. Nothing is decoded: the footer's codec is the whole check.
+/// The candidate families, in tie-break order: the smallest conservative size
+/// wins, and equal sizes keep the earlier family.
+const CANDIDATES: [CodecFamily; 4] = [
+    CodecFamily::Zstd,
+    CodecFamily::Lz4,
+    CodecFamily::Snappy,
+    CodecFamily::Uncompressed,
+];
+
+/// The finding this column earns when its chunk has a data page a different
+/// codec family stores smaller. Nothing is decoded: the footer's codec and the
+/// chunk's pages are the whole check.
 pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
-    let family = control::family(sample.mass.codec.as_deref())?;
-    if !WEAK_CODECS.contains(&family) {
-        return None;
-    }
-    let leaf = sample.leaf;
+    let family = super::control::family(sample.mass.codec.as_deref())?;
     Some(Finding {
         message: format!("{family} at {:.2} B/value", sample.text_bpv),
-        remedies: remedies(leaf),
-        advice: REMEDY,
         measure,
+        detail: Detail::Plain,
     })
 }
 
-/// Recompress the sample chunk's representative data page with zstd levels 1
-/// and 3 and price the result against the bytes that page occupies on disk.
-fn measure(sample: &ColumnSample<'_>) -> Result<Option<Measurement>, Error> {
-    let pages = sample.chunk_pages()?;
-    zstd_measurement(sample.chunk_compressed_bytes, &pages)
+/// The codec is a per-column knob on Spark, pyarrow, Iceberg, and parquet-rs,
+/// and a table-wide property on Delta and DuckDB.
+pub(super) fn scope(target: Target, _choice: Choice) -> Option<Scope> {
+    match target {
+        Target::Spark | Target::Pyarrow | Target::Iceberg | Target::ParquetRs => {
+            Some(Scope::Column)
+        }
+        Target::Delta | Target::Duckdb => Some(Scope::File),
+    }
 }
 
-/// The saving zstd levels 1-3 show on the chunk's representative data page.
-///
-/// One page is priced when its own on-disk bytes are known: a page's compressed
-/// bytes are its own, so its ratio stands for the chunk. Otherwise every page is
-/// priced against the chunk's footer bytes (`compressed_size()`), which is exact
-/// because they are the sum of every page's header and compressed payload. The
-/// same whole-chunk pricing stands in when the chunk has a single data page,
-/// whose bytes cannot stand apart from the dictionary page beside it.
-fn zstd_measurement(chunk_bytes: u64, pages: &[ChunkPage]) -> Result<Option<Measurement>, Error> {
-    let data_pages: Vec<&ChunkPage> = pages.iter().filter(|page| page.data).collect();
-    if chunk_bytes == 0 || data_pages.is_empty() {
+/// The target's setting for the winning codec family.
+pub(super) fn setting(target: Target, entries: &[&Verified<'_>]) -> Option<String> {
+    let family = match scope(target, Choice::None)? {
+        Scope::File => dominant_family(entries)?,
+        Scope::Column => family_choice(entries.first()?)?,
+    };
+    let leaf = entries.first()?.leaf;
+    Some(match target {
+        Target::Spark => format!(
+            "spark.hadoop.parquet.compression#{leaf}={}",
+            spark_name(family)
+        ),
+        Target::Pyarrow => pyarrow_setting(family, leaf),
+        Target::Iceberg => {
+            format!("write.parquet.compression-codec.{leaf}={}", family.name())
+        }
+        Target::ParquetRs => format!(
+            "set_column_compression({leaf:?}, Compression::{})",
+            rust_name(family)
+        ),
+        Target::Delta => format!("'delta.parquet.compression.codec'='{}'", family.name()),
+        Target::Duckdb => format!("COMPRESSION '{}'", spark_name(family)),
+    })
+}
+
+/// The codec family a verified column was priced with.
+fn family_choice(entry: &Verified<'_>) -> Option<CodecFamily> {
+    match entry.choice {
+        Choice::Codec(family) => Some(family),
+        _ => None,
+    }
+}
+
+/// The family with the greatest summed saving across a file's verified
+/// columns, breaking ties by `CANDIDATES` order.
+fn dominant_family(entries: &[&Verified<'_>]) -> Option<CodecFamily> {
+    let mut best: Option<(CodecFamily, u64)> = None;
+    for family in CANDIDATES {
+        let saving: u64 = entries
+            .iter()
+            .filter(|entry| family_choice(entry) == Some(family))
+            .map(|entry| entry.saving)
+            .sum();
+        if saving > 0 && best.is_none_or(|(_, best_saving)| saving > best_saving) {
+            best = Some((family, saving));
+        }
+    }
+    best.map(|(family, _)| family)
+}
+
+/// The family's name in Spark's setting syntax.
+fn spark_name(family: CodecFamily) -> &'static str {
+    match family {
+        CodecFamily::Zstd => "ZSTD",
+        CodecFamily::Lz4 => "LZ4_RAW",
+        CodecFamily::Snappy => "SNAPPY",
+        CodecFamily::Uncompressed => "UNCOMPRESSED",
+    }
+}
+
+/// The family's name in parquet-rs's `Compression` enum.
+fn rust_name(family: CodecFamily) -> &'static str {
+    match family {
+        CodecFamily::Zstd => "ZSTD(ZstdLevel::default())",
+        CodecFamily::Lz4 => "LZ4_RAW",
+        CodecFamily::Snappy => "SNAPPY",
+        CodecFamily::Uncompressed => "UNCOMPRESSED",
+    }
+}
+
+/// pyarrow's per-column compression setting: a dict literal, plus the level
+/// zstd needs to reproduce the priced page.
+fn pyarrow_setting(family: CodecFamily, leaf: &str) -> String {
+    let key = py_string(leaf);
+    match family {
+        CodecFamily::Zstd => {
+            format!("compression={{{key}: 'zstd'}}, compression_level={{{key}: 3}}")
+        }
+        CodecFamily::Lz4 => format!("compression={{{key}: 'lz4'}}"),
+        CodecFamily::Snappy => format!("compression={{{key}: 'snappy'}}"),
+        CodecFamily::Uncompressed => format!("compression={{{key}: 'NONE'}}"),
+    }
+}
+
+/// Recompress the sample chunk's dictionary page and representative data page
+/// with every candidate family and price the smallest against the source's own
+/// bytes.
+fn measure(sample: &ColumnSample<'_>) -> Result<Option<Measurement>, Error> {
+    if sample.chunk_compressed_bytes == 0 {
         return Ok(None);
     }
-    if data_pages.len() > 1 {
-        let page = representative_page(&data_pages);
-        if let Some(compressed_page_size) = page.compressed_page_size.filter(|bytes| *bytes > 0) {
-            return Ok(saving(compressed_page_size, &zstd_bytes(&page.payload)?));
-        }
+    let Some(source) = super::control::family(sample.mass.codec.as_deref()) else {
+        return Ok(None);
+    };
+    let pages = sample.chunk_pages()?;
+    let dict_page = pages.iter().find(|page| !page.data);
+    let data_pages: Vec<&ChunkPage> = pages.iter().filter(|page| page.data).collect();
+    let rep_data = representative_page(&data_pages);
+    let data_count = data_pages.len() as u64;
+    let uncompressed_total = dict_page.map_or(0, |page| page.payload.len() as u64)
+        + rep_data.map_or(0, |page| page.payload.len() as u64 * data_count);
+    if uncompressed_total < MIN_PAGE_BYTES as u64 {
+        return Ok(None);
     }
-    let mut candidates = [0_u64; LEVELS.len()];
-    for page in pages {
-        let candidate_bytes = zstd_bytes(&page.payload)?;
-        for (at, bytes) in candidate_bytes.iter().enumerate() {
-            candidates[at] += bytes;
-        }
+    let dictionary_bytes = dictionary_page_bytes(sample.chunk_dictionary_page_size);
+    let Some((base_low, base_high)) =
+        chunk_baseline(source, dict_page, rep_data, data_count, dictionary_bytes)?
+    else {
+        return Ok(None);
+    };
+    if base_low == 0 {
+        return Ok(None);
     }
-    Ok(saving(chunk_bytes, &candidates))
+    let best = best_candidate(source, dict_page, rep_data, data_count)?;
+    let ratio_low = (base_low as f64 - best.high as f64) / base_low as f64;
+    if ratio_low < MIN_ADVANTAGE {
+        return Ok(None);
+    }
+    let ratio_high = (base_high as f64 - best.low as f64) / base_high as f64;
+    Ok(Some(
+        Measurement::new(ratio_low, ratio_high, best.family.levels())
+            .choose(Choice::Codec(best.family)),
+    ))
+}
+
+/// The chunk's recorded dictionary page size, when the footer records one.
+fn dictionary_page_bytes(recorded: Option<usize>) -> Option<u64> {
+    recorded
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .filter(|bytes| *bytes > 0)
 }
 
 /// The data page whose uncompressed payload is closest to the chunk's average
 /// data page, breaking ties by the lowest index.
-fn representative_page<'a>(pages: &[&'a ChunkPage]) -> &'a ChunkPage {
-    let total_bytes: usize = pages.iter().map(|page| page.payload.len()).sum();
-    let average_bytes = total_bytes as f64 / pages.len() as f64;
-    let mut representative = pages[0];
+fn representative_page<'a>(data_pages: &[&'a ChunkPage]) -> Option<&'a ChunkPage> {
+    let total_bytes: usize = data_pages.iter().map(|page| page.payload.len()).sum();
+    let average_bytes = total_bytes as f64 / data_pages.len().max(1) as f64;
+    let mut representative = None;
     let mut closest = f64::INFINITY;
-    for &page in pages {
+    for page in data_pages {
         let distance = (page.payload.len() as f64 - average_bytes).abs();
         if distance < closest {
-            representative = page;
+            representative = Some(*page);
             closest = distance;
         }
     }
     representative
 }
 
-/// The bytes zstd needs for `payload` at each level, in `LEVELS` order.
-fn zstd_bytes(payload: &[u8]) -> Result<[u64; LEVELS.len()], Error> {
-    let mut bytes = [0_u64; LEVELS.len()];
-    for (at, level) in LEVELS.iter().enumerate() {
-        bytes[at] = Codec::Zstd.compress(*level, payload)?.len() as u64;
+/// The source codec's own bytes for the chunk, as its best and worst settings:
+/// the dictionary page's recorded size plus its data pages' recorded sizes, or
+/// the source codec's own output when the footer records none.
+fn chunk_baseline(
+    source: &str,
+    dict_page: Option<&ChunkPage>,
+    rep_data: Option<&ChunkPage>,
+    data_count: u64,
+    dictionary_bytes: Option<u64>,
+) -> Result<Option<(u64, u64)>, Error> {
+    let mut low = 0;
+    let mut high = 0;
+    if let Some(dict) = dict_page {
+        let Some((dict_low, dict_high)) = dictionary_baseline(source, dict, dictionary_bytes)?
+        else {
+            return Ok(None);
+        };
+        low += dict_low;
+        high += dict_high;
     }
-    Ok(bytes)
+    if let Some(data) = rep_data {
+        let Some((data_low, data_high)) = baseline(source, data)? else {
+            return Ok(None);
+        };
+        low += data_low * data_count;
+        high += data_high * data_count;
+    }
+    Ok(Some((low, high)))
 }
 
-/// The fraction of the stored bytes the candidates save: the largest candidate
-/// is the worst level, the smallest the best.
-fn saving(stored_bytes: u64, candidates: &[u64; LEVELS.len()]) -> Option<Measurement> {
-    if stored_bytes == 0 {
-        return None;
+/// The source codec's own bytes for the chunk's dictionary page.
+fn dictionary_baseline(
+    source: &str,
+    page: &ChunkPage,
+    recorded: Option<u64>,
+) -> Result<Option<(u64, u64)>, Error> {
+    if source == "uncompressed" {
+        let len = page.payload.len() as u64;
+        return Ok(Some((len, len)));
     }
-    let largest = candidates.iter().copied().max().unwrap_or(stored_bytes);
-    let smallest = candidates.iter().copied().min().unwrap_or(stored_bytes);
-    let baseline = stored_bytes as f64;
-    Some(Measurement {
-        ratio_low: (baseline - largest as f64) / baseline,
-        ratio_high: (baseline - smallest as f64) / baseline,
-        levels: LEVELS_TEXT.to_string(),
+    if let Some(bytes) = recorded {
+        return Ok(Some((bytes, bytes)));
+    }
+    compress_baseline(source, &page.payload)
+}
+
+/// The source codec's own bytes for `page`, as its best and worst settings:
+/// the recorded on-disk size when the file has an offset index, and the source
+/// codec's own output otherwise.
+fn baseline(source: &str, page: &ChunkPage) -> Result<Option<(u64, u64)>, Error> {
+    let len = page.payload.len() as u64;
+    if source == "uncompressed" {
+        return Ok(Some((len, len)));
+    }
+    if let Some(bytes) = page.compressed_page_size.filter(|bytes| *bytes > 0) {
+        return Ok(Some((bytes, bytes)));
+    }
+    compress_baseline(source, &page.payload)
+}
+
+/// The source codec's own output for `payload`.
+fn compress_baseline(source: &str, payload: &[u8]) -> Result<Option<(u64, u64)>, Error> {
+    let bounds = match source {
+        "snappy" => single(Codec::Snappy, 1, payload)?,
+        "lz4" => single(Codec::Lz4, 1, payload)?,
+        "gzip" => bracket(Codec::Gzip, &GZIP_LEVELS, payload)?,
+        "zstd" => bracket(Codec::Zstd, &ZSTD_LEVELS, payload)?,
+        _ => return Ok(None),
+    };
+    Ok(Some(bounds))
+}
+
+/// One codec's single-level size on `payload`.
+fn single(codec: Codec, level: u8, payload: &[u8]) -> Result<(u64, u64), Error> {
+    let bytes = codec.compress(level, payload)?.len() as u64;
+    Ok((bytes, bytes))
+}
+
+/// One codec's size at each level on `payload`, as its best and worst.
+fn bracket(codec: Codec, levels: &[u8], payload: &[u8]) -> Result<(u64, u64), Error> {
+    let mut smallest = u64::MAX;
+    let mut largest = 0;
+    for level in levels {
+        let bytes = codec.compress(*level, payload)?.len() as u64;
+        smallest = smallest.min(bytes);
+        largest = largest.max(bytes);
+    }
+    Ok((smallest, largest))
+}
+
+/// A candidate family's best and worst size on `payload`.
+struct Candidate {
+    family: CodecFamily,
+    low: u64,
+    high: u64,
+}
+
+/// The candidate with the smallest conservative size, in `CANDIDATES` order.
+fn best_candidate(
+    source: &str,
+    dict_page: Option<&ChunkPage>,
+    rep_data: Option<&ChunkPage>,
+    data_count: u64,
+) -> Result<Candidate, Error> {
+    let mut best: Option<Candidate> = None;
+    for family in CANDIDATES {
+        if family.name() == source {
+            continue;
+        }
+        let candidate = chunk_price(family, dict_page, rep_data, data_count)?;
+        if best.as_ref().is_none_or(|best| candidate.high < best.high) {
+            best = Some(candidate);
+        }
+    }
+    best.ok_or_else(|| Error::Invalid("the source codec leaves no candidate".into()))
+}
+
+/// One candidate family's best and worst size for the whole chunk.
+fn chunk_price(
+    family: CodecFamily,
+    dict_page: Option<&ChunkPage>,
+    rep_data: Option<&ChunkPage>,
+    data_count: u64,
+) -> Result<Candidate, Error> {
+    let dict = match dict_page {
+        Some(dict) => price(family, &dict.payload)?,
+        None => Candidate {
+            family,
+            low: 0,
+            high: 0,
+        },
+    };
+    let data = match rep_data {
+        Some(data) => price(family, &data.payload)?,
+        None => Candidate {
+            family,
+            low: 0,
+            high: 0,
+        },
+    };
+    Ok(Candidate {
+        family,
+        low: dict.low + data.low * data_count,
+        high: dict.high + data.high * data_count,
     })
 }
 
-/// The settings that write one column with zstd, one per engine. Each is the
-/// engine's per-column form, so one column's codec and level change without
-/// rewriting the table's other columns.
-fn remedies(leaf: &str) -> Vec<v1::Remedy> {
-    remedy_table([
-        (
-            "spark",
-            format!(
-                "spark.hadoop.parquet.compression#{leaf}=ZSTD with \
-                 spark.hadoop.parquet.compression.level#{leaf}=3, or \
-                 spark.sql.parquet.compression.codec=zstd for the table"
-            ),
-        ),
-        (
-            "pyarrow",
-            format!(
-                "compression={{{}: 'zstd'}}, compression_level={{{}: 3}}",
-                super::py_string(leaf),
-                super::py_string(leaf)
-            ),
-        ),
-        (
-            "parquet-rs",
-            format!("set_column_compression({leaf:?}, Compression::ZSTD(ZstdLevel::default()))"),
-        ),
-        (
-            "delta",
-            "'delta.parquet.compression.codec'='zstd'".to_string(),
-        ),
-        (
-            "iceberg",
-            "write.parquet.compression-codec=zstd".to_string(),
-        ),
-    ])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{detect, zstd_measurement, REMEDY};
-    use parquet::basic::Encoding;
-
-    use crate::lint::decode::ChunkPage;
-    use crate::lint::writer::Writer;
-    use crate::lint::{remedy_text, ColumnSample, ColumnValues};
-    use crate::v1;
-
-    fn column(codec: &str) -> v1::Column {
-        v1::Column {
-            mass: Some(v1::Bytemass {
-                codec: Some(codec.into()),
-                ..v1::Bytemass::default()
-            }),
-            ..v1::Column::default()
+/// One candidate family's best and worst size on `payload`.
+fn price(family: CodecFamily, payload: &[u8]) -> Result<Candidate, Error> {
+    let (low, high) = match family {
+        CodecFamily::Uncompressed => {
+            let len = payload.len() as u64;
+            (len, len)
         }
-    }
-
-    /// A data page with the bytes it occupies on disk, as an offset index would
-    /// record them.
-    fn page(payload: Vec<u8>, compressed_page_size: Option<u64>) -> ChunkPage {
-        ChunkPage {
-            payload,
-            compressed_page_size,
-            encoding: Encoding::PLAIN,
-            data: true,
-        }
-    }
-
-    /// Highly compressible bytes of the requested size.
-    fn repeated(len: usize) -> Vec<u8> {
-        b"the same repeated value,"
-            .iter()
-            .copied()
-            .cycle()
-            .take(len)
-            .collect()
-    }
-
-    /// Deterministic incompressible bytes of the requested size.
-    fn noise(len: usize) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(len);
-        let mut state = 0x9e37_79b9_u32;
-        while bytes.len() < len {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            bytes.push((state >> 24) as u8);
-        }
-        bytes
-    }
-
-    #[test]
-    fn weak_codecs_are_candidates_and_strong_ones_are_not() {
-        let cells = Vec::new();
-        for codec in ["UNCOMPRESSED", "SNAPPY", "GZIP", "GZIP(GzipLevel(9))"] {
-            assert!(
-                detect(&ColumnSample::for_test_values(
-                    &column(codec),
-                    ColumnValues::ByteArray(&cells),
-                    false
-                ))
-                .is_some(),
-                "{codec}"
-            );
-        }
-        for codec in ["ZSTD", "ZSTD(ZstdLevel(1))", "LZ4_RAW", "BROTLI"] {
-            assert!(
-                detect(&ColumnSample::for_test_values(
-                    &column(codec),
-                    ColumnValues::ByteArray(&cells),
-                    false
-                ))
-                .is_none(),
-                "{codec}"
-            );
-        }
-    }
-
-    /// The pyarrow setting is a Python dict literal, so every column key is a
-    /// quoted string whatever its spelling.
-    #[test]
-    fn the_pyarrow_remedy_quotes_exotic_column_keys() {
-        for leaf in ["request.ext", "site.publisher:ext", "request.@timestamp"] {
-            let quoted = crate::lint::py_string(leaf);
-            let setting = remedy_text(Writer::ArrowCpp, leaf, &super::remedies(leaf), &REMEDY);
-            assert!(
-                setting.contains(&format!(
-                    "compression={{{quoted}: 'zstd'}}, compression_level={{{quoted}: 3}}"
-                )),
-                "{setting}"
-            );
-        }
-    }
-
-    /// A chunk's single data page is priced against its whole chunk: repetitive
-    /// pages compress well below the bytes a weaker codec left on disk.
-    #[test]
-    fn zstd_beats_a_weak_codec_on_repetitive_pages() {
-        let payload = repeated(200 * 1024);
-        let stored = (payload.len() / 2) as u64;
-
-        let measurement = zstd_measurement(stored, &[page(payload, None)])
-            .expect("measure")
-            .expect("zstd prices the page");
-        assert!(
-            measurement.ratio_low > 0.5,
-            "zstd must more than half the stored bytes, got {}",
-            measurement.ratio_low
-        );
-        assert!(measurement.ratio_low <= measurement.ratio_high);
-    }
-
-    /// A chunk without an offset index prices every page against its footer
-    /// bytes, which are the sum of the pages.
-    #[test]
-    fn a_chunk_without_an_offset_index_prices_every_page() {
-        let stored = 200 * 1024;
-        let measurement = zstd_measurement(
-            stored,
-            &[
-                page(repeated(100 * 1024), None),
-                page(repeated(100 * 1024), None),
-            ],
-        )
-        .expect("measure")
-        .expect("zstd prices the pages");
-        assert!(
-            measurement.ratio_low > 0.5,
-            "both pages must be priced, got {}",
-            measurement.ratio_low
-        );
-    }
-
-    /// Only the representative data page is priced when each page records its
-    /// own on-disk bytes: the page closest to the chunk's average data page is
-    /// the 32 KiB one, so its bytes alone decide the rule.
-    #[test]
-    fn the_representative_data_page_is_the_one_priced() {
-        let chunk_bytes = 4 * 1024 + 32 * 1024 + 64 * 1024;
-        let compressible = zstd_measurement(
-            chunk_bytes,
-            &[
-                page(noise(4 * 1024), Some(4 * 1024)),
-                page(repeated(32 * 1024), Some(32 * 1024)),
-                page(noise(64 * 1024), Some(64 * 1024)),
-            ],
-        )
-        .expect("measure")
-        .expect("zstd prices the page");
-        assert!(
-            compressible.ratio_low > 0.5,
-            "the compressive page closest to the average must be the one priced, got {}",
-            compressible.ratio_low
-        );
-
-        let incompressible = zstd_measurement(
-            chunk_bytes,
-            &[
-                page(repeated(4 * 1024), Some(4 * 1024)),
-                page(noise(32 * 1024), Some(32 * 1024)),
-                page(repeated(64 * 1024), Some(64 * 1024)),
-            ],
-        )
-        .expect("measure")
-        .expect("zstd prices the page");
-        assert!(
-            incompressible.ratio_high < 0.02,
-            "the incompressible page closest to the average must be the one priced, got {}",
-            incompressible.ratio_high
-        );
-    }
-
-    /// Equally sized data pages break the tie by the lowest index: the first
-    /// page repeats, so the rule finds the saving the later noise pages hide.
-    #[test]
-    fn equal_data_pages_price_the_first() {
-        let measurement = zstd_measurement(
-            3 * 4096,
-            &[
-                page(repeated(4096), Some(4096)),
-                page(noise(4096), Some(4096)),
-                page(noise(4096), Some(4096)),
-            ],
-        )
-        .expect("measure")
-        .expect("zstd prices the page");
-        assert!(
-            measurement.ratio_low > 0.5,
-            "the first page must be the one priced, got {}",
-            measurement.ratio_low
-        );
-    }
-
-    /// Incompressible pages show no saving, so the rule would be rejected.
-    #[test]
-    fn zstd_does_not_beat_stored_bytes_on_noise() {
-        let payload = noise(64 * 1024);
-        let measurement = zstd_measurement(payload.len() as u64, &[page(payload, None)])
-            .expect("measure")
-            .expect("zstd prices the page");
-        assert!(
-            measurement.ratio_high < 0.02,
-            "noise must not compress, got {}",
-            measurement.ratio_high
-        );
-    }
+        CodecFamily::Lz4 => single(Codec::Lz4, 1, payload)?,
+        CodecFamily::Snappy => single(Codec::Snappy, 1, payload)?,
+        CodecFamily::Zstd => bracket(Codec::Zstd, &ZSTD_LEVELS, payload)?,
+    };
+    Ok(Candidate { family, low, high })
 }

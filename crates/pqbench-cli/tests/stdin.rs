@@ -43,13 +43,6 @@ fn socket_stdin(args: &[&str]) -> Output {
     output
 }
 
-/// A local Parquet file beside the tests: the commands that lint or verify one
-/// take it as a path, not from standard input.
-const FIXTURE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/small_reddit_none.parquet"
-);
-
 #[test]
 fn a_command_does_not_read_a_socket_standard_input() {
     for args in [
@@ -58,7 +51,6 @@ fn a_command_does_not_read_a_socket_standard_input() {
         &["bytemass"][..],
         &["format"][..],
         &["format", "--html"][..],
-        &["get", "suggestion", FIXTURE][..],
         &["list", "partition-suggestions"][..],
         &["get", "partition-price"][..],
         &["sample", "files", "--rate", "1"][..],
@@ -82,7 +74,6 @@ fn a_command_does_not_read_a_socket_standard_input() {
 #[test]
 fn a_non_stream_failure_names_the_record_the_command_reads() {
     for (args, resource) in [
-        (&["get", "suggestion", FIXTURE][..], "suggestion"),
         (&["list", "partition-suggestions"][..], "partition"),
         (&["get", "partition-price"][..], "partition"),
     ] {

@@ -74,3 +74,24 @@ fn skill_help_points_at_parquet_advisor() {
     assert!(stdout.contains("pqbench --help"), "{stdout}");
     assert!(!stdout.contains("parquet.apache.org"), "{stdout}");
 }
+
+#[test]
+fn lint_help_names_the_targets_and_neighbors() {
+    let stdout = help(&["lint", "--help"]);
+    assert!(stdout.contains("--target"), "{stdout}");
+    for target in [
+        "spark",
+        "delta",
+        "iceberg",
+        "pyarrow",
+        "parquet-rs",
+        "duckdb",
+    ] {
+        assert!(stdout.contains(target), "{target}: {stdout}");
+    }
+    assert!(stdout.contains("pqbench bytemass --help"), "{stdout}");
+    assert!(stdout.contains("pqbench compression --help"), "{stdout}");
+    assert!(stdout.contains("pqbench format --help"), "{stdout}");
+    assert!(stdout.contains("pqbench --help"), "{stdout}");
+    assert!(!stdout.contains("parquet.apache.org"), "{stdout}");
+}

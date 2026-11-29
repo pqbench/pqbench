@@ -47,8 +47,8 @@ if [ "$FILE_COUNT" -gt 0 ] || [ -n "$SAMPLE_JSON" ]; then
       "$PQB_BIN" download --output "$STAGE/sample.parquet" < "$SAMPLE_JSON"
       "$PQB_BIN" bytemass --local "$STAGE/sample.parquet" < "$SAMPLE_JSON" > "$STAGE/bytemass.ndjson"
       SAMPLE_BLOB=$(sed -n 's/.*"blob"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$SAMPLE_JSON")
-      "$PQB_BIN" list suggestions "$STAGE/sample.parquet" ${SAMPLE_BLOB:+--blob "$SAMPLE_BLOB"} \
-        | "$PQB_BIN" get suggestion "$STAGE/sample.parquet" >> "$STAGE/suggestions.ndjson"
+      "$PQB_BIN" lint "$STAGE/sample.parquet" ${SAMPLE_BLOB:+--blob "$SAMPLE_BLOB"} \
+        >> "$STAGE/suggestions.ndjson"
       rm -f "$STAGE/sample.parquet"
     fi
   fi

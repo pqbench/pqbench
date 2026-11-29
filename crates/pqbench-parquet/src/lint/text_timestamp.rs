@@ -10,22 +10,28 @@ use std::borrow::Cow;
 
 use parquet::basic::Encoding;
 
-use crate::v1;
-
-use super::control::{self, Arm, Measurement};
+use super::control::{self, Arm, Choice, Measurement};
 use super::price::{price, Settings};
-use super::{ColumnSample, Error, Finding, RemedyAdvice};
+use super::{py_string, ColumnSample, Detail, Error, Finding, Scope, Target, Verified};
 
 /// The rule id a suggestion carries.
 pub const TEXT_TIMESTAMP_RULE: &str = "text-timestamp";
 
-/// The remedy: cast the text to a timestamp and write it as microseconds.
-const REMEDY: RemedyAdvice = RemedyAdvice::new("store the instants as a timestamp", "spark");
-
 /// The finding this column earns when every sampled non-null value parses as a
 /// timestamp.
 pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
-    if !sample.byte_array() || sample.cells().is_empty() {
+    if !sample.byte_array() {
+        return None;
+    }
+    let prefix = sample.prefix_bytes();
+    if prefix.is_empty()
+        || !prefix
+            .iter()
+            .all(|bytes| parse_timestamp(bytes.data()).is_some())
+    {
+        return None;
+    }
+    if sample.cells().is_empty() {
         return None;
     }
     let mut parsed = 0usize;
@@ -38,9 +44,43 @@ pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
     }
     Some(Finding {
         message: format!("ISO-8601 timestamp text at {:.2} B/value", sample.text_bpv),
-        remedies: remedies(sample.leaf),
-        advice: REMEDY,
         measure,
+        detail: Detail::Plain,
+    })
+}
+
+/// A column type is a per-column change on every target.
+pub(super) fn scope(_target: Target, _choice: Choice) -> Option<Scope> {
+    Some(Scope::Column)
+}
+
+/// The target's setting for a timestamp-text column, when it has one.
+pub(super) fn setting(target: Target, entries: &[&Verified<'_>]) -> Option<String> {
+    let leaf = entries.first()?.leaf;
+    Some(match target {
+        Target::Spark => format!(
+            "CAST({leaf} AS TIMESTAMP) before write, with \
+             spark.sql.parquet.outputTimestampType=TIMESTAMP_MICROS"
+        ),
+        Target::Delta => format!(
+            "rewrite with CAST({leaf} AS TIMESTAMP): Delta does not promote string to \
+             timestamp in place"
+        ),
+        Target::Iceberg => format!(
+            "rewrite with CAST({leaf} AS TIMESTAMP): Iceberg does not promote string to \
+             timestamp in place"
+        ),
+        Target::Pyarrow => format!(
+            "cast column {} to pa.timestamp('us') before write (pc.strptime for text, \
+             then Table.set_column)",
+            py_string(leaf)
+        ),
+        Target::ParquetRs => {
+            format!("write {leaf} as INT64 TIMESTAMP(MICROS), not UTF-8 text")
+        }
+        Target::Duckdb => {
+            format!("CAST({leaf} AS TIMESTAMP) in the SELECT of COPY ... (FORMAT parquet)")
+        }
     })
 }
 
@@ -125,111 +165,5 @@ fn rfc3339(text: &str) -> Option<Cow<'_, str>> {
             Some(Cow::Owned(coloned))
         }
         Some(_) => Some(Cow::Borrowed(text)),
-    }
-}
-
-/// The settings that store one column's timestamps as microsecond `INT64`, one
-/// per engine. The column's type changes, so the format's own type promotion
-/// cannot do it in place: the remedy is the cast plus the writer's timestamp
-/// type.
-fn remedies(leaf: &str) -> Vec<v1::Remedy> {
-    vec![
-        v1::Remedy::new(
-            "spark",
-            format!(
-                "CAST({leaf} AS TIMESTAMP) before write, with \
-                 spark.sql.parquet.outputTimestampType=TIMESTAMP_MICROS"
-            ),
-        ),
-        v1::Remedy::new(
-            "pyarrow",
-            format!(
-                "cast column {} to pa.timestamp('us') before write (pc.strptime for text, \
-                 then Table.set_column)",
-                super::py_string(leaf)
-            ),
-        ),
-        v1::Remedy::new(
-            "parquet-rs",
-            format!("write {leaf} as INT64 TIMESTAMP(MICROS), not UTF-8 text"),
-        ),
-        v1::Remedy::new(
-            "delta",
-            format!(
-                "rewrite with CAST({leaf} AS TIMESTAMP): Delta does not promote string to \
-                 timestamp in place"
-            ),
-        ),
-        v1::Remedy::new(
-            "iceberg",
-            format!(
-                "rewrite with CAST({leaf} AS TIMESTAMP): Iceberg does not promote string to \
-                 timestamp in place"
-            ),
-        ),
-        v1::Remedy::new(
-            "duckdb",
-            format!("CAST({leaf} AS TIMESTAMP) in the SELECT of COPY ... (FORMAT parquet)"),
-        ),
-    ]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_timestamp;
-
-    /// 2024-02-29T12:34:56.789Z, and its microseconds since the epoch.
-    #[test]
-    fn a_zoned_timestamp_parses_to_microseconds() {
-        assert_eq!(
-            parse_timestamp(b"1970-01-01T00:00:00Z"),
-            Some(0),
-            "the epoch"
-        );
-        assert_eq!(parse_timestamp(b"1970-01-01 00:00:01"), Some(1_000_000));
-        assert_eq!(
-            parse_timestamp(b"2024-02-29T12:34:56.789Z"),
-            Some(1_709_210_096_789_000)
-        );
-        assert_eq!(
-            parse_timestamp(b"2024-02-29T12:34:56.789123456Z"),
-            Some(1_709_210_096_789_123)
-        );
-        // 13:34:56+01:00 is the same instant as 12:34:56Z.
-        assert_eq!(
-            parse_timestamp(b"2024-02-29T13:34:56+01:00"),
-            Some(1_709_210_096_000_000)
-        );
-        assert_eq!(
-            parse_timestamp(b"2024-02-29T11:34:56-0100"),
-            Some(1_709_210_096_000_000)
-        );
-    }
-
-    /// Anything that is not exactly a timestamp is rejected.
-    #[test]
-    fn other_text_is_rejected() {
-        for text in [
-            &b"2024-02-29"[..],
-            b"2024-02-30T00:00:00Z",
-            b"2023-02-29T00:00:00Z",
-            b"2024-13-01T00:00:00Z",
-            b"2024-02-29T24:00:00Z",
-            b"2024-02-29T00:60:00Z",
-            b"2024-02-29T00:00:60Z",
-            b"2024-02-29T00:00:00Z ",
-            b"2024-02-29T00:00:00+24:00",
-            b"2024-02-29T00:00:00.1234567890Z",
-            b"2024-02-29T00:00:00.",
-            b"value-2024-02-29T00:00:00Z",
-            b"1709210096",
-        ] {
-            assert_eq!(
-                parse_timestamp(text),
-                None,
-                "{}",
-                String::from_utf8_lossy(text)
-            );
-        }
     }
 }

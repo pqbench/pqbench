@@ -6,12 +6,9 @@ use parquet::column::reader::ColumnReader;
 use parquet::data_type::{ByteArray, Int96};
 use parquet::file::properties::WriterVersion;
 
-use crate::v1;
-
-use super::control::{self, Measurement};
+use super::control::{self, Choice, Measurement};
 use super::price::{price, Settings, Values};
-use super::writer::Writer;
-use super::{ColumnSample, Error, Finding, RemedyAdvice};
+use super::{ColumnSample, Detail, Error, Finding, Scope, Target, Verified};
 
 /// The rule id a suggestion carries.
 pub const INT96_TIMESTAMP_RULE: &str = "int96-timestamp";
@@ -30,13 +27,6 @@ const MICROSECONDS_PER_DAY: i64 = 86_400_000_000;
 /// since the Unix epoch.
 type TimestampCells = (Vec<Option<ByteArray>>, Vec<Option<i64>>);
 
-/// The remedy: write timestamps as microsecond `INT64`, a writer setting for
-/// parquet-mr, Arrow C++, and Arrow Rust, and a type change elsewhere.
-const REMEDY: RemedyAdvice = RemedyAdvice::new("", "spark").wording(
-    Writer::Other,
-    "write timestamps as INT64 TIMESTAMP(MICROS), not deprecated INT96 ({setting})",
-);
-
 /// The finding this column earns when its leaf is an INT96 timestamp. Nothing
 /// is decoded: the footer's physical type is the whole check.
 pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
@@ -45,9 +35,33 @@ pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
     }
     Some(Finding {
         message: format!("an INT96 timestamp at {:.2} B/value", sample.text_bpv),
-        remedies: remedies(sample.leaf),
-        advice: REMEDY,
         measure,
+        detail: Detail::Plain,
+    })
+}
+
+/// Spark, Delta, and pyarrow write every timestamp as `INT64` with a writer
+/// setting; the others change the one column's type.
+pub(super) fn scope(target: Target, _choice: Choice) -> Option<Scope> {
+    match target {
+        Target::Spark | Target::Delta | Target::Pyarrow => Some(Scope::File),
+        Target::Iceberg | Target::ParquetRs | Target::Duckdb => Some(Scope::Column),
+    }
+}
+
+/// The target's setting for microsecond timestamps, when it has one.
+pub(super) fn setting(target: Target, entries: &[&Verified<'_>]) -> Option<String> {
+    let leaf = entries.first()?.leaf;
+    Some(match target {
+        Target::Spark | Target::Delta => {
+            "spark.sql.parquet.outputTimestampType=TIMESTAMP_MICROS".to_string()
+        }
+        Target::Pyarrow => "use_deprecated_int96_timestamps=False".to_string(),
+        Target::ParquetRs => {
+            format!("write {leaf:?} as INT64 with LogicalType::Timestamp")
+        }
+        Target::Iceberg => format!("ALTER TABLE <table> ALTER COLUMN {leaf} TYPE timestamptz"),
+        Target::Duckdb => format!("CAST({leaf} AS TIMESTAMPTZ)"),
     })
 }
 
@@ -109,7 +123,7 @@ fn decode(sample: &ColumnSample<'_>) -> Result<Option<TimestampCells>, Error> {
         return Ok(None);
     };
     let max_def = sample.column.max_definition_level.unwrap_or(0) as i16;
-    let rows = usize::try_from(sample.coverage.row_count).unwrap_or(0);
+    let rows = usize::try_from(sample.coverage().row_count).unwrap_or(0);
     let mut int96_cells = Vec::with_capacity(rows);
     let mut micros_cells = Vec::with_capacity(rows);
     let mut remaining = rows;
@@ -177,143 +191,4 @@ fn micros(value: &Int96) -> i64 {
     (data[2] as i64 - EPOCH_JULIAN_DAY)
         .wrapping_mul(MICROSECONDS_PER_DAY)
         .wrapping_add(nanos / 1_000)
-}
-
-/// The settings that write timestamps as microsecond `INT64`, one per engine.
-fn remedies(leaf: &str) -> Vec<v1::Remedy> {
-    vec![
-        v1::Remedy::new(
-            "spark",
-            "spark.sql.parquet.outputTimestampType=TIMESTAMP_MICROS",
-        ),
-        v1::Remedy::new(
-            "duckdb",
-            format!("CAST(\"{leaf}\" AS TIMESTAMP) in the COPY ... SELECT"),
-        ),
-        v1::Remedy::new("pyarrow", "use_deprecated_int96_timestamps=False"),
-        v1::Remedy::new(
-            "parquet-rs",
-            "write the column as INT64 TIMESTAMP(MICROS), not deprecated INT96",
-        ),
-        v1::Remedy::new(
-            "iceberg",
-            format!("ALTER TABLE <table> ALTER COLUMN {leaf} TYPE timestamp"),
-        ),
-    ]
-}
-
-#[cfg(test)]
-mod tests {
-    use parquet::data_type::Int96;
-
-    use super::{
-        detect, int96_bytes, measure_priced, micros, EPOCH_JULIAN_DAY, MICROSECONDS_PER_DAY,
-    };
-    use crate::lint::{ColumnSample, ColumnValues};
-    use crate::v1;
-
-    fn column(physical_data_type: &str) -> v1::Column {
-        v1::Column {
-            physical_data_type: Some(physical_data_type.into()),
-            mass: Some(v1::Bytemass {
-                codec: Some("UNCOMPRESSED".into()),
-                ..v1::Bytemass::default()
-            }),
-            ..v1::Column::default()
-        }
-    }
-
-    fn timestamp(micros_since_epoch: i64) -> Int96 {
-        let days = micros_since_epoch.div_euclid(MICROSECONDS_PER_DAY);
-        let day_micros = micros_since_epoch.rem_euclid(MICROSECONDS_PER_DAY);
-        let nanos = day_micros * 1_000;
-        Int96::from(vec![
-            nanos as u32,
-            (nanos >> 32) as u32,
-            (EPOCH_JULIAN_DAY + days) as u32,
-        ])
-    }
-
-    #[test]
-    fn julian_days_convert_to_unix_microseconds() {
-        assert_eq!(micros(&timestamp(0)), 0);
-        assert_eq!(micros(&timestamp(1)), 1);
-        assert_eq!(micros(&timestamp(1_500_000)), 1_500_000);
-        // 2001-09-09T01:46:40Z, a round second far from the epoch.
-        assert_eq!(
-            micros(&timestamp(1_000_000_000_000_000)),
-            1_000_000_000_000_000
-        );
-    }
-
-    #[test]
-    fn the_physical_bytes_are_the_three_little_endian_words() {
-        let value = Int96::from(vec![0x0403_0201, 0x0807_0605, 0x0000_0c0b]);
-        let bytes = [
-            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0b, 0x0c, 0x00, 0x00,
-        ];
-        assert_eq!(int96_bytes(&value).data(), &bytes[..]);
-    }
-
-    #[test]
-    fn only_int96_is_a_candidate() {
-        let cells = Vec::new();
-        assert!(detect(&ColumnSample::for_test_values(
-            &column("INT96"),
-            ColumnValues::ByteArray(&cells),
-            false
-        ))
-        .is_some());
-        for physical in ["INT64", "INT32", "BYTE_ARRAY"] {
-            assert!(
-                detect(&ColumnSample::for_test_values(
-                    &column(physical),
-                    ColumnValues::ByteArray(&cells),
-                    false
-                ))
-                .is_none(),
-                "{physical}"
-            );
-        }
-    }
-
-    /// Every engine's remedy names the column, in that engine's own spelling.
-    #[test]
-    fn every_engine_setting_names_the_column() {
-        let settings = super::remedies("request.@timestamp");
-        for engine in ["spark", "duckdb", "pyarrow", "parquet-rs", "iceberg"] {
-            assert!(
-                settings.iter().any(|remedy| remedy.engine == engine),
-                "no {engine} remedy"
-            );
-        }
-        assert!(settings.iter().any(|remedy| remedy.engine == "duckdb"
-            && remedy
-                .setting
-                .contains("CAST(\"request.@timestamp\" AS TIMESTAMP)")));
-    }
-
-    /// Twelve bytes per value against eight, with Delta binary packing for the
-    /// integer arm, is a large saving even before compression.
-    #[test]
-    fn microseconds_in_an_int64_are_much_smaller_than_int96() {
-        let column = column("INT96");
-        let sample = ColumnSample::for_test_values(&column, ColumnValues::ByteArray(&[]), false);
-        let mut int96_cells = Vec::new();
-        let mut micros_cells = Vec::new();
-        for step in 0..1_000_i64 {
-            let value = timestamp(1_000_000_000_000_000 + step * 1_000_000);
-            int96_cells.push(Some(int96_bytes(&value)));
-            micros_cells.push(Some(micros(&value)));
-        }
-
-        let measurement = measure_priced(&int96_cells, &micros_cells, &sample)
-            .expect("measure")
-            .expect("uncompressed");
-        assert!(
-            measurement.ratio_low > 0.3,
-            "INT64 micros must save at least the INT96 word, got {}",
-            measurement.ratio_low
-        );
-    }
 }

@@ -11,8 +11,8 @@
 //!   OAuth) and the commands that walk it.
 //!
 //! The local modules are re-exported at the paths they had before the split,
-//! so `pqbench::lint::Linter` and `pqbench_parquet::lint::Linter` are one item
-//! and no caller had to move.
+//! so `pqbench::lint::lint_bytes` and `pqbench_parquet::lint::lint_bytes` are
+//! one item and no caller had to move.
 
 extern crate self as pqbench;
 

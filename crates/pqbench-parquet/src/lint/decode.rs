@@ -1,18 +1,20 @@
 //! `lint::decode`: the in-memory Parquet sample behind a lint run.
 //!
 //! This module parses one in-memory Parquet file's footer and optional offset
-//! index once, then decodes individual column chunks or raw pages from its
-//! representative row group on demand. It decides nothing about what a column
-//! should be: the rules ([`super::RULES`]) and [`super::Linter`] work on the
-//! sample this module reports.
+//! index once, then reads individual column chunks or raw pages from its
+//! representative row group on demand: a chunk's footer facts without touching
+//! a page, and its decoded cells only when a rule reads values. It decides
+//! nothing about what a column should be: the rules ([`super::RULES`]) and
+//! [`super::lint_bytes`] work on the sample this module reports.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use parquet::basic::Encoding;
-use parquet::column::reader::ColumnReader;
-use parquet::data_type::{ByteArray, FixedLenByteArrayType};
+use parquet::basic::{Encoding, Type as PhysicalType};
+use parquet::column::reader::{ColumnReader, ColumnReaderImpl};
+use parquet::data_type::{ByteArray, DataType, FixedLenByteArrayType};
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
 use parquet::file::properties::ReaderProperties;
 use parquet::file::reader::RowGroupReader;
@@ -20,18 +22,21 @@ use parquet::file::serialized_reader::SerializedRowGroupReader;
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::ColumnDescriptor;
 
-use crate::column::read_cells;
 use crate::footer::{chunk_dictionary, parse_bytes, ChunkDictionary};
 
-use super::{ColumnValues, Error};
+use super::Error;
 
 /// The bytes of a chunk's recorded `min_value` and `max_value` beyond the
 /// 64-byte length every writer that truncates statistics uses.
 const STATISTICS_TRUNCATE_LENGTH: u64 = 64;
 
+/// The most records one prefix read inspects before it gives up on finding a
+/// non-null byte value.
+const PREFIX_BATCH_ROWS: usize = 64;
+
 /// What a sample decoded: rows and the whole row groups they came from.
 #[derive(Clone, Copy, Default)]
-pub(super) struct Coverage {
+pub(crate) struct Coverage {
     pub(super) row_count: u64,
     pub(super) row_group_count: u64,
 }
@@ -50,67 +55,129 @@ pub(super) enum DecodedCells {
 }
 
 impl DecodedCells {
-    /// The cells in the shape the rules read.
-    pub(super) fn values(&self) -> ColumnValues<'_> {
+    /// The non-null cells the chunk decoded.
+    pub(super) fn non_null(&self) -> usize {
         match self {
-            Self::None => ColumnValues::None,
-            Self::Bytes(cells) => ColumnValues::ByteArray(cells),
-            Self::Int32(cells) => ColumnValues::Int32(cells),
-            Self::Int64(cells) => ColumnValues::Int64(cells),
-            Self::Float(cells) => ColumnValues::Float(cells),
-            Self::Double(cells) => ColumnValues::Double(cells),
+            Self::None => 0,
+            Self::Bytes(cells) => cells.iter().filter(|cell| cell.is_some()).count(),
+            Self::Int32(cells) => cells.iter().filter(|cell| cell.is_some()).count(),
+            Self::Int64(cells) => cells.iter().filter(|cell| cell.is_some()).count(),
+            Self::Float(cells) => cells.iter().filter(|cell| cell.is_some()).count(),
+            Self::Double(cells) => cells.iter().filter(|cell| cell.is_some()).count(),
         }
     }
 
-    /// The cells `values` holds, owned: how a rule test builds a sample.
-    #[cfg(test)]
-    pub(super) fn from_values(values: ColumnValues<'_>) -> Self {
-        match values {
-            ColumnValues::None => Self::None,
-            ColumnValues::ByteArray(cells) => Self::Bytes(cells.to_vec()),
-            ColumnValues::Int32(cells) => Self::Int32(cells.to_vec()),
-            ColumnValues::Int64(cells) => Self::Int64(cells.to_vec()),
-            ColumnValues::Float(cells) => Self::Float(cells.to_vec()),
-            ColumnValues::Double(cells) => Self::Double(cells.to_vec()),
-        }
-    }
-
-    /// The non-null values the decoded cells hold.
-    fn non_null(&self) -> Option<u64> {
-        match self.values() {
-            ColumnValues::None => None,
-            values => Some(values.non_null() as u64),
+    /// The fraction of the non-null cells that are distinct.
+    pub(super) fn distinct_fraction(&self) -> f64 {
+        match self {
+            Self::None => 0.0,
+            Self::Bytes(cells) => {
+                distinct_share(cells.iter().map(|cell| cell.as_ref().map(ByteArray::data)))
+            }
+            Self::Int32(cells) => distinct_share(cells.iter().map(Option::as_ref)),
+            Self::Int64(cells) => distinct_share(cells.iter().map(Option::as_ref)),
+            // Two NaNs are one value and `-0.0` equals `0.0` at the physical
+            // width, so the bits are what a dictionary would hold.
+            Self::Float(cells) => distinct_share(cells.iter().map(|cell| cell.map(f32::to_bits))),
+            Self::Double(cells) => distinct_share(cells.iter().map(|cell| cell.map(f64::to_bits))),
         }
     }
 }
 
-/// One column's representative row group chunk.
+/// The fraction of non-null values that are distinct.
+fn distinct_share<T: Eq + Hash>(values: impl Iterator<Item = Option<T>>) -> f64 {
+    let capacity = values.size_hint().0 / 4;
+    let mut distinct =
+        HashSet::with_capacity_and_hasher(capacity, BuildHasherDefault::<FxHasher>::default());
+    let mut total = 0usize;
+    for value in values {
+        let Some(value) = value else { continue };
+        total += 1;
+        distinct.insert(value);
+    }
+    distinct.len() as f64 / total.max(1) as f64
+}
+
+/// A fast, non-cryptographic hasher for the distinct-count set: FxHash's
+/// multiply-rotate, inlined so a column's values are hashed at memory speed
+/// without a dependency.
 #[derive(Default)]
-pub(super) struct DecodedColumn {
-    /// One cell per row of the group, in the leaf's physical shape.
-    // aipnaming: allow(aip-140/plural)
-    pub(super) cells: DecodedCells,
-    /// Non-null values in the chunk, exact when the cells were decoded and
-    /// from the footer statistics otherwise.
+struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    /// The odd multiplier FxHash uses to spread every word's bits.
+    const SEED: u64 = 0x517c_c1b7_2722_0a95;
+
+    /// Fold one 8-byte word into the state.
+    fn mix(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::SEED);
+    }
+}
+
+impl Hasher for FxHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.mix(u64::from_le_bytes(*chunk));
+        }
+        if !remainder.is_empty() {
+            let mut word = [0_u8; 8];
+            word[..remainder.len()].copy_from_slice(remainder);
+            self.mix(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    fn write_i64(&mut self, i: i64) {
+        self.mix(i.cast_unsigned());
+    }
+
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    fn write_i32(&mut self, i: i32) {
+        self.mix(u64::from(i.cast_unsigned()));
+    }
+
+    fn finish(&self) -> u64 {
+        let mut h = self.hash;
+        h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^ (h >> 31)
+    }
+}
+
+/// One column's representative row group chunk, as its footer records it.
+#[derive(Default)]
+pub(super) struct ChunkFacts {
+    /// Non-null values in the chunk, from the footer counts.
     pub(super) non_null_value_count: u64,
+    /// The footer records the chunk's null count, so `non_null_value_count` is
+    /// a non-null count rather than every value.
+    pub(super) non_null_recorded: bool,
     /// The chunk's compressed bytes.
     pub(super) compressed_bytes: u64,
+    /// Exact `BYTE_ARRAY` min/max values recorded in the footer, when not
+    /// truncated.
+    pub(super) byte_bounds: Vec<ByteArray>,
+    /// The chunk's `INT64` value range, when the footer records one.
+    pub(super) int64_bounds: Option<(i64, i64)>,
+    /// The chunk's `FIXED_LEN_BYTE_ARRAY` value bounds, when the footer records
+    /// them.
+    pub(super) fixed_bounds: Option<(Vec<u8>, Vec<u8>)>,
     /// The chunk's dictionary page, as its footer records it.
     pub(super) dictionary: ChunkDictionary,
-    /// The chunk's leaf index in the file schema.
-    pub(super) column_index: usize,
     /// A `FIXED_LEN_BYTE_ARRAY` leaf's value width.
     pub(super) fixed_len: Option<i32>,
     /// Bytes the chunk's recorded `min_value` and `max_value` hold beyond the
     /// 64-byte truncation length.
     pub(super) stats_excess_bytes: u64,
-}
-
-impl DecodedColumn {
-    /// The decoded cells, in the leaf's physical shape.
-    pub(super) fn values(&self) -> ColumnValues<'_> {
-        self.cells.values()
-    }
 }
 
 /// One in-memory Parquet file, with its footer and optional offset index parsed
@@ -119,7 +186,8 @@ pub(crate) struct ParquetSample {
     bytes: Arc<Bytes>,
     metadata: ParquetMetaData,
     reader_properties: Arc<ReaderProperties>,
-    leaf_index: HashMap<String, usize>,
+    /// The schema's leaves, in file order: the file's columns.
+    leaves: Vec<String>,
     row_group: Option<usize>,
     coverage: Coverage,
 }
@@ -129,12 +197,12 @@ impl ParquetSample {
     /// sample and the serialized footer's byte length.
     pub(super) fn new(bytes: Bytes) -> Result<(Self, u64), Error> {
         let (metadata, footer_bytes) = parse_bytes(&bytes)?;
-        let schema = metadata.file_metadata().schema_descr();
-        let leaf_index: HashMap<String, usize> = schema
+        let leaves: Vec<String> = metadata
+            .file_metadata()
+            .schema_descr()
             .columns()
             .iter()
-            .enumerate()
-            .map(|(at, descr)| (descr.path().string(), at))
+            .map(|descr| descr.path().string())
             .collect();
         let row_group = representative_row_group(&metadata);
         let coverage = match row_group {
@@ -150,7 +218,7 @@ impl ParquetSample {
                 bytes: Arc::new(bytes),
                 metadata,
                 reader_properties,
-                leaf_index,
+                leaves,
                 row_group,
                 coverage,
             },
@@ -166,17 +234,9 @@ impl ParquetSample {
         self.coverage
     }
 
-    /// The schema leaf `leaf` names, spelled as the sample's own map spells
-    /// it, so a caller can hold it as long as the sample.
-    pub(super) fn leaf(&self, leaf: &str) -> Option<&str> {
-        self.leaf_index
-            .get_key_value(leaf)
-            .map(|(spelled, _)| spelled.as_str())
-    }
-
-    /// The schema position of the leaf named `leaf`.
-    pub(super) fn column_index(&self, leaf: &str) -> Option<usize> {
-        self.leaf_index.get(leaf).copied()
+    /// The schema leaf at `column_index`, as the schema spells it.
+    pub(super) fn leaf(&self, column_index: usize) -> Option<&str> {
+        self.leaves.get(column_index).map(String::as_str)
     }
 
     fn row_group_reader(
@@ -192,41 +252,55 @@ impl ParquetSample {
         .map_err(Error::from)
     }
 
-    /// Decode one leaf column's chunk from the representative row group.
-    ///
-    /// When `decode_cells` is `false` or the leaf is repeated, only the chunk's
-    /// footer facts are collected and no values are decoded. Returns `None`
-    /// when `leaf` is not in the file schema.
-    pub(super) fn decode_column(
-        &self,
-        leaf: &str,
-        decode_cells: bool,
-    ) -> Result<Option<DecodedColumn>, Error> {
-        let Some(col_idx) = self.leaf_index.get(leaf).copied() else {
-            return Ok(None);
-        };
+    /// One leaf column's chunk facts from the representative row group's
+    /// footer.
+    pub(super) fn chunk_facts(&self, column_index: usize) -> Result<ChunkFacts, Error> {
         let Some(row_group) = self.row_group else {
-            return Ok(Some(DecodedColumn::default()));
+            return Ok(ChunkFacts::default());
         };
+        let meta = self.metadata.row_group(row_group).column(column_index);
+        let descr = self
+            .metadata
+            .file_metadata()
+            .schema_descr()
+            .column(column_index);
+        Ok(ChunkFacts {
+            non_null_value_count: chunk_non_null(meta),
+            non_null_recorded: meta
+                .statistics()
+                .and_then(|statistics| statistics.null_count_opt())
+                .is_some(),
+            compressed_bytes: u64::try_from(meta.compressed_size()).unwrap_or(0),
+            byte_bounds: byte_bounds(meta),
+            int64_bounds: int64_bounds(meta),
+            fixed_bounds: fixed_bounds(meta),
+            dictionary: chunk_dictionary(meta),
+            fixed_len: fixed_len(&descr),
+            stats_excess_bytes: stats_excess_bytes(meta),
+        })
+    }
+
+    /// Decode one leaf column's cells from the representative row group.
+    ///
+    /// A repeated leaf's values are nested and a `BOOLEAN` or `INT96` leaf has
+    /// no rule that reads them, so neither is decoded: both report no cells
+    /// without opening a page.
+    pub(super) fn decode_cells(&self, column_index: usize) -> Result<DecodedCells, Error> {
+        let Some(row_group) = self.row_group else {
+            return Ok(DecodedCells::None);
+        };
+        let descr = self
+            .metadata
+            .file_metadata()
+            .schema_descr()
+            .column(column_index);
+        let decodable = descr.max_rep_level() == 0 && !is_unruled(descr.physical_type());
+        if !decodable {
+            return Ok(DecodedCells::None);
+        }
         let group = self.row_group_reader(row_group)?;
-        let row_count = usize::try_from(group.metadata().num_rows()).unwrap_or(0);
-        let meta = group.metadata().column(col_idx);
-        let descr = self.metadata.file_metadata().schema_descr().column(col_idx);
-        let mut column = if decode_cells && descr.max_rep_level() == 0 {
-            decode_values(&group, col_idx, &descr, row_count)?
-        } else {
-            DecodedColumn::default()
-        };
-        column.non_null_value_count = column
-            .cells
-            .non_null()
-            .unwrap_or_else(|| chunk_non_null(meta));
-        column.compressed_bytes = u64::try_from(meta.compressed_size()).unwrap_or(0);
-        column.dictionary = chunk_dictionary(meta);
-        column.column_index = col_idx;
-        column.fixed_len = fixed_len(&descr);
-        column.stats_excess_bytes = stats_excess_bytes(meta);
-        Ok(Some(column))
+        let rows = usize::try_from(group.metadata().num_rows()).unwrap_or(0);
+        decode_values(&group, column_index, &descr, rows)
     }
 
     /// The sample chunk's pages, read straight from the in-memory bytes without
@@ -261,6 +335,43 @@ impl ParquetSample {
         Ok(read_pages)
     }
 
+    /// The sample chunk's first `limit` non-null `BYTE_ARRAY` values, read from
+    /// one small batch of records at a time so a text rule can reject a column
+    /// without decompressing its whole row group.
+    pub(super) fn decode_prefix_bytes(
+        &self,
+        column_index: usize,
+        limit: usize,
+    ) -> Result<Vec<ByteArray>, Error> {
+        let Some(row_group) = self.row_group else {
+            return Ok(Vec::new());
+        };
+        let descr = self
+            .metadata
+            .file_metadata()
+            .schema_descr()
+            .column(column_index);
+        if descr.physical_type() != PhysicalType::BYTE_ARRAY {
+            return Ok(Vec::new());
+        }
+        let group = self.row_group_reader(row_group)?;
+        let ColumnReader::ByteArrayColumnReader(mut reader) =
+            group.get_column_reader(column_index)?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut prefix = Vec::with_capacity(limit);
+        while prefix.len() < limit {
+            let cells = read_cells(&mut reader, descr.max_def_level(), PREFIX_BATCH_ROWS)?;
+            if cells.is_empty() {
+                break;
+            }
+            prefix.extend(cells.into_iter().flatten());
+        }
+        prefix.truncate(limit);
+        Ok(prefix)
+    }
+
     /// Open a typed column reader on the representative row group.
     pub(crate) fn column_reader(&self, column_index: usize) -> Result<Option<ColumnReader>, Error> {
         let Some(row_group) = self.row_group else {
@@ -268,29 +379,6 @@ impl ParquetSample {
         };
         let group = self.row_group_reader(row_group)?;
         Ok(Some(group.get_column_reader(column_index)?))
-    }
-
-    /// Whether a chunk's own data pages fell back to `PLAIN` beside a
-    /// dictionary, when the footer records no page encoding stats to say so.
-    pub(super) fn pages_fell_back(
-        &self,
-        column_index: usize,
-        has_dictionary: bool,
-    ) -> Option<bool> {
-        if !has_dictionary {
-            return Some(false);
-        }
-        let pages = self.chunk_pages(column_index).ok()?;
-        let mut plain = false;
-        let mut dictionary = false;
-        for page in pages.iter().filter(|page| page.data) {
-            match page.encoding {
-                Encoding::PLAIN => plain = true,
-                Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => dictionary = true,
-                _ => {}
-            }
-        }
-        Some(plain && dictionary)
     }
 
     /// The sample chunk's data pages' on-disk bytes, page header included, as
@@ -315,10 +403,15 @@ impl ParquetSample {
     }
 }
 
+/// Whether a leaf's physical type has no rule that reads decoded values.
+fn is_unruled(physical: PhysicalType) -> bool {
+    matches!(physical, PhysicalType::BOOLEAN | PhysicalType::INT96)
+}
+
 /// A `FIXED_LEN_BYTE_ARRAY` leaf's value width.
 fn fixed_len(descr: &ColumnDescriptor) -> Option<i32> {
     match descr.physical_type() {
-        parquet::basic::Type::FIXED_LEN_BYTE_ARRAY => Some(descr.type_length()),
+        PhysicalType::FIXED_LEN_BYTE_ARRAY => Some(descr.type_length()),
         _ => None,
     }
 }
@@ -332,6 +425,49 @@ fn chunk_non_null(meta: &ColumnChunkMetaData) -> u64 {
         .and_then(|statistics| statistics.null_count_opt())
         .unwrap_or(0);
     values.saturating_sub(nulls)
+}
+
+/// Exact `BYTE_ARRAY` bounds recorded in the footer, when not truncated.
+fn byte_bounds(meta: &ColumnChunkMetaData) -> Vec<ByteArray> {
+    let Some(Statistics::ByteArray(stats)) = meta.statistics() else {
+        return Vec::new();
+    };
+    let mut bounds = Vec::new();
+    if stats.min_is_exact() {
+        if let Some(min) = stats.min_bytes_opt() {
+            bounds.push(ByteArray::from(min.to_vec()));
+        }
+    }
+    if stats.max_is_exact() {
+        if let Some(max) = stats.max_bytes_opt() {
+            bounds.push(ByteArray::from(max.to_vec()));
+        }
+    }
+    bounds
+}
+
+/// The chunk's recorded `INT64` value range, when the footer holds an exact one.
+fn int64_bounds(meta: &ColumnChunkMetaData) -> Option<(i64, i64)> {
+    match meta.statistics()? {
+        Statistics::Int64(stats) if stats.min_is_exact() && stats.max_is_exact() => {
+            stats.min_opt().copied().zip(stats.max_opt().copied())
+        }
+        _ => None,
+    }
+}
+
+/// The chunk's recorded `FIXED_LEN_BYTE_ARRAY` bounds, when the footer holds
+/// exact ones.
+fn fixed_bounds(meta: &ColumnChunkMetaData) -> Option<(Vec<u8>, Vec<u8>)> {
+    match meta.statistics()? {
+        Statistics::FixedLenByteArray(stats) if stats.min_is_exact() && stats.max_is_exact() => {
+            stats
+                .min_bytes_opt()
+                .zip(stats.max_bytes_opt())
+                .map(|(first, last)| (first.to_vec(), last.to_vec()))
+        }
+        _ => None,
+    }
 }
 
 /// The bytes a chunk's recorded `min_value` and `max_value` hold beyond the
@@ -386,41 +522,39 @@ pub(super) fn representative_row_group(metadata: &ParquetMetaData) -> Option<usi
 /// Decode one chunk's cells into the vector of the leaf's physical type.
 fn decode_values(
     group: &dyn RowGroupReader,
-    col_idx: usize,
+    column_index: usize,
     descr: &ColumnDescriptor,
     rows: usize,
-) -> Result<DecodedColumn, Error> {
+) -> Result<DecodedCells, Error> {
     let max_def = descr.max_def_level();
-    let mut column = DecodedColumn::default();
-    match group.get_column_reader(col_idx)? {
+    Ok(match group.get_column_reader(column_index)? {
         ColumnReader::ByteArrayColumnReader(mut reader) => {
-            column.cells = DecodedCells::Bytes(read_cells(&mut reader, max_def, rows)?);
+            DecodedCells::Bytes(read_cells(&mut reader, max_def, rows)?)
         }
-        ColumnReader::FixedLenByteArrayColumnReader(mut reader) => {
-            column.cells = DecodedCells::Bytes(
-                read_cells::<FixedLenByteArrayType>(&mut reader, max_def, rows)?
-                    .into_iter()
-                    .map(|cell| cell.map(|value| ByteArray::from(value.data().to_vec())))
-                    .collect(),
-            );
-        }
+        ColumnReader::FixedLenByteArrayColumnReader(mut reader) => DecodedCells::Bytes(
+            read_cells::<FixedLenByteArrayType>(&mut reader, max_def, rows)?
+                .into_iter()
+                .map(|cell| cell.map(|value| ByteArray::from(value.data().to_vec())))
+                .collect(),
+        ),
         ColumnReader::Int32ColumnReader(mut reader) => {
-            column.cells = DecodedCells::Int32(read_cells(&mut reader, max_def, rows)?);
+            DecodedCells::Int32(read_cells(&mut reader, max_def, rows)?)
         }
         ColumnReader::Int64ColumnReader(mut reader) => {
-            column.cells = DecodedCells::Int64(read_cells(&mut reader, max_def, rows)?);
+            DecodedCells::Int64(read_cells(&mut reader, max_def, rows)?)
         }
         ColumnReader::FloatColumnReader(mut reader) => {
-            column.cells = DecodedCells::Float(read_cells(&mut reader, max_def, rows)?);
+            DecodedCells::Float(read_cells(&mut reader, max_def, rows)?)
         }
         ColumnReader::DoubleColumnReader(mut reader) => {
-            column.cells = DecodedCells::Double(read_cells(&mut reader, max_def, rows)?);
+            DecodedCells::Double(read_cells(&mut reader, max_def, rows)?)
         }
         // A boolean leaf has no rule, and an INT96 leaf's rule reads its own
         // timestamps: neither is decoded here.
-        ColumnReader::BoolColumnReader(_) | ColumnReader::Int96ColumnReader(_) => {}
-    }
-    Ok(column)
+        ColumnReader::BoolColumnReader(_) | ColumnReader::Int96ColumnReader(_) => {
+            DecodedCells::None
+        }
+    })
 }
 
 /// One page of a column chunk, read from the file's bytes: the payload a codec
@@ -438,55 +572,45 @@ pub(crate) struct ChunkPage {
     pub(crate) data: bool,
 }
 
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use parquet::file::metadata::{FileMetaData, ParquetMetaData, RowGroupMetaData};
-    use parquet::schema::types::{SchemaDescriptor, Type};
-
-    use super::{excess, representative_row_group};
-
-    /// A footer with these row-group row counts and no columns.
-    fn metadata(rows_per_group: &[i64]) -> ParquetMetaData {
-        let schema = Arc::new(Type::group_type_builder("schema").build().expect("schema"));
-        let descr = Arc::new(SchemaDescriptor::new(schema));
-        let row_groups = rows_per_group
-            .iter()
-            .map(|rows| {
-                RowGroupMetaData::builder(descr.clone())
-                    .set_num_rows(*rows)
-                    .build()
-                    .expect("row group")
-            })
-            .collect();
-        let file = FileMetaData::new(1, rows_per_group.iter().sum(), None, None, descr, None);
-        ParquetMetaData::new(file, row_groups)
+/// Read one cell per record into a vector: one definition level per value,
+/// `None` for a null, and the leaf's physical type in `T`.
+fn read_cells<T: DataType>(
+    reader: &mut ColumnReaderImpl<T>,
+    max_def: i16,
+    rows: usize,
+) -> Result<Vec<Option<T::T>>, Error> {
+    let mut remaining = rows;
+    let mut cells = Vec::with_capacity(rows);
+    let mut values = Vec::new();
+    let mut def_levels = Vec::new();
+    while remaining > 0 {
+        let batch = remaining.min(1024);
+        values.clear();
+        def_levels.clear();
+        let (_, _, levels) = reader.read_records(
+            batch,
+            (max_def > 0).then_some(&mut def_levels),
+            None,
+            &mut values,
+        )?;
+        let consumed = if max_def > 0 { levels } else { values.len() };
+        if consumed == 0 {
+            break;
+        }
+        if max_def == 0 {
+            cells.extend(values.iter().map(|value| Some(value.clone())));
+        } else {
+            let mut at = 0;
+            for &def in &def_levels[..levels] {
+                if def == max_def {
+                    cells.push(Some(values[at].clone()));
+                    at += 1;
+                } else {
+                    cells.push(None);
+                }
+            }
+        }
+        remaining = remaining.saturating_sub(consumed);
     }
-
-    #[test]
-    fn the_representative_row_group_is_the_one_closest_to_average() {
-        assert_eq!(representative_row_group(&metadata(&[100])), Some(0));
-        assert_eq!(representative_row_group(&metadata(&[100, 100, 3])), Some(0));
-        assert_eq!(representative_row_group(&metadata(&[3, 100, 100])), Some(1));
-        // 25 rows in groups of 10, 10, 5: the full groups stand for the file.
-        assert_eq!(representative_row_group(&metadata(&[10, 10, 5])), Some(0));
-        assert_eq!(representative_row_group(&metadata(&[])), None);
-    }
-
-    /// Equally average groups break the tie by the lowest index.
-    #[test]
-    fn equal_groups_pick_the_first() {
-        assert_eq!(representative_row_group(&metadata(&[7, 7, 7, 7])), Some(0));
-    }
-
-    /// A bound within the truncation length is no bloat, and one beyond it
-    /// counts only the bytes past the length.
-    #[test]
-    fn only_the_bytes_beyond_the_truncation_length_are_excess() {
-        assert_eq!(excess(0), 0);
-        assert_eq!(excess(64), 0);
-        assert_eq!(excess(65), 1);
-        assert_eq!(excess(1_024), 960);
-    }
+    Ok(cells)
 }

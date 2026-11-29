@@ -8,6 +8,7 @@ This document contains the help content for the `pqbench` command-line program.
 * [`pqbench lz`↴](#pqbench-lz)
 * [`pqbench compression`↴](#pqbench-compression)
 * [`pqbench bytemass`↴](#pqbench-bytemass)
+* [`pqbench lint`↴](#pqbench-lint)
 * [`pqbench get`↴](#pqbench-get)
 * [`pqbench get metastore`↴](#pqbench-get-metastore)
 * [`pqbench get catalog`↴](#pqbench-get-catalog)
@@ -15,7 +16,6 @@ This document contains the help content for the `pqbench` command-line program.
 * [`pqbench get table`↴](#pqbench-get-table)
 * [`pqbench get partition-version`↴](#pqbench-get-partition-version)
 * [`pqbench get partition-price`↴](#pqbench-get-partition-price)
-* [`pqbench get suggestion`↴](#pqbench-get-suggestion)
 * [`pqbench format`↴](#pqbench-format)
 * [`pqbench table-file`↴](#pqbench-table-file)
 * [`pqbench download`↴](#pqbench-download)
@@ -27,7 +27,6 @@ This document contains the help content for the `pqbench` command-line program.
 * [`pqbench list partitions`↴](#pqbench-list-partitions)
 * [`pqbench list partition-versions`↴](#pqbench-list-partition-versions)
 * [`pqbench list columns`↴](#pqbench-list-columns)
-* [`pqbench list suggestions`↴](#pqbench-list-suggestions)
 * [`pqbench list partition-suggestions`↴](#pqbench-list-partition-suggestions)
 * [`pqbench sample`↴](#pqbench-sample)
 * [`pqbench sample files`↴](#pqbench-sample-files)
@@ -50,6 +49,7 @@ Commands compose on pipes: each writes a resource the next command reads.
                   a collection of the walk
   sample        → TableFile           keep a rate of them, by size
   bytemass      → Blob + Column        footer byte masses (alias for list columns)
+  lint          → Suggestion           measured rewrite suggestions
   summarize     → PartitionStats       total partition versions (summarize partition-versions)
   skill         → markdown             bundled agent recipes (write / DDL / codec)
   format        → tables / HTML   render a stream (--html for one file's treemap)
@@ -77,7 +77,8 @@ Examples:
   pqbench list tables | pqbench get table
   pqbench lz file.bin -c zstd@3 --samples 10
   pqbench compression data.parquet --per-column
-  pqbench list suggestions data.parquet | pqbench get suggestion data.parquet
+  pqbench lint data.parquet
+  pqbench lint data.parquet --target delta
   pqbench skill parquet-advisor
   pqbench list catalogs | pqbench format
 
@@ -94,7 +95,7 @@ Documents:
   PartitionStats         a catalog's, schema's or table's partition totals (summarize partition-versions)
   Blob                   one file's storage facts (list columns)
   Column                 one file column and its byte mass (list columns)
-  Suggestion             one storage suggestion (list suggestions / list partition-suggestions / get suggestion)
+  Suggestion             one storage suggestion (lint / list partition-suggestions)
   pqbench.skill          name + description (pqbench skill with no args)
 ```
 
@@ -159,6 +160,7 @@ Format skills (read these when the input is Parquet or a table):
 * `lz` — Codec sweep over raw file bytes (lzbench-style)
 * `compression` — Codec sweep over encoded Parquet pages (NONE-compressed input only)
 * `bytemass` — Per-column on-disk bytes from Parquet footers (alias for `list columns`)
+* `lint` — Suggest the storage a Parquet file's values do not need
 * `get` — Read one resource of the walk
 * `format` — Render a stream as tables, or one file's bytemass stream as HTML
 * `table-file` — Name storage paths as table-file records
@@ -309,6 +311,83 @@ See also:
 
 
 
+## `pqbench lint`
+
+Lint one local Parquet file: detect every rewrite its footer and one
+representative row group make plausible, measure each against a controlled
+rewrite, and write one Suggestion line per winning change with the bytes it
+saves.
+
+```console no-run
+  pqbench lint PATH
+```
+
+The sample is the file's one representative whole row group, the group whose
+row count is closest to the file's average, so no arbitrary byte or row cap
+stands in for the file. The first rule that detects a column and verifies a
+saving claims it, so a column's bytes are priced once; `stats-truncated` reads
+only the footer and may price a column another rule claimed.
+
+--target names the engine that will rewrite the file: spark, delta, iceberg,
+pyarrow, parquet-rs, or duckdb. Without it, the footer's `created_by` writer
+decides. A per-column knob becomes one suggestion per column; a file- or
+table-wide knob (Delta's `delta.parquet.compression.codec`, for one) rolls the
+file's verified columns into a single suggestion with no `column`. A target
+with no setting for a rule skips it before a page is read.
+
+--blob makes the emitted suggestions name a remote object (a
+`blobs/{service}/{locator}` name) instead of the local path, so a downloaded
+copy keeps its original identity. No storage is read.
+
+Three rules read no file: `pqbench list partition-suggestions` decides
+`tombstones`, `small-files`, and `delete-files` from `list partitions` totals.
+
+The stream is NDJSON; `pqbench format` renders it as one table.
+
+**Usage:** `pqbench lint [OPTIONS] <PATH>`
+
+```console no-run
+Examples:
+  pqbench lint data.parquet
+  pqbench lint data.parquet | pqbench format
+  pqbench lint data.parquet --target delta
+  pqbench lint copy.parquet --blob blobs/s3/bucket%2Fdata.parquet
+  cat table.ndjson | pqbench list partitions | pqbench list partition-suggestions
+
+See also:
+  pqbench bytemass --help       per-column bytes from the footer
+  pqbench compression --help    codec sweep over encoded pages
+  pqbench format --help         render the suggestion stream as a table
+  pqbench --help                auth, documents, format skills
+  docs/reference/cli.md
+```
+
+###### **Arguments:**
+
+* `<PATH>` — Local Parquet file to lint
+
+###### **Options:**
+
+* `--target <TARGET>` — Configuration surface to emit settings for [default: inferred from footer writer]
+
+  Possible values:
+  - `spark`:
+    Apache Spark (parquet-mr)
+  - `delta`:
+    Delta Lake (Photon or Spark)
+  - `iceberg`:
+    Apache Iceberg
+  - `pyarrow`:
+    Arrow C++ (pyarrow)
+  - `parquet-rs`:
+    Arrow Rust (parquet-rs)
+  - `duckdb`:
+    DuckDB
+
+* `--blob <BLOB>` — Blob name the emitted suggestions carry instead of the local path
+
+
+
 ## `pqbench get`
 
 Read one resource of the walk, by type:
@@ -325,14 +404,11 @@ Read one resource of the walk, by type:
              of its oldest, sample and newest files, and its bytes and removed
              bytes at each class's S3 list price (us-east-1), from a Partition
              record (from `list partitions`; no endpoint)
-  suggestion one potential suggestion measured against its control on PATH,
-             from a Suggestion ref (a local file, no endpoint)
 ```
 
 The endpoint, bearer, and dialect come from PQB_ENDPOINT / PQB_TOKEN /
-PQB_TABLE_FORMAT; the catalog resources need an endpoint, while `get
-suggestion` measures a local file and `get partition-price` HEADs the files a
-Partition record names. `get` reads the matching resource records
+PQB_TABLE_FORMAT; the catalog resources need an endpoint, while
+`get partition-price` HEADs the files a Partition record names. `get` reads the matching resource records
 on standard input — one per line — so it enriches a listing: `pqbench list
 catalogs | pqbench get catalog`. A JSON record names the resource: `echo
 '"dbx_samples.nyctaxi"' | pqbench get schema`.
@@ -364,7 +440,6 @@ Examples:
   pqbench list schemas | pqbench get schema
   pqbench list tables | pqbench get table
   cat table.ndjson | pqbench list partitions | pqbench get partition-price
-  pqbench list suggestions data.parquet | pqbench get suggestion data.parquet
 
 See also:
   pqbench list --help      the walk's collections
@@ -381,7 +456,6 @@ See also:
 * `table` — Read one table's record (`CATALOG.SCHEMA.TABLE`)
 * `partition-version` — Read one version's stored results (`name`, or a partition for its newest live version)
 * `partition-price` — Read each partition's storage classes and cost (Partition records on stdin)
-* `suggestion` — Verify potential suggestions against one local Parquet file (Suggestion refs on stdin)
 
 
 
@@ -476,19 +550,6 @@ an S3 object has no class, and a partition with none has no cost.
 
 
 
-## `pqbench get suggestion`
-
-Verify potential suggestions against one local Parquet file (Suggestion refs on stdin)
-
-**Usage:** `pqbench get suggestion <PATH>`
-
-
-###### **Arguments:**
-
-* `<PATH>` — local Parquet file to verify against
-
-
-
 ## `pqbench format`
 
 Read NDJSON on standard input. Tables are the default, one table per record
@@ -536,20 +597,19 @@ Name storage paths as table-file records
 
 Read one TableFile record on standard input (`list files` names them) and copy
 its blob to --output, in pieces, so a large file costs bounded memory and the
-blob is read once. `bytemass` reads such a copy with --local, and `list
-suggestions` takes --blob so its records name the remote object rather than the
-copy.
+blob is read once. `bytemass` reads such a copy with --local, and `lint` takes
+--blob so its suggestions name the remote object rather than the copy.
 
 **Usage:** `pqbench download --output <PATH>`
 
 ```console no-run
 Examples:
   pqbench table-file data.parquet | pqbench download --output copy.parquet
-  pqbench list suggestions copy.parquet --blob blobs/s3/bucket%2Fdata.parquet | pqbench get suggestion copy.parquet
+  pqbench lint copy.parquet --blob blobs/s3/bucket%2Fdata.parquet
 
 See also:
   pqbench table-file --help        name a path as a table-file record
-  pqbench list suggestions --help  name the remote blob with --blob
+  pqbench lint --help              name the remote blob with --blob
 ```
 
 ###### **Options:**
@@ -575,8 +635,6 @@ List a collection of the walk, by name:
               removed bytes, etag, and the oldest, newest and sample file
   columns     a file's columns and their byte masses (TableFile refs on
               standard input), one Column line each
-  suggestions the storage one local Parquet file's values may not need (PATH),
-              one Suggestion line each; `get suggestion PATH` measures them
   partition-suggestions
               the storage suggestions a partition's metadata alone supports
               (Partition records on standard input), one Suggestion line each
@@ -644,7 +702,7 @@ Examples:
   echo '"dbx_samples.nyctaxi"' | pqbench list tables
   cat docker/e2e-lakehouse/table.ndjson | pqbench list files | pqbench list columns
   cat docker/e2e-lakehouse/table.ndjson | pqbench list files --last 1d | pqbench list columns
-  pqbench list suggestions data.parquet | pqbench get suggestion data.parquet | pqbench format
+  pqbench lint data.parquet | pqbench format
   cat table.ndjson | pqbench list partitions | pqbench list partition-suggestions
   pqbench list partition-versions | pqbench summarize partition-versions
 
@@ -664,7 +722,6 @@ See also:
 * `partitions` — List a table's partitions (Table refs on stdin)
 * `partition-versions` — List the driver's partition versions (`PARENT`, or all)
 * `columns` — List a file's columns and their byte masses (Table-file refs on stdin)
-* `suggestions` — List potential storage suggestions for one local Parquet file
 * `partition-suggestions` — List storage suggestions from each partition's metadata (Partition records on stdin)
 
 
@@ -764,23 +821,6 @@ List a file's columns and their byte masses (Table-file refs on stdin)
 
   Default value: `128`
 * `--local <PATH>` — read each footer from this file instead of the blob, keeping the record's name
-
-
-
-## `pqbench list suggestions`
-
-List potential storage suggestions for one local Parquet file
-
-**Usage:** `pqbench list suggestions [OPTIONS] <PATH>`
-
-
-###### **Arguments:**
-
-* `<PATH>` — local Parquet file to lint
-
-###### **Options:**
-
-* `--blob <BLOB>` — blob name the emitted suggestions carry instead of the local path
 
 
 

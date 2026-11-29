@@ -33,40 +33,40 @@ fn bytemass() {
 
 #[rustfmt::skip]
 #[test]
-fn list_suggestions() {
-    // list_suggestions, from line 196
-    support::run("pqb list suggestions crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet | pqb fmt", 197, Some(&["COLUMN            RULE        VERIFIED  SAVINGS  REMEDY                                                                               MESSAGE", "----------------  ----------  --------  -------  -----------------------------------------------------------------------------------  ------------------------------", "url_encoded       codec-zstd  -                  compression={'url_encoded': 'zstd'}, compression_level={'url_encoded': 3}            uncompressed at 302.37 B/value", "text              codec-zstd  -                  compression={'text': 'zstd'}, compression_level={'text': 3}                          uncompressed at 247.86 B/value", "username_encoded  codec-zstd  -                  compression={'username_encoded': 'zstd'}, compression_level={'username_encoded': 3}  uncompressed at 148.73 B/value"]));
+fn lint() {
+    // lint, from line 196
+    support::run("pqb lint crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet | pqb fmt", 197, Some(&["COLUMN            RULE     SAVINGS  REMEDY                                                                               MESSAGE", "----------------  -----  ---------  -----------------------------------------------------------------------------------  ------------------------------------------------------------------", "text              codec  431.7 KiB  compression={'text': 'zstd'}, compression_level={'text': 3}                          uncompressed at 247.86 B/value; 59%-65% smaller at zstd levels 1-3", "url_encoded       codec  295.9 KiB  compression={'url_encoded': 'zstd'}, compression_level={'url_encoded': 3}            uncompressed at 302.37 B/value; 33% smaller at zstd levels 1-3", "username_encoded  codec  169.5 KiB  compression={'username_encoded': 'zstd'}, compression_level={'username_encoded': 3}  uncompressed at 148.73 B/value; 39% smaller at zstd levels 1-3"]));
 }
 
 #[cfg(feature = "delta")]
 #[rustfmt::skip]
 #[test]
 fn list_files() {
-    // list_files, from line 263
-    support::run("cat docker/e2e-lakehouse/table.ndjson | pqb ls files | pqb fmt", 264, Some(&["path                                                                 size_bytes", "-------------------------------------------------------------------  ----------", "part-00000-5eef9a52-f717-4d78-8e62-d7a2a05c707b-c000.snappy.parquet         796"]));
+    // list_files, from line 274
+    support::run("cat docker/e2e-lakehouse/table.ndjson | pqb ls files | pqb fmt", 275, Some(&["path                                                                 size_bytes", "-------------------------------------------------------------------  ----------", "part-00000-5eef9a52-f717-4d78-8e62-d7a2a05c707b-c000.snappy.parquet         796"]));
 }
 
 #[cfg(feature = "delta")]
 #[rustfmt::skip]
 #[test]
 fn list_files_2() {
-    // list_files_2, from line 281
-    support::run("cat docker/e2e-lakehouse/table.ndjson | pqb ls files | pqb bytemass | pqb fmt", 282, Some(&["column  type        codec   encoding  bytes  dict bytes  bytes/row  values", "------  ----------  ------  --------  -----  ----------  ---------  ------", "id      INT64       SNAPPY  dict         66          37      22.00       3", "label   BYTE_ARRAY  SNAPPY  dict         72          43      24.00       3"]));
+    // list_files_2, from line 292
+    support::run("cat docker/e2e-lakehouse/table.ndjson | pqb ls files | pqb bytemass | pqb fmt", 293, Some(&["column  type        codec   encoding  bytes  dict bytes  bytes/row  values", "------  ----------  ------  --------  -----  ----------  ---------  ------", "id      INT64       SNAPPY  dict         66          37      22.00       3", "label   BYTE_ARRAY  SNAPPY  dict         72          43      24.00       3"]));
 }
 
 #[cfg(feature = "delta")]
 #[rustfmt::skip]
 #[test]
 fn format_html() {
-    // format_html, from line 302
-    support::run("pqb table-file data/samples/delta_byte_array.parquet | pqb bytemass | pqb format --html > /tmp/report.html", 303, None);
-    support::run("cat docker/e2e-lakehouse/table.ndjson | pqb ls files | pqb bytemass | pqb format --html > /tmp/report.html", 304, None);
+    // format_html, from line 313
+    support::run("pqb table-file data/samples/delta_byte_array.parquet | pqb bytemass | pqb format --html > /tmp/report.html", 314, None);
+    support::run("cat docker/e2e-lakehouse/table.ndjson | pqb ls files | pqb bytemass | pqb format --html > /tmp/report.html", 315, None);
 }
 
 #[cfg(feature = "delta")]
 #[rustfmt::skip]
 #[test]
 fn python() {
-    // python, from line 371
-    support::run("pqbench list files < docker/e2e-lakehouse/table.ndjson | zstd -3 > /tmp/files.jsonl.zst", 372, None);
+    // python, from line 382
+    support::run("pqbench list files < docker/e2e-lakehouse/table.ndjson | zstd -3 > /tmp/files.jsonl.zst", 383, None);
 }

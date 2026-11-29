@@ -9,12 +9,10 @@
 
 use parquet::file::properties::WriterVersion;
 
-use crate::v1;
-
-use super::control::{self, Arm, Measurement};
+use super::control::{self, Arm, Choice, Measurement};
 use super::decode::ChunkPage;
 use super::price::Settings;
-use super::{remedy_table, ColumnSample, Error, Finding, RemedyAdvice};
+use super::{ColumnSample, Detail, Error, Finding, Scope, Target, Verified};
 
 /// The rule id a suggestion carries.
 pub const PAGE_SIZE_RULE: &str = "page-size";
@@ -34,9 +32,6 @@ const MIN_DATA_PAGES: usize = 4;
 /// rows in parquet-rs), not a byte-size limit: a larger page size would change
 /// nothing, so the rule must not claim it.
 const ROW_LIMITED_ROWS_PER_PAGE: usize = 16_000;
-
-/// The remedy: raise the writer's page size to the standard 1 MiB.
-const REMEDY: RemedyAdvice = RemedyAdvice::new("write larger data pages", "delta");
 
 /// What a chunk's data pages say about its writer's page-size limit.
 struct PageSizes {
@@ -58,9 +53,34 @@ pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
             sizes.largest_payload_bytes,
             sample.text_bpv
         ),
-        remedies: remedies(sample.leaf),
-        advice: REMEDY,
         measure,
+        detail: Detail::Plain,
+    })
+}
+
+/// parquet-rs sizes one column's pages; every other target sets the size for
+/// the whole file. DuckDB sizes pages itself, so it has no knob.
+pub(super) fn scope(target: Target, _choice: Choice) -> Option<Scope> {
+    match target {
+        Target::ParquetRs => Some(Scope::Column),
+        Target::Spark | Target::Delta | Target::Pyarrow | Target::Iceberg => Some(Scope::File),
+        Target::Duckdb => None,
+    }
+}
+
+/// The target's page-size setting, when it has one.
+pub(super) fn setting(target: Target, entries: &[&Verified<'_>]) -> Option<String> {
+    let leaf = entries.first()?.leaf;
+    Some(match target {
+        Target::Spark | Target::Delta => {
+            format!("spark.hadoop.parquet.page.size={CANDIDATE_PAGE_BYTES}")
+        }
+        Target::Pyarrow => format!("data_pagesize={CANDIDATE_PAGE_BYTES}"),
+        Target::Iceberg => format!("write.parquet.page-size-bytes={CANDIDATE_PAGE_BYTES}"),
+        Target::ParquetRs => {
+            format!("set_column_data_page_size_limit({leaf:?}, {CANDIDATE_PAGE_BYTES})")
+        }
+        Target::Duckdb => return None,
     })
 }
 
@@ -106,7 +126,7 @@ fn page_sizes(sample: &ColumnSample<'_>) -> Result<Option<PageSizes>, Error> {
         return Ok(None);
     }
     let rows_per_page =
-        usize::try_from(sample.coverage.row_count).unwrap_or(usize::MAX) / data.len();
+        usize::try_from(sample.coverage().row_count).unwrap_or(usize::MAX) / data.len();
     if rows_per_page >= ROW_LIMITED_ROWS_PER_PAGE {
         return Ok(None);
     }
@@ -125,34 +145,4 @@ fn page_sizes(sample: &ColumnSample<'_>) -> Result<Option<PageSizes>, Error> {
         average_payload_bytes,
         largest_payload_bytes,
     }))
-}
-
-/// The setting that writes larger data pages, one per engine.
-fn remedies(leaf: &str) -> Vec<v1::Remedy> {
-    remedy_table([
-        (
-            "spark",
-            format!("spark.hadoop.parquet.page.size={CANDIDATE_PAGE_BYTES}"),
-        ),
-        ("pyarrow", format!("data_page_size={CANDIDATE_PAGE_BYTES}")),
-        (
-            "parquet-rs",
-            format!("set_data_page_size_limit({CANDIDATE_PAGE_BYTES})"),
-        ),
-        (
-            "delta",
-            format!("spark.hadoop.parquet.page.size={CANDIDATE_PAGE_BYTES}"),
-        ),
-        (
-            "iceberg",
-            format!("write.parquet.page-size-bytes={CANDIDATE_PAGE_BYTES}"),
-        ),
-        (
-            "duckdb",
-            format!(
-                "no data-page-size knob for {leaf}: DuckDB sizes pages itself; raise \
-                 row_group_size to write larger groups"
-            ),
-        ),
-    ])
 }

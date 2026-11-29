@@ -1,5 +1,5 @@
-//! Blackbox tests for the column rules `list suggestions` detects and
-//! `get suggestion` measures.
+//! Blackbox tests for `pqbench lint`: the unified detect-and-measure pass, its
+//! target-specific settings, and the human table `format` renders.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -47,22 +47,54 @@ fn temporary(name: &str) -> PathBuf {
     directory
 }
 
-/// Write a one-column `id` text file with these writer settings.
-fn write_values(path: &Path, values: &[String], dictionary: bool, row_group_size: usize) {
-    let rows: Vec<Vec<Value>> = values
+fn bytes_column(name: &str) -> TypedColumn {
+    TypedColumn {
+        name: name.into(),
+        kind: Kind::Bytes,
+    }
+}
+
+fn rows(values: &[String]) -> Vec<Vec<Value>> {
+    values
         .iter()
         .map(|value| vec![Value::Bytes(value.as_bytes().to_vec())])
-        .collect();
-    let column = TypedColumn {
-        name: "id".into(),
-        kind: Kind::Bytes,
-    };
+        .collect()
+}
+
+/// Write a one-column `id` text file with these writer settings.
+fn write_values(path: &Path, values: &[String], dictionary: bool, row_group_size: usize) {
     let options = WriteOptions {
         dictionary,
         row_group_size,
         ..WriteOptions::default()
     };
-    std::fs::write(path, write_parquet(&[column], &rows, &options)).expect("write fixture file");
+    std::fs::write(
+        path,
+        write_parquet(&[bytes_column("id")], &rows(values), &options),
+    )
+    .expect("write fixture file");
+}
+
+/// Write a file whose two columns each earn a different rule: `id` is UUID
+/// text and `device` is a dictionary on nearly-unique strings.
+fn write_two_rule_file(path: &Path) {
+    let ids: Vec<Value> = (0..50_000)
+        .map(|index| Value::Bytes(uuid(index).into_bytes()))
+        .collect();
+    let devices: Vec<Value> = (0..50_000)
+        .map(|index| Value::Bytes(hex32(index).into_bytes()))
+        .collect();
+    let rows: Vec<Vec<Value>> = ids
+        .into_iter()
+        .zip(devices)
+        .map(|(id, device)| vec![id, device])
+        .collect();
+    let options = WriteOptions {
+        row_group_size: 5_000,
+        ..WriteOptions::default()
+    };
+    let columns = [bytes_column("id"), bytes_column("device")];
+    std::fs::write(path, write_parquet(&columns, &rows, &options)).expect("write fixture file");
 }
 
 /// Run a command with an NDJSON standard input, failing the test when it
@@ -100,12 +132,11 @@ fn run(args: &[&str], input: &str) -> Vec<Json> {
         .collect()
 }
 
-/// List a file's potential suggestions.
-fn suggestions(path: &Path) -> Vec<Json> {
-    run(
-        &["list", "suggestions", path.to_str().expect("utf-8 path")],
-        "",
-    )
+/// Lint a file and return its suggestions.
+fn lint(path: &Path, extra: &[&str]) -> Vec<Json> {
+    let mut args = vec!["lint", path.to_str().expect("utf-8 path")];
+    args.extend_from_slice(extra);
+    run(&args, "")
 }
 
 /// Run a command and return its standard output as text, for the human table.
@@ -113,56 +144,42 @@ fn run_text(args: &[&str], input: &str) -> String {
     String::from_utf8_lossy(&pqbench(args, input).stdout).into_owned()
 }
 
-/// Verify candidates against `path`, as `list suggestions | get suggestion` does.
-fn verified(path: &Path, records: &[Json]) -> Vec<Json> {
-    let input: Vec<String> = records.iter().map(ToString::to_string).collect();
-    run(
-        &["get", "suggestion", path.to_str().expect("utf-8 path")],
-        &input.join("\n"),
-    )
-}
-
 #[test]
-fn a_local_path_lints_verifies_and_formats_as_a_pipe() {
+fn a_local_path_lints_and_formats_as_a_clean_table() {
     let directory = temporary("path");
     let path = directory.join("data.parquet");
     let values: Vec<String> = (0..20_000).map(uuid).collect();
     write_values(&path, &values, false, 0);
 
     let text = path.to_str().expect("utf-8 path");
-    let records = run(&["list", "suggestions", text], "");
-    assert_eq!(records.len(), 1, "{records:?}");
-    assert_eq!(records[0]["rule"], "uuid-text", "{records:?}");
-    // The path is the minimal table-file record a `table-file` stage names.
+    let records = lint(&path, &[]);
+    assert!(!records.is_empty(), "{records:?}");
+    let finding = &records[0];
+    assert_eq!(finding["rule"], "uuid-text", "{records:?}");
     assert_eq!(
-        records[0]["name"],
+        finding["name"],
         format!(
             "{}/columns/id/suggestions/uuid-text",
             pqbench::v1::name::blob_name(text)
         ),
         "{records:?}"
     );
-    assert_eq!(
-        records[0]["size_bytes"],
-        std::fs::metadata(&path).unwrap().len()
-    );
-    let remedies = records[0]["remedies"].as_array().expect("remedies");
-    assert!(!remedies.is_empty(), "{records:?}");
-    assert!(
-        remedies
-            .iter()
-            .any(|remedy| remedy["engine"] == "pyarrow" && remedy["setting"].is_string()),
-        "{records:?}"
-    );
+    assert!(finding["savings_bytes"].as_u64().unwrap() >= 64 * 1024);
+    assert!(finding.get("verified").is_none(), "{finding}");
 
-    // The candidate verifies against the same file, and the verified record
-    // formats as one table row.
-    let verified = verified(&path, &records);
-    assert_eq!(verified[0]["verified"], true, "{verified:?}");
-    let input: Vec<String> = verified.iter().map(ToString::to_string).collect();
+    // The measured stream is a single five-column table, with no verdict
+    // column left over from the old two-command split.
+    let input: Vec<String> = records.iter().map(ToString::to_string).collect();
     let table = run_text(&["format"], &input.join("\n"));
     assert!(table.contains("uuid-text"), "{table}");
-    assert!(table.contains("yes"), "{table}");
+    assert!(
+        table.contains("64.0 KiB") || table.contains("KiB"),
+        "{table}"
+    );
+    for header in ["COLUMN", "RULE", "SAVINGS", "REMEDY", "MESSAGE"] {
+        assert!(table.contains(header), "{header} header: {table}");
+    }
+    assert!(!table.contains("VERIFIED"), "{table}");
 
     let _ = std::fs::remove_dir_all(directory);
 }
@@ -173,7 +190,7 @@ fn a_missing_path_is_reported_and_fails_the_run() {
     let missing = directory.join("absent.parquet");
 
     let output = Command::new(env!("CARGO_BIN_EXE_pqbench"))
-        .args(["list", "suggestions"])
+        .args(["lint"])
         .arg(&missing)
         .stdin(Stdio::null())
         .output()
@@ -186,136 +203,155 @@ fn a_missing_path_is_reported_and_fails_the_run() {
 }
 
 #[test]
-fn unique_uuid_text_is_a_candidate_then_verified() {
-    let directory = temporary("unique");
+fn two_rules_are_detected_and_measured_in_one_pass() {
+    let directory = temporary("one-pass");
     let path = directory.join("data.parquet");
-    let values: Vec<String> = (0..20_000).map(uuid).collect();
-    write_values(&path, &values, false, 0);
+    write_two_rule_file(&path);
 
-    let records = suggestions(&path);
-    assert_eq!(records.len(), 1, "{records:?}");
-    let finding = &records[0];
-    assert_eq!(finding["column"], "id");
-    assert_eq!(finding["rule"], "uuid-text");
-    assert!(finding.get("verified").is_none(), "{finding}");
-    assert!(finding.get("savings_bytes").is_none(), "{finding}");
-    assert!(finding["size_bytes"].is_u64(), "{finding}");
+    let records = lint(&path, &[]);
+    let rule = |id: &str| -> &Json {
+        records
+            .iter()
+            .find(|record| record["rule"] == id)
+            .unwrap_or_else(|| panic!("{id} in {records:?}"))
+    };
+    let uuid = rule("uuid-text");
+    assert_eq!(uuid["column"], "id", "{uuid}");
     assert!(
-        finding["writer"]
-            .as_str()
-            .unwrap()
-            .starts_with("parquet-rs"),
-        "{finding}"
+        uuid["savings_bytes"].as_u64().unwrap() >= 64 * 1024,
+        "{uuid}"
     );
-    assert!(finding["message"].as_str().unwrap().contains("B/value"));
-
-    let measured = verified(&path, &records);
-    assert_eq!(measured.len(), 1, "{measured:?}");
-    assert_eq!(measured[0]["verified"], true, "{measured:?}");
-    assert!(measured[0]["savings_bytes"].as_u64().unwrap() >= 64 * 1024);
+    let dictionary = rule("dictionary-unique");
+    assert_eq!(dictionary["column"], "device", "{dictionary}");
     assert!(
-        measured[0]["message"]
+        dictionary["savings_bytes"].as_u64().unwrap() >= 64 * 1024,
+        "{dictionary}"
+    );
+    assert!(
+        dictionary["remedy"]
             .as_str()
             .unwrap()
-            .contains("smaller at zstd"),
-        "{measured:?}"
+            .contains("dictionary"),
+        "{dictionary}"
     );
 
     let _ = std::fs::remove_dir_all(directory);
 }
 
 #[test]
-fn dictionary_on_unique_strings_is_verified() {
-    let directory = temporary("dictionary-unique");
+fn repeated_data_that_the_rules_do_not_pay_for_emits_nothing() {
+    let directory = temporary("clean");
     let path = directory.join("data.parquet");
-    let values: Vec<String> = (0..50_000).map(hex32).collect();
+    let values: Vec<String> = (0..20_000).map(|value| hex32(value % 100)).collect();
     write_values(&path, &values, true, 5_000);
 
-    let records = suggestions(&path);
-    assert_eq!(records.len(), 1, "{records:?}");
-    let finding = &records[0];
-    assert_eq!(finding["rule"], "dictionary-unique");
-    assert!(finding.get("savings_bytes").is_none(), "{finding}");
-    assert!(
-        finding["remedy"]
-            .as_str()
-            .unwrap()
-            .contains("set_column_dictionary_enabled"),
-        "{finding}"
-    );
-
-    let measured = verified(&path, &records);
-    assert_eq!(measured[0]["verified"], true, "{measured:?}");
-    // Preserving the 10 row groups of 5,000 rows keeps each group's dictionary
-    // active in the control, showing the real >64 KiB saving from disabling it.
-    assert!(
-        measured[0]["savings_bytes"].as_u64().unwrap() >= 64 * 1024,
-        "{measured:?}"
-    );
-    assert!(
-        measured[0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("smaller at zstd"),
-        "{measured:?}"
-    );
+    assert_eq!(lint(&path, &[]), Vec::<Json>::new());
 
     let _ = std::fs::remove_dir_all(directory);
 }
 
 #[test]
-fn a_stale_candidate_is_rejected_not_dropped() {
-    let directory = temporary("stale");
+fn a_target_decides_whether_a_codec_win_is_per_column_or_file_wide() {
+    let directory = temporary("targets");
     let path = directory.join("data.parquet");
-    let unique: Vec<String> = (0..40_000).map(hex32).collect();
-    write_values(&path, &unique, true, 4_000);
+    let values: Vec<String> = (0..20_000).map(|index| hex32(index).repeat(2)).collect();
+    let rows: Vec<Vec<Value>> = values
+        .iter()
+        .map(|value| {
+            let cell = Value::Bytes(value.as_bytes().to_vec());
+            vec![Value::Bytes(value.as_bytes().to_vec()), cell]
+        })
+        .collect();
+    let options = WriteOptions {
+        compression: "snappy".into(),
+        dictionary: false,
+        ..WriteOptions::default()
+    };
+    std::fs::write(
+        &path,
+        write_parquet(&[bytes_column("a"), bytes_column("b")], &rows, &options),
+    )
+    .expect("write fixture file");
 
-    let records = suggestions(&path);
-    assert_eq!(records.len(), 1, "{records:?}");
+    let without_flag = lint(&path, &[]);
+    let per_column: Vec<&Json> = without_flag
+        .iter()
+        .filter(|record| record["rule"] == "codec")
+        .collect();
+    assert_eq!(per_column.len(), 2, "{without_flag:?}");
+    assert_eq!(per_column[0]["column"], "a", "{without_flag:?}");
+    assert_eq!(per_column[1]["column"], "b", "{without_flag:?}");
 
-    let repeated: Vec<String> = (0..20_000).map(|value| hex32(value % 100)).collect();
-    write_values(&path, &repeated, true, 4_000);
+    let pyarrow = lint(&path, &["--target", "pyarrow"]);
+    let columns: Vec<&str> = pyarrow
+        .iter()
+        .filter(|record| record["rule"] == "codec")
+        .map(|record| record["column"].as_str().unwrap())
+        .collect();
+    assert_eq!(columns, ["a", "b"], "{pyarrow:?}");
 
-    let measured = verified(&path, &records);
-    assert_eq!(measured.len(), 1, "{measured:?}");
-    assert_eq!(measured[0]["verified"], false, "{measured:?}");
-    assert!(measured[0].get("savings_bytes").is_none(), "{measured:?}");
+    let delta = lint(&path, &["--target", "delta"]);
+    let codec: Vec<&Json> = delta
+        .iter()
+        .filter(|record| record["rule"] == "codec")
+        .collect();
+    assert_eq!(codec.len(), 1, "{delta:?}");
+    let file_wide = codec[0];
     assert!(
-        measured[0]["message"]
+        file_wide.get("column").is_none_or(|column| column == ""),
+        "{file_wide}"
+    );
+    assert!(
+        file_wide["name"]
             .as_str()
             .unwrap()
-            .contains("no longer detects"),
-        "{measured:?}"
+            .ends_with("/suggestions/codec"),
+        "{file_wide}"
     );
+    assert!(
+        file_wide["remedy"]
+            .as_str()
+            .unwrap()
+            .contains("delta.parquet.compression.codec"),
+        "{file_wide}"
+    );
+    let summed: u64 = pyarrow
+        .iter()
+        .filter(|record| record["rule"] == "codec")
+        .map(|record| record["savings_bytes"].as_u64().unwrap())
+        .sum();
+    assert_eq!(
+        file_wide["savings_bytes"].as_u64().unwrap(),
+        summed,
+        "{file_wide}"
+    );
+
+    // Delta has no per-column dictionary setting, so that rule is skipped.
+    let unique = directory.join("unique.parquet");
+    let devices: Vec<String> = (0..50_000).map(hex32).collect();
+    write_values(&unique, &devices, true, 5_000);
+    assert_eq!(lint(&unique, &["--target", "delta"]), Vec::<Json>::new());
 
     let _ = std::fs::remove_dir_all(directory);
 }
 
-/// The sample is one representative whole row group: a short trailing group is
-/// never the one that stands for the file, and `get suggestion` re-reads it.
 #[test]
 fn a_sample_is_one_representative_row_group() {
     let directory = temporary("row-groups");
     let path = directory.join("data.parquet");
-    // 25 rows in groups of 10, 10, and a 5-row tail: the full groups are
-    // closest to the average, so the first one is the sample.
+    // 25 rows in groups of 10, 10, and a 5-row tail: a full group is closest
+    // to the average, so the first one is the sample.
     let values: Vec<String> = (0..25).map(uuid).collect();
     write_values(&path, &values, false, 10);
 
-    let records = suggestions(&path);
+    let records = lint(&path, &[]);
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(records[0]["sample_row_count"], 10, "{records:?}");
     assert_eq!(records[0]["sample_row_group_count"], 1, "{records:?}");
 
-    let measured = verified(&path, &records);
-    assert_eq!(measured[0]["sample_row_count"], 10, "{measured:?}");
-    assert_eq!(measured[0]["sample_row_group_count"], 1, "{measured:?}");
-
     let _ = std::fs::remove_dir_all(directory);
 }
 
-/// A file smaller than the old row limit reports the rows it decoded, not the
-/// limit it asked for.
 #[test]
 fn a_small_file_reports_the_rows_it_decoded() {
     let directory = temporary("small");
@@ -323,7 +359,7 @@ fn a_small_file_reports_the_rows_it_decoded() {
     let values: Vec<String> = (0..8).map(uuid).collect();
     write_values(&path, &values, false, 0);
 
-    let records = suggestions(&path);
+    let records = lint(&path, &[]);
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(records[0]["sample_row_count"], 8, "{records:?}");
     assert_eq!(records[0]["sample_row_group_count"], 1, "{records:?}");
@@ -331,69 +367,51 @@ fn a_small_file_reports_the_rows_it_decoded() {
     let _ = std::fs::remove_dir_all(directory);
 }
 
-/// `download` copies a file, and the commands read the copy with `--local`
-/// while their records keep naming the original: the original is gone when
-/// they run.
 #[test]
-fn a_downloaded_copy_is_read_under_the_original_name() {
-    let directory = temporary("local");
-    let path = directory.join("data.parquet");
-    let copy = directory.join("copy.parquet");
-    let values: Vec<String> = (0..20_000).map(uuid).collect();
-    write_values(&path, &values, false, 0);
-    let original = path.to_str().expect("utf-8 path");
-    let original_blob = pqbench::v1::name::blob_name(original);
-    let record = crate::common::table_file(original);
-    run(
-        &["download", "--output", copy.to_str().expect("utf-8 path")],
-        &record,
-    );
-    assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&path).unwrap());
-    let expected = run(&["list", "suggestions", original], "");
-    std::fs::remove_file(&path).unwrap();
-
-    let local = copy.to_str().expect("utf-8 path");
-    let records = run(
-        &["list", "suggestions", local, "--blob", &original_blob],
-        "",
-    );
-    assert_eq!(records, expected);
-    let columns = run(&["bytemass", "--local", local], &record);
-    assert!(!columns.is_empty());
-    let blob = columns[0]["name"].as_str().unwrap();
-    assert!(blob.ends_with("data.parquet"), "{blob}");
-    let input: Vec<String> = records.iter().map(ToString::to_string).collect();
-    let measured = run(&["get", "suggestion", local], &input.join("\n"));
-    assert_eq!(measured[0]["verified"], true, "{measured:?}");
-
-    let _ = std::fs::remove_dir_all(directory);
-}
-
-#[test]
-fn a_remote_blob_with_a_local_copy_verifies_without_network() {
-    let directory = temporary("remote-local");
+fn a_remote_blob_name_is_carried_by_a_local_copy() {
+    let directory = temporary("blob");
     let copy = directory.join("copy.parquet");
     let values: Vec<String> = (0..20_000).map(uuid).collect();
     write_values(&copy, &values, false, 0);
 
     let blob = pqbench::v1::name::blob("s3", "example-bucket/prefix/data.parquet");
-    let local = copy.to_str().expect("utf-8 path");
-    let records = run(&["list", "suggestions", local, "--blob", &blob], "");
-    assert_eq!(records.len(), 1, "{records:?}");
+    let records = lint(&copy, &["--blob", &blob]);
+    assert!(!records.is_empty(), "{records:?}");
     assert!(
         records[0]["name"].as_str().unwrap().starts_with(&blob),
         "{records:?}"
     );
-    let measured = run(&["get", "suggestion", local], &records[0].to_string());
-    assert_eq!(measured[0]["verified"], true, "{measured:?}");
+    assert!(records[0]["savings_bytes"].as_u64().unwrap() >= 64 * 1024);
 
     let _ = std::fs::remove_dir_all(directory);
 }
 
+#[test]
+fn partition_metadata_emits_partition_suggestions() {
+    let partition = serde_json::json!({
+        "name": "catalogs/demo/schemas/sales/tables/orders/partitions/day%3D1",
+        "file_count": 32,
+        "size_bytes": 32 * 1024 * 1024,
+        "removed_file_count": 4,
+        "removed_size_bytes": 16 * 1024 * 1024,
+        "etag": "e1",
+    })
+    .to_string();
+    let records = run(&["list", "partition-suggestions"], &partition);
+    assert!(
+        records.iter().any(|record| record["rule"] == "tombstones"),
+        "{records:?}"
+    );
+    assert!(
+        records.iter().any(|record| record["rule"] == "small-files"),
+        "{records:?}"
+    );
+}
+
 /// A reader that goes away stops the stream instead of failing it: the whole
-/// output of a local filter goes through one sink, so this covers the `list
-/// suggestions` sink too. Enough partitions are fed in that the closed pipe is
-/// met while writing, not after the last record.
+/// output of a local filter goes through one sink, so this covers the `lint`
+/// sink too. Enough partitions are fed in that the closed pipe is met while
+/// writing, not after the last record.
 #[test]
 fn a_closed_reader_stops_the_stream_without_an_error() {
     let mut input = String::new();
@@ -430,27 +448,5 @@ fn a_closed_reader_stops_the_stream_without_an_error() {
         output.status.success(),
         "a closed reader failed the command: {}",
         String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-fn partition_metadata_emits_partition_suggestions() {
-    let partition = serde_json::json!({
-        "name": "catalogs/demo/schemas/sales/tables/orders/partitions/day%3D1",
-        "file_count": 32,
-        "size_bytes": 32 * 1024 * 1024,
-        "removed_file_count": 4,
-        "removed_size_bytes": 16 * 1024 * 1024,
-        "etag": "e1",
-    })
-    .to_string();
-    let records = run(&["list", "partition-suggestions"], &partition);
-    assert!(
-        records.iter().any(|record| record["rule"] == "tombstones"),
-        "{records:?}"
-    );
-    assert!(
-        records.iter().any(|record| record["rule"] == "small-files"),
-        "{records:?}"
     );
 }

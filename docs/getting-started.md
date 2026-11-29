@@ -81,6 +81,6 @@ The page lands at `/tmp/report.html`; open it in a browser. See [format](referen
   bytes, picks a codec, and verifies a layout change, on public datasets.
 - **More walkthroughs** — [Visual demos](guides/demo.md) has Parquet, Delta, Iceberg, and
   catalog pipes with real output.
-- **Tune a layout** — [list suggestions](reference/cli.md#pqbench-list-suggestions)
+- **Tune a layout** — [lint](reference/cli.md#pqbench-lint)
   reports rewrite candidates; [format --html](reference/format.md) shows where an
   existing table's bytes go.
