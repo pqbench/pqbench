@@ -1,22 +1,18 @@
 //! `bytemass`: the per-column byte masses of a Parquet file.
 //!
-//! [`measure_footer`] reads one local file's footer and folds its column
-//! chunks into one [`v1::Bytemass`](crate::v1::Bytemass) per leaf column;
-//! [`from_file_mass`] is the same fold for a caller that already read the
-//! footer somewhere else (a remote byte range, a cached copy). The CLI streams
-//! the records; `pqbench summarize columns` folds them and
-//! `pqbench format --html` draws the rows.
+//! [`measure_footer`] reads one local file's footer, [`measure_stat`] the local
+//! copy of a remote blob, and [`decode_tail`] the byte suffix a storage adapter
+//! fetched; all three fold the footer's column chunks into one
+//! [`v1::Bytemass`](crate::v1::Bytemass) per leaf column. The CLI streams the
+//! records; `pqbench summarize columns` folds them and `pqbench format --html`
+//! draws the rows.
 //!
 //! Each file's footer is read once and its column chunks are folded over the
 //! file's row groups into one mass per column.
 
 mod collection;
 
-pub use crate::footer::{
-    read_file_masses, read_footer_masses, ColumnMass, FileMass, FooterDecoder, FooterStep,
-};
-pub use collection::from_file_mass;
-pub(crate) use collection::measure_footer;
+pub use collection::{decode_tail, measure_footer, measure_stat, TailStep};
 
 use std::fmt;
 

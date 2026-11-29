@@ -4,7 +4,6 @@ use crate::common;
 use crate::support;
 
 use futures_util::TryStreamExt;
-use pqbench::bytemass::read_file_masses;
 use pqbench::table::{self, LoadRequest};
 use pqbench::v1::TableFormat;
 use serde_json::json;
@@ -151,9 +150,14 @@ async fn load_selects_a_snapshot_and_bytemass_weights_columns() {
     let mut file_bytes = 0;
     for relative in ["part=b/kept.parquet", "part=a/added.parquet"] {
         let path = fixture.path().join(relative);
-        let mass = read_file_masses(&path).unwrap();
-        bytes += mass.columns[0].compressed_bytes;
-        uncompressed += mass.columns[0].uncompressed_bytes;
+        let measured = pqbench_parquet::bytemass::measure_footer(
+            &pqbench::v1::name::blob_name(&path.display().to_string()),
+            &path,
+        )
+        .unwrap();
+        let mass = measured.columns[0].mass.as_ref().unwrap();
+        bytes += mass.compressed_bytes.unwrap();
+        uncompressed += mass.uncompressed_bytes.unwrap();
         file_bytes += std::fs::metadata(path).unwrap().len();
     }
     assert_eq!(

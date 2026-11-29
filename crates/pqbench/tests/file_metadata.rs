@@ -52,15 +52,11 @@ async fn a_bare_path_and_a_file_uri_measure_the_same_blob_and_columns() {
             assert_eq!(blob.size_bytes, Some(size_bytes));
             assert_eq!(blob.row_group_count, Some(if populated { 2 } else { 0 }));
             assert_eq!(blob.column_count, Some(columns.len() as u64));
-            if populated {
-                assert_eq!(columns.len(), 1);
-                assert_eq!(
-                    columns[0].mass.as_ref().and_then(|mass| mass.value_count),
-                    Some(3)
-                );
-            } else {
-                assert!(columns.is_empty());
-            }
+            // The schema's leaf is the file's one column, whether or not a row
+            // group wrote any value into it.
+            assert_eq!(columns.len(), 1);
+            let mass = columns[0].mass.as_ref().expect("a measured mass");
+            assert_eq!(mass.value_count, Some(if populated { 3 } else { 0 }));
             snapshots.push(serde_json::to_value(&blob).unwrap());
         }
         assert_eq!(snapshots[0], snapshots[1]);

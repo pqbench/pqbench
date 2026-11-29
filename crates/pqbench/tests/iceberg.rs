@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use apache_avro::types::Value as Avro;
 use apache_avro::{Schema, Writer};
 use futures_util::TryStreamExt;
-use pqbench::bytemass::read_file_masses;
 use pqbench::table::{self, LoadRequest};
 use pqbench::v1::{self, TableFormat};
 use serde::Serialize;
@@ -489,7 +488,20 @@ async fn load_then_bytemass_matches_footer_totals() {
     assert_eq!(values, 8);
     let expected: u64 = ["data/first.parquet", "data/second.parquet"]
         .iter()
-        .map(|rel| read_file_masses(&f.table.root.join(rel)).unwrap().columns[0].compressed_bytes)
+        .map(|rel| {
+            let path = f.table.root.join(rel);
+            let measured = pqbench_parquet::bytemass::measure_footer(
+                &v1::name::blob_name(&path.display().to_string()),
+                &path,
+            )
+            .unwrap();
+            measured.columns[0]
+                .mass
+                .as_ref()
+                .unwrap()
+                .compressed_bytes
+                .unwrap()
+        })
         .sum();
     assert_eq!(bytes, expected);
 }
