@@ -3,7 +3,7 @@
 # Every value here is a placeholder. Point PQB_CONFIG_FILE at this file to try
 # the layering without a live workspace:
 #
-#     PQB_CONFIG_FILE=examples/pqbenchrc pqb setup --profile iceberg
+#     PQB_CONFIG_FILE=examples/pqbenchrc pqb --profile iceberg list catalogs
 #
 # A real file holds a bearer, so keep it readable only by its owner
 # (`chmod 600 ~/.pqbenchrc`).

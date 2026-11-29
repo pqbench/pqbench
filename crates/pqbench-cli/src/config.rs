@@ -117,12 +117,11 @@ fn read_profiles() -> Result<BTreeMap<String, Layer>, CliError> {
     parse_profiles(&text)
 }
 
-/// The config file's path: `PQB_CONFIG_FILE`, else `PQB_CONFIG`, else
-/// `~/.pqbenchrc`. The driver reads the same file the same way.
+/// The config file's path: `PQB_CONFIG_FILE`, else `~/.pqbenchrc`. The driver
+/// reads the same file the same way.
 fn config_path() -> Option<PathBuf> {
-    ["PQB_CONFIG_FILE", "PQB_CONFIG"]
-        .iter()
-        .find_map(|name| std::env::var_os(name).map(PathBuf::from))
+    std::env::var_os("PQB_CONFIG_FILE")
+        .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".pqbenchrc")))
 }
 

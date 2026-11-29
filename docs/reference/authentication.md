@@ -84,13 +84,11 @@ With no static `token`, pqbench mints the bearer in the process from
 `grant_type=client_credentials`, `scope=all-apis` — on the first catalog request
 that needs one. The workspace holds the token and mints the next one five
 minutes before it expires, or at half its lifetime for a token shorter than ten
-minutes; a command therefore mints one token, not one per request. `pqb setup`
-mints one for the exports, and `pqb setup --check` proves one end to end.
+minutes; a command therefore mints one token, not one per request.
 
 A static `token` always wins, so a workspace with both configured uses the
 bearer an operator handed it. Neither the client secret nor a minted bearer is
-ever printed: `--check` reports the token's lifetime, `pqb setup` exports the
-token alone (never the secret), and an error carries only the endpoint's
+ever printed, and an error carries only the endpoint's
 `error`/`error_description`.
 
 `get metastore` reads the same endpoint and reports its metastore record
@@ -154,8 +152,9 @@ REST lists identifiers only, so the ref carries its name and no storage URI —
 `get table` derives the `loadTable` URL and reads the metadata inline. A view
 is not a table: it has no files, so `list tables` does not list it. Refs are
 addresses; the
-walk context (endpoint, token, storage options) comes from the environment
-(`PQB_*`, `AWS_*`). The walk is a plain pipeline: every command streams refs
+walk context (endpoint, token, storage options) comes from the configuration
+file, the environment, and the flags (`PQB_*`, `AWS_*`). The walk is a plain
+pipeline: every command streams refs
 and keeps `--fan-out` in flight. Each storage-reading command resolves the
 table's lease for itself — by calling the catalog's vending route, once per
 table for the command — and keeps it in memory. A view, a system
@@ -171,42 +170,24 @@ $ echo '"dbx_samples.nyctaxi"' |
 >     pqb bytemass
 ```
 
-`pqb setup` prints that environment for the shell to evaluate. Point
-`PQB_CONFIG_FILE` at the committed [`examples/pqbenchrc`](../../examples/pqbenchrc)
-to see the output without a workspace:
-
-```console run
-$ PQB_CONFIG_FILE=examples/pqbenchrc pqb setup
-export PQB_ENDPOINT='https://dbc-abc123.cloud.databricks.com'
-export PQB_TOKEN='dapi-example'
-export PQB_TABLE_FORMAT='unity'
-export AWS_EC2_METADATA_DISABLED='true'
-```
-
-It resolves the endpoint and token the way the Databricks SDKs do — the flag,
-then `PQB_*`, then `DATABRICKS_*` — and adds `AWS_REGION` and
-`AWS_EC2_METADATA_DISABLED=true` (the AWS SDK otherwise probes EC2 metadata for
-the region, which hangs where that endpoint is blackholed). A workspace
-configured as a service principal exports a bearer minted for that run. A
-notebook kernel's dbutils context is not visible to a subprocess, so a notebook
-sets `DATABRICKS_*` from it first.
-
-`pqb setup --check` is the preflight: it runs no exports, and reports three
-checks, one line each, then exits non-zero when any failed.
+The configuration file is the primary interface: `~/.pqbenchrc` holds the
+profile, and `PQB_CONFIG_FILE` points at a different file. The committed
+[`examples/pqbenchrc`](../../examples/pqbenchrc) can be used without a
+workspace:
 
 ```console no-run
-$ pqb setup --check
-ok    config   endpoint https://dbc-abc123.cloud.databricks.com, dialect unity, a service principal's client id and secret
-ok    auth     service-principal token minted, expires in 3600 s
-ok    catalog  GET https://dbc-abc123.cloud.databricks.com/api/2.1/unity-catalog/catalogs?max_results=1 answered 200
+$ PQB_CONFIG_FILE=examples/pqbenchrc pqb list catalogs
 ```
 
-`config` is what the profile, the environment, and the flags resolved — the
-endpoint, the dialect, and which credential the run would send, described and
-never shown. `auth` is that credential (a mint for a service principal). `catalog`
-is one page of the endpoint's first listing level under that credential: the
-Unity catalogs, or the Iceberg REST base's namespaces. A failed check does not
-stop the next one, so one run reports every problem.
+The endpoint and token resolve from the profile, then the environment, then
+the flags — the file supplies them without a command that prints exports. A
+workspace configured as a service principal mints its bearer in the process. A notebook kernel's dbutils context is not visible to a
+subprocess, so a notebook sets `DATABRICKS_*` from it first.
+
+The first catalog listing is the preflight: it resolves the configuration,
+mints a service principal's bearer when needed, and asks the endpoint the first
+question the walk asks. A failed run names the endpoint, the credential, or the
+answer; neither the secret nor the bearer is printed.
 
 ## Stateless clients, pacing, and the proxy
 
@@ -238,7 +219,7 @@ http://127.0.0.1:41021/api/2.1/unity-catalog
 $ PQB_ENDPOINT=http://127.0.0.1:41021/api/2.1/unity-catalog pqbench list catalogs
 ```
 
-`--rps` (or `PQB_PROXY_RPS`) sets how many upstream requests a second the proxy
+`--rps` sets how many upstream requests a second the proxy
 makes; the default is 15 under the Unity dialect, the catalog's per-endpoint
 ceiling, and unpaced under Iceberg REST. `0` turns pacing off. The pacer is a
 strict interval — one request per `1 / rps` seconds, no burst — shared by every

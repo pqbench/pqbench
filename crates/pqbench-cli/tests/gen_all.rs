@@ -24,12 +24,6 @@ mod gen_docs_guides_python;
 #[path = "gen_docs_guides_showcases.rs"]
 mod gen_docs_guides_showcases;
 
-#[path = "gen_docs_reference_authentication.rs"]
-mod gen_docs_reference_authentication;
-
-#[path = "gen_docs_reference_configuration.rs"]
-mod gen_docs_reference_configuration;
-
 #[path = "gen_docs_reference_documents.rs"]
 mod gen_docs_reference_documents;
 

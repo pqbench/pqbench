@@ -1,6 +1,5 @@
 //! The driver's run-control file: the operator's two knobs, in the INI
-//! `pqbench` already reads (`PQB_CONFIG_FILE`, else `PQB_CONFIG`, else
-//! `~/.pqbenchrc`).
+//! `pqbench` already reads (`PQB_CONFIG_FILE`, else `~/.pqbenchrc`).
 //!
 //! ```ini
 //! [DEFAULT]
@@ -63,12 +62,11 @@ pub(crate) fn read() -> Result<RunControl, String> {
     parse(&text, profile.as_deref()).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// The file's path: `PQB_CONFIG_FILE`, else `PQB_CONFIG`, else `~/.pqbenchrc`.
-/// The commands read the same file the same way.
+/// The file's path: `PQB_CONFIG_FILE`, else `~/.pqbenchrc`. The commands read
+/// the same file the same way.
 fn path() -> Option<PathBuf> {
-    ["PQB_CONFIG_FILE", "PQB_CONFIG"]
-        .iter()
-        .find_map(|name| std::env::var_os(name).map(PathBuf::from))
+    std::env::var_os("PQB_CONFIG_FILE")
+        .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".pqbenchrc")))
 }
 
