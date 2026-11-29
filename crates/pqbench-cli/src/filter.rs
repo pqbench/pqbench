@@ -56,24 +56,6 @@ fn record<M: Resource>(command: &str, line: &str) -> Result<M, CliError> {
     Ok(M::from_json(value)?)
 }
 
-/// `map` over parent records: one output record per input record, naming any
-/// failure under the parent it came from.
-pub(crate) fn map<A, B, E, F>(
-    inputs: impl Iterator<Item = Result<A, CliError>>,
-    mut transform: F,
-) -> impl Iterator<Item = Result<B, CliError>>
-where
-    A: Resource,
-    E: Into<CliError>,
-    F: FnMut(A) -> Result<B, E>,
-{
-    inputs.map(move |parent| {
-        let parent = parent?;
-        let reference = parent.name().to_owned();
-        transform(parent).map_err(|cause| crate::error::context(&reference, cause))
-    })
-}
-
 /// Write every record to standard output, report per-record errors on standard
 /// error, and fail at the end when any record was dropped.
 pub(crate) fn drive<B: serde::Serialize>(

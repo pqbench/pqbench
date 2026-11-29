@@ -28,8 +28,6 @@ enum ListCollection {
     PartitionVersions(crate::partition::version::ListArgs),
     /// List a file's columns and their byte masses (Table-file refs on stdin)
     Columns(crate::bytemass::BytemassArgs),
-    /// List potential storage suggestions for one local Parquet file
-    Suggestions(crate::lint::SuggestionsArgs),
     /// List storage suggestions from each partition's metadata (Partition records on stdin)
     PartitionSuggestions,
 }
@@ -37,7 +35,6 @@ enum ListCollection {
 /// List a collection: the walk's list verb.
 pub(crate) fn run(config: pqbench::Config, args: &ListArgs) -> Result<(), CliError> {
     match &args.collection {
-        ListCollection::Suggestions(args) => crate::lint::run(args),
         ListCollection::PartitionSuggestions => crate::lint::partition_suggestions(),
         ListCollection::Catalogs(args) => crate::run_remote(config, |workspace, _| async move {
             crate::catalog::list::run(&workspace, args).await
@@ -76,7 +73,6 @@ impl ListCollection {
             Self::Partitions(_) => "list partitions",
             Self::PartitionVersions(_) => "list partition-versions",
             Self::Columns(_) => "list columns",
-            Self::Suggestions(_) => "list suggestions",
             Self::PartitionSuggestions => "list partition-suggestions",
         }
     }

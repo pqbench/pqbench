@@ -78,6 +78,13 @@ enum Command {
     )]
     Bytemass(bytemass::BytemassArgs),
     #[command(
+        about = help::LINT_ABOUT,
+        long_about = help::LINT_LONG_ABOUT,
+        after_help = help::LINT_AFTER,
+        after_long_help = help::LINT_AFTER
+    )]
+    Lint(lint::LintArgs),
+    #[command(
         about = help::GET_ABOUT,
         long_about = help::GET_LONG_ABOUT,
         after_help = help::GET_AFTER,
@@ -200,6 +207,7 @@ impl Command {
         match self {
             Command::Lz(args) => lz::run(&args),
             Command::Compression(args) => compression::run(&args),
+            Command::Lint(args) => lint::run(&args),
             Command::TableFile(args) => table_file::run(&args),
             Command::Sample(args) => sample::run(&args),
             Command::Skill(args) => skill::run(&args),
@@ -239,6 +247,7 @@ impl Command {
             Command::Lz(_) => "lz",
             Command::Compression(_) => "compression",
             Command::Bytemass(_) => "bytemass",
+            Command::Lint(_) => "lint",
             Command::Format(_) => "format",
             Command::TableFile(_) => "table-file",
             Command::Download(_) => "download",

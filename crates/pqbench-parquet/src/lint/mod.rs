@@ -1,36 +1,27 @@
 //! `lint`: the storage a column's values do not need.
 //!
-//! `list suggestions` emits the rewrites a column plausibly allows; `get
-//! suggestion` measures each against a control written by the same writer at
-//! the same codec and level and marks it verified or not. A rule is one module
-//! with a `detect` that reads only the source and a `measure` that runs the
-//! controlled pair. The first rule that detects a column wins, so a column's
-//! bytes are never counted twice.
+//! One pass detects and measures every rewrite a file plausibly allows. A rule
+//! is one module with a `detect` that reads only the source and a `measure`
+//! that runs the controlled pair; the first rule that detects a column and
+//! verifies a saving claims it, so a column's bytes are never counted twice.
+//! `stats-truncated` is orthogonal: it reads only the footer, so it may price a
+//! column another rule already claimed.
 //!
-//! A suggestion carries the file's writer, because its remedy depends on what
-//! that writer can change: parquet-mr, pyarrow, and parquet-rs take
-//! per-column options, while Photon forwards them unverified.
+//! A rule's knob is a per-column option on most targets and a file- or
+//! table-wide one on others: `Target` says which engine will rewrite the file,
+//! and therefore which setting a suggestion names. A target with no setting for
+//! a rule skips it before a page is read, so an unsupported target costs
+//! nothing.
 //!
 //! The sample is the file's one representative row group: the group whose row
 //! count is closest to the file's average. A codec decision is made per column
 //! chunk, so one average-sized chunk prices the file without an arbitrary byte
 //! or row cap, and a short leading or trailing group never stands in for the
-//! rest. The decode reads the values of every physical type a rule re-encodes,
-//! `BOOLEAN` and `INT96` excepted: `BOOLEAN` has no rule, and the `INT96` rule
-//! reads its own timestamps. A codec suggestion rereads the chunk's own pages.
-//!
-//! A leaf's repetition level decides which rules may read it. A rule that
-//! decodes values (`uuid-text`, `text-timestamp`, `numeric-text`,
-//! `base64-text`, the narrowing, Delta and dictionary rules, `page-size`) runs
-//! on scalar leaves only: a repeated leaf's values are nested, and re-encoding
-//! them is not implemented. A rule that reads page headers, raw page bytes, or
-//! footer metadata (`codec-zstd`, `stats-truncated`) runs on any leaf, so a
-//! nested `imp[]` or `seatbid[].bid[]` column is priced like a scalar one.
-//!
-//! `stats-truncated` is the one rule that can prove its saving arithmetically
-//! instead of by a re-encode: a footer's `min_value` and `max_value` are the
-//! writer's own bytes, so the bytes above the 64-byte truncation length are
-//! exact without reading a page.
+//! rest. A leaf's repetition level decides which rules may read it: a rule that
+//! decodes values runs on scalar leaves only, while a rule that reads page
+//! headers, raw page bytes, or footer metadata runs on any leaf, repeated ones
+//! included. A rule's footer facts are read from metadata; a column's cells are
+//! decoded once, and only when the first value rule reaches it.
 //!
 //! Three rules read no file at all: `tombstones`, `small-files`, and
 //! `delete-files` decide from the totals `list partitions` folded, so they hold
@@ -55,12 +46,11 @@ mod price;
 mod stats;
 mod text_timestamp;
 mod uuid;
-mod writer;
 
-use std::collections::HashSet;
+use std::cell::OnceCell;
 use std::fmt;
-use std::hash::Hash;
 use std::path::Path;
+use std::str::FromStr;
 
 use bytes::Bytes;
 use parquet::basic::Encoding;
@@ -70,13 +60,12 @@ use parquet::data_type::ByteArray;
 use crate::footer::Error as ParquetError;
 use crate::v1;
 
-use self::control::Measurement;
-use self::decode::{ChunkPage, Coverage, DecodedCells, DecodedColumn, ParquetSample};
+use self::control::{Choice, Measurement};
+use self::decode::{ChunkFacts, ChunkPage, Coverage, DecodedCells, ParquetSample};
 use self::price::{Settings, Values};
-use self::writer::Writer;
 
 pub use base64::BASE64_TEXT_RULE;
-pub use codec::CODEC_ZSTD_RULE;
+pub use codec::CODEC_RULE;
 pub use decimal_narrow::DECIMAL_NARROW_RULE;
 pub use delta_integer::DELTA_INTEGER_RULE;
 pub use delta_text::DELTA_TEXT_ENCODING_RULE;
@@ -99,14 +88,98 @@ const NOISE_FLOOR_BYTES: u64 = 64 * 1024;
 /// is skipped before it is decoded.
 const LARGE_FILE_BYTES: u64 = 1024 * 1024;
 
+/// The engine that will rewrite a file, and therefore the settings a
+/// suggestion names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// Apache Spark (parquet-mr).
+    Spark,
+    /// Delta Lake (Photon or Spark).
+    Delta,
+    /// Apache Iceberg.
+    Iceberg,
+    /// Arrow C++ (pyarrow).
+    Pyarrow,
+    /// Arrow Rust (parquet-rs).
+    ParquetRs,
+    /// DuckDB.
+    Duckdb,
+}
+
+impl Target {
+    /// The target's lower-case name.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Spark => "spark",
+            Self::Delta => "delta",
+            Self::Iceberg => "iceberg",
+            Self::Pyarrow => "pyarrow",
+            Self::ParquetRs => "parquet-rs",
+            Self::Duckdb => "duckdb",
+        }
+    }
+
+    /// The target that matches a footer's `created_by`.
+    ///
+    /// A writer this build does not classify takes the Iceberg settings: a
+    /// type change and a table property are the least engine-specific advice.
+    #[must_use]
+    pub fn from_writer(created_by: Option<&str>) -> Self {
+        let Some(created_by) = created_by else {
+            return Self::Iceberg;
+        };
+        let writer = created_by.to_ascii_lowercase();
+        if writer.starts_with("photon") {
+            Self::Delta
+        } else if writer.starts_with("parquet-mr") || writer.starts_with("parquet-java") {
+            Self::Spark
+        } else if writer.starts_with("parquet-cpp") {
+            Self::Pyarrow
+        } else if writer.starts_with("parquet-rs") {
+            Self::ParquetRs
+        } else if writer.starts_with("duckdb") {
+            Self::Duckdb
+        } else {
+            Self::Iceberg
+        }
+    }
+}
+
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Target {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let target = match value.to_ascii_lowercase().as_str() {
+            "spark" => Self::Spark,
+            "delta" => Self::Delta,
+            "iceberg" => Self::Iceberg,
+            "pyarrow" => Self::Pyarrow,
+            "parquet-rs" => Self::ParquetRs,
+            "duckdb" => Self::Duckdb,
+            other => {
+                return Err(Error::Invalid(format!(
+                    "unknown target `{other}`: expected spark, delta, iceberg, pyarrow, \
+                     parquet-rs, or duckdb"
+                )))
+            }
+        };
+        Ok(target)
+    }
+}
+
 /// Errors from the lint layer.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
     /// The parquet layer failed.
     Parquet(ParquetError),
-    /// A suggestion named a rule this build does not have.
-    Rule(String),
     /// The input record was invalid or did not match the file.
     Invalid(String),
 }
@@ -115,7 +188,6 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Parquet(_) => write!(f, "the parquet layer failed"),
-            Self::Rule(rule) => write!(f, "unknown suggestion rule `{rule}`"),
             Self::Invalid(message) => write!(f, "{message}"),
         }
     }
@@ -125,7 +197,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Parquet(error) => Some(error),
-            Self::Rule(_) | Self::Invalid(_) => None,
+            Self::Invalid(_) => None,
         }
     }
 }
@@ -154,83 +226,72 @@ impl From<crate::codecs::Error> for Error {
     }
 }
 
-/// The sample chunk's decoded cells, in the one vector the leaf's physical
-/// type fills. A leaf no rule re-encodes (`BOOLEAN`, `INT96`) has none.
-#[derive(Clone, Copy)]
-pub(super) enum ColumnValues<'a> {
-    /// A leaf no rule re-encodes.
-    None,
-    /// A `BYTE_ARRAY` or `FIXED_LEN_BYTE_ARRAY` leaf's cells.
-    ByteArray(&'a [Option<ByteArray>]),
-    /// An `INT32` leaf's cells.
-    Int32(&'a [Option<i32>]),
-    /// An `INT64` leaf's cells.
-    Int64(&'a [Option<i64>]),
-    /// A `FLOAT` leaf's cells.
-    Float(&'a [Option<f32>]),
-    /// A `DOUBLE` leaf's cells.
-    Double(&'a [Option<f64>]),
+/// Lint one local Parquet file for the settings `target` would change.
+///
+/// `target` defaults to the writer the footer's `created_by` names. When
+/// `blob_name` is given, emitted suggestions carry that blob name instead of
+/// `blobs/file/{path}`.
+///
+/// # Errors
+/// Fails when `path` cannot be read, `blob_name` is not a valid blob name, or
+/// the file is not valid Parquet.
+pub fn lint(
+    path: &Path,
+    target: Option<Target>,
+    blob_name: Option<&str>,
+) -> Result<Vec<v1::Suggestion>, Error> {
+    let blob = match blob_name {
+        Some(name) => name.to_owned(),
+        None => {
+            let text = path
+                .to_str()
+                .ok_or_else(|| Error::Invalid(format!("{} is not a UTF-8 path", path.display())))?;
+            v1::name::blob_name(text)
+        }
+    };
+    let bytes = Bytes::from(std::fs::read(path).map_err(ParquetError::Io)?);
+    lint_bytes(bytes, &blob, target)
 }
 
-impl ColumnValues<'_> {
-    /// The cells the chunk decoded, nulls included.
-    fn len(self) -> usize {
-        match self {
-            Self::None => 0,
-            Self::ByteArray(cells) => cells.len(),
-            Self::Int32(cells) => cells.len(),
-            Self::Int64(cells) => cells.len(),
-            Self::Float(cells) => cells.len(),
-            Self::Double(cells) => cells.len(),
-        }
+/// Lint one in-memory Parquet file for the settings `target` would change.
+///
+/// # Errors
+/// Fails when `blob_name` is not a valid blob name or `bytes` is not valid
+/// Parquet.
+pub fn lint_bytes(
+    bytes: Bytes,
+    blob_name: &str,
+    target: Option<Target>,
+) -> Result<Vec<v1::Suggestion>, Error> {
+    let size_bytes = bytes.len() as u64;
+    let (parquet, footer_bytes) = ParquetSample::new(bytes)?;
+    let mut measured =
+        crate::bytemass::measure_metadata(blob_name, size_bytes, footer_bytes, parquet.metadata())?;
+    for column in &mut measured.columns {
+        column.size_bytes = measured.blob.size_bytes;
     }
-
-    /// The non-null cells the chunk decoded.
-    fn non_null(self) -> usize {
-        match self {
-            Self::None => 0,
-            Self::ByteArray(cells) => cells.iter().filter(|cell| cell.is_some()).count(),
-            Self::Int32(cells) => cells.iter().filter(|cell| cell.is_some()).count(),
-            Self::Int64(cells) => cells.iter().filter(|cell| cell.is_some()).count(),
-            Self::Float(cells) => cells.iter().filter(|cell| cell.is_some()).count(),
-            Self::Double(cells) => cells.iter().filter(|cell| cell.is_some()).count(),
-        }
-    }
-
-    /// The fraction of the non-null cells that are distinct.
-    fn distinct_fraction(self) -> f64 {
-        match self {
-            Self::None => 0.0,
-            Self::ByteArray(cells) => {
-                distinct_share(cells.iter().map(|cell| cell.as_ref().map(ByteArray::data)))
-            }
-            Self::Int32(cells) => distinct_share(cells.iter().map(Option::as_ref)),
-            Self::Int64(cells) => distinct_share(cells.iter().map(Option::as_ref)),
-            // Two NaNs are one value and `-0.0` equals `0.0` at the physical
-            // width, so the bits are what a dictionary would hold.
-            Self::Float(cells) => distinct_share(cells.iter().map(|cell| cell.map(f32::to_bits))),
-            Self::Double(cells) => distinct_share(cells.iter().map(|cell| cell.map(f64::to_bits))),
-        }
-    }
+    let target = target.unwrap_or_else(|| Target::from_writer(measured.blob.writer.as_deref()));
+    let verified = lint_columns(&parquet, &measured, target)?;
+    Ok(emit(&verified, target))
 }
 
 /// One measured column and its decoded sample: what a rule detects and
 /// measures.
 pub(crate) struct ColumnSample<'a> {
-    blob: &'a str,
+    blob: &'a v1::Blob,
     leaf: &'a str,
     column: &'a v1::Column,
     mass: &'a v1::Bytemass,
     /// The in-memory Parquet sample, so a rule can read raw pages or typed
     /// column readers without touching disk.
-    parquet: Option<&'a ParquetSample>,
+    parquet: &'a ParquetSample,
     /// The sample's leaf index in that file's schema.
     column_index: usize,
     /// The representative row group's whole chunk, one cell per row, in the
-    /// vector of the leaf's physical type; empty for a leaf no rule
-    /// re-encodes (`BOOLEAN`, `INT96`).
+    /// vector of the leaf's physical type; decoded on the first value rule that
+    /// asks, and empty for a leaf no rule re-encodes (`BOOLEAN`, `INT96`).
     // aipnaming: allow(aip-140/plural)
-    cells: DecodedCells,
+    cells: OnceCell<DecodedCells>,
     /// A `FIXED_LEN_BYTE_ARRAY` leaf's value width.
     fixed_len: Option<i32>,
     /// The sample chunk's real on-disk compressed bytes.
@@ -246,89 +307,60 @@ pub(crate) struct ColumnSample<'a> {
     /// Bytes the sample chunk's recorded `min_value` and `max_value` hold
     /// beyond the 64-byte truncation length.
     stats_excess_bytes: u64,
-    writer: Option<&'a str>,
-    coverage: Coverage,
     text_bpv: f64,
+}
+
+/// The values a byte-array arm writes: variable-length bytes, or fixed-length
+/// bytes of the leaf's declared width.
+fn bytes_values<'a>(
+    cells: &'a [Option<ByteArray>],
+    physical: &str,
+    fixed_len: Option<i32>,
+) -> Option<Values<'a>> {
+    if cells.is_empty() {
+        return None;
+    }
+    match physical {
+        "BYTE_ARRAY" => Some(Values::Bytes(cells)),
+        "FIXED_LEN_BYTE_ARRAY" => fixed_len.map(|width| Values::FixedLen(width, cells)),
+        _ => None,
+    }
 }
 
 impl<'a> ColumnSample<'a> {
     /// The sample `column` decodes to in `parquet`'s sample row group, with its
-    /// cells when `decode_cells` asks for them. `None` when the column has no
-    /// leaf in the file, its footer lacks the counts, or the sample has no
-    /// non-null value.
+    /// cells left for the first rule that reads them. `None` when the column
+    /// has no leaf in the file, its footer lacks the counts, or the sample has
+    /// no non-null value.
     fn read(
         parquet: &'a ParquetSample,
         blob: &'a v1::Blob,
         column: &'a v1::Column,
-        decode_cells: bool,
+        column_index: usize,
     ) -> Result<Option<Self>, Error> {
-        let Some((_, _, name)) = v1::Column::parse_name(&column.name) else {
+        let Some(leaf) = parquet.leaf(column_index) else {
             return Ok(None);
         };
-        let Some(leaf) = parquet.leaf(&name) else {
+        let Some(mass) = column.mass.as_ref() else {
             return Ok(None);
         };
-        let Some(decoded) = parquet.decode_column(leaf, decode_cells)? else {
+        let chunk = parquet.chunk_facts(column_index)?;
+        if chunk.non_null_value_count == 0 {
             return Ok(None);
-        };
-        Ok(Self::new(
-            parquet,
-            &blob.name,
-            leaf,
-            column,
-            decoded,
-            blob.writer.as_deref(),
-        ))
-    }
-
-    /// The sample a rule reads, or `None` when the footer lacks the counts or
-    /// the sample has no non-null value.
-    fn new(
-        parquet: &'a ParquetSample,
-        blob: &'a str,
-        leaf: &'a str,
-        column: &'a v1::Column,
-        chunk: DecodedColumn,
-        writer: Option<&'a str>,
-    ) -> Option<Self> {
-        let mass = column.mass.as_ref()?;
-        let non_null = chunk.non_null_value_count;
-        if non_null == 0 {
-            return None;
         }
-        let chunk_compressed_bytes = chunk.compressed_bytes;
-        let text_bpv = if chunk_compressed_bytes > 0 {
-            chunk_compressed_bytes as f64 / non_null as f64
-        } else {
-            let compressed_bytes = mass.compressed_bytes?;
-            let value_count = mass.value_count?;
-            let non_null_values = match mass.null_count {
-                Some(nulls) => value_count.saturating_sub(nulls),
-                None => {
-                    let rows = chunk.values().len();
-                    if rows == 0 {
-                        value_count
-                    } else {
-                        let fraction = non_null as f64 / rows as f64;
-                        (value_count as f64 * fraction).round() as u64
-                    }
-                }
-            };
-            if non_null_values == 0 {
-                return None;
-            }
-            compressed_bytes as f64 / non_null_values as f64
+        let Some(text_bpv) = text_bpv(&chunk, mass) else {
+            return Ok(None);
         };
-        Some(Self {
+        Ok(Some(Self {
             blob,
             leaf,
             column,
             mass,
-            parquet: Some(parquet),
-            column_index: chunk.column_index,
-            cells: chunk.cells,
+            parquet,
+            column_index,
+            cells: OnceCell::new(),
             fixed_len: chunk.fixed_len,
-            chunk_compressed_bytes,
+            chunk_compressed_bytes: chunk.compressed_bytes,
             chunk_has_dictionary: chunk.dictionary.present,
             chunk_dictionary_page_size: chunk
                 .dictionary
@@ -336,10 +368,18 @@ impl<'a> ColumnSample<'a> {
                 .and_then(|bytes| usize::try_from(bytes).ok()),
             chunk_fell_back: chunk.dictionary.fell_back,
             stats_excess_bytes: chunk.stats_excess_bytes,
-            writer,
-            coverage: parquet.coverage(),
             text_bpv,
-        })
+        }))
+    }
+
+    /// Decode the sample's cells, once, for the first value rule that asks.
+    fn ensure_cells(&self) -> Result<(), Error> {
+        if self.cells.get().is_none() {
+            let _ = self
+                .cells
+                .set(self.parquet.decode_cells(self.column_index)?);
+        }
+        Ok(())
     }
 
     /// Whether the leaf is a `BYTE_ARRAY`, the physical type the text rules
@@ -359,18 +399,12 @@ impl<'a> ColumnSample<'a> {
     /// The values one arm writes, in the leaf's physical shape. `None` for a
     /// leaf no rule re-encodes, so a rule that needs values never prices one.
     fn values(&self) -> Option<Values<'_>> {
-        match self.cells.values() {
-            ColumnValues::ByteArray(cells) if !cells.is_empty() => match self.physical() {
-                "BYTE_ARRAY" => Some(Values::Bytes(cells)),
-                "FIXED_LEN_BYTE_ARRAY" => {
-                    self.fixed_len.map(|width| Values::FixedLen(width, cells))
-                }
-                _ => None,
-            },
-            ColumnValues::Int32(cells) if !cells.is_empty() => Some(Values::Int32(cells)),
-            ColumnValues::Int64(cells) if !cells.is_empty() => Some(Values::Int64(cells)),
-            ColumnValues::Float(cells) if !cells.is_empty() => Some(Values::Float(cells)),
-            ColumnValues::Double(cells) if !cells.is_empty() => Some(Values::Double(cells)),
+        match self.cells.get()? {
+            DecodedCells::Bytes(cells) => bytes_values(cells, self.physical(), self.fixed_len),
+            DecodedCells::Int32(cells) if !cells.is_empty() => Some(Values::Int32(cells)),
+            DecodedCells::Int64(cells) if !cells.is_empty() => Some(Values::Int64(cells)),
+            DecodedCells::Float(cells) if !cells.is_empty() => Some(Values::Float(cells)),
+            DecodedCells::Double(cells) if !cells.is_empty() => Some(Values::Double(cells)),
             _ => None,
         }
     }
@@ -378,15 +412,15 @@ impl<'a> ColumnSample<'a> {
     /// The decoded byte cells: a byte leaf's values, as the text rules read
     /// them.
     fn cells(&self) -> &[Option<ByteArray>] {
-        match &self.cells {
-            DecodedCells::Bytes(cells) => cells,
+        match self.cells.get() {
+            Some(DecodedCells::Bytes(cells)) => cells,
             _ => &[],
         }
     }
 
-    /// The leaf's `INT64` values, as the narrowing and Delta rules read them.
+    /// The leaf's `INT64` values, as the narrowing rules read them.
     fn int64s(&self) -> Option<&[Option<i64>]> {
-        match &self.cells {
+        match self.cells.get()? {
             DecodedCells::Int64(cells) => Some(cells),
             _ => None,
         }
@@ -394,7 +428,7 @@ impl<'a> ColumnSample<'a> {
 
     /// The leaf's values as `i64`, for the integer rules: an `INT32` widens.
     fn integers(&self) -> Option<Vec<Option<i64>>> {
-        match &self.cells {
+        match self.cells.get()? {
             DecodedCells::Int32(cells) if !cells.is_empty() => {
                 Some(cells.iter().map(|cell| cell.map(i64::from)).collect())
             }
@@ -406,29 +440,25 @@ impl<'a> ColumnSample<'a> {
     /// The non-null values the sample decoded; 0 for a leaf no rule
     /// re-encodes.
     fn sampled_values(&self) -> usize {
-        self.cells.values().non_null()
+        self.cells.get().map_or(0, DecodedCells::non_null)
     }
 
     /// The fraction of sampled non-null values that are distinct within the
     /// chunk (Parquet builds one dictionary per row-group column chunk).
     fn distinct_fraction(&self) -> f64 {
-        self.cells.values().distinct_fraction()
+        self.cells
+            .get()
+            .map_or(0.0, DecodedCells::distinct_fraction)
     }
 
     /// The sample chunk's pages, read from the in-memory Parquet buffer.
     pub(super) fn chunk_pages(&self) -> Result<Vec<ChunkPage>, Error> {
-        match self.parquet {
-            Some(parquet) => parquet.chunk_pages(self.column_index),
-            None => Ok(Vec::new()),
-        }
+        self.parquet.chunk_pages(self.column_index)
     }
 
     /// Open a typed column reader on the sample chunk.
     pub(super) fn column_reader(&self) -> Result<Option<ColumnReader>, Error> {
-        match self.parquet {
-            Some(parquet) => parquet.column_reader(self.column_index),
-            None => Ok(None),
-        }
+        self.parquet.column_reader(self.column_index)
     }
 
     /// Whether the sample chunk's own data pages fell back to PLAIN beside a
@@ -439,9 +469,7 @@ impl<'a> ColumnSample<'a> {
             return fell_back;
         }
         self.parquet
-            .and_then(|parquet| {
-                parquet.pages_fell_back(self.column_index, self.chunk_has_dictionary)
-            })
+            .pages_fell_back(self.column_index, self.chunk_has_dictionary)
             .unwrap_or(false)
     }
 
@@ -460,11 +488,6 @@ impl<'a> ColumnSample<'a> {
         }
     }
 
-    /// The writer this file came from, as the rules' remedies need it.
-    fn writer_kind(&self) -> Writer {
-        Writer::classify(self.writer)
-    }
-
     /// The settings that reproduce this chunk's own storage: its dictionary
     /// state and page limit, the recorded `encoding`, and the 1.0 page version
     /// a footer without one records.
@@ -478,125 +501,472 @@ impl<'a> ColumnSample<'a> {
         }
     }
 
-    /// A sample over one chunk, for the rules' unit tests.
-    #[cfg(test)]
-    pub(crate) fn for_test_values(
-        column: &'a v1::Column,
-        values: ColumnValues<'a>,
-        chunk_has_dictionary: bool,
-    ) -> Self {
-        let mut sample = Self::build(column, values.len() as u64);
-        sample.cells = DecodedCells::from_values(values);
-        sample.chunk_has_dictionary = chunk_has_dictionary;
-        sample
-    }
-
-    /// A test sample's shared fields: no file, one chunk, parquet-rs's writer.
-    #[cfg(test)]
-    fn build(column: &'a v1::Column, rows: u64) -> Self {
-        let mass = column.mass.as_ref().expect("a sample column has a mass");
-        let chunk_compressed_bytes = mass.compressed_bytes.unwrap_or(0);
-        Self {
-            blob: "blobs/s3/example-bucket/data.parquet",
-            leaf: "id",
-            column,
-            mass,
-            parquet: None,
-            column_index: 0,
-            cells: DecodedCells::None,
-            fixed_len: column
-                .physical_data_type
-                .as_deref()
-                .filter(|physical| *physical == "FIXED_LEN_BYTE_ARRAY")
-                .map(|_| 16),
-            chunk_compressed_bytes,
-            chunk_has_dictionary: false,
-            chunk_dictionary_page_size: None,
-            chunk_fell_back: Some(false),
-            stats_excess_bytes: 0,
-            writer: Some("parquet-rs version 59.3.2"),
-            coverage: Coverage {
-                row_count: rows,
-                row_group_count: 1,
-            },
-            text_bpv: chunk_compressed_bytes as f64 / rows.max(1) as f64,
-        }
-    }
-
-    /// The same test sample, with a chunk that wrote a dictionary page of
-    /// `page_size` bytes and fell back to `PLAIN` data pages.
-    #[cfg(test)]
-    pub(crate) fn with_dictionary_page(mut self, page_size: usize) -> Self {
-        self.chunk_has_dictionary = true;
-        self.chunk_dictionary_page_size = Some(page_size);
-        self.chunk_fell_back = Some(true);
-        self
-    }
-
-    /// The same test sample, with a chunk whose recorded bounds hold
-    /// `bytes` past the truncation length.
-    #[cfg(test)]
-    pub(crate) fn with_stats_excess(mut self, bytes: u64) -> Self {
-        self.stats_excess_bytes = bytes;
-        self
-    }
-
-    /// The same test sample, with a chunk the footer prices at `bytes`.
-    #[cfg(test)]
-    pub(crate) fn with_chunk_compressed_bytes(mut self, bytes: u64) -> Self {
-        self.chunk_compressed_bytes = bytes;
-        self
-    }
-
-    /// One potential suggestion, on the column's own name and context.
-    fn candidate(&self, rule: &'static str, finding: Finding) -> v1::Suggestion {
-        let remedy = remedy_text(
-            self.writer_kind(),
-            self.leaf,
-            &finding.remedies,
-            &finding.advice,
-        );
-        v1::Suggestion {
-            name: v1::name::suggestion(self.blob, self.leaf, rule),
-            rule: rule.to_string(),
-            column: self.leaf.to_string(),
-            table: self.column.table.clone(),
-            partition: None,
-            sample_rate: self.column.sample_rate,
-            size_bytes: self.column.size_bytes,
-            writer: self.writer.map(ToString::to_string),
-            message: finding.message,
-            remedy,
-            remedies: finding.remedies,
-            verified: None,
-            savings_bytes: None,
-            sample_row_count: Some(self.coverage.row_count),
-            sample_row_group_count: Some(self.coverage.row_group_count),
-        }
+    /// The rows and row groups the sample covers.
+    fn coverage(&self) -> Coverage {
+        self.parquet.coverage()
     }
 }
 
-/// What a rule found and how to measure its rewrite.
+/// The sample chunk's bytes per non-null value, or per footer value when the
+/// representative chunk is empty.
+fn text_bpv(chunk: &ChunkFacts, mass: &v1::Bytemass) -> Option<f64> {
+    if chunk.compressed_bytes > 0 && chunk.non_null_value_count > 0 {
+        return Some(chunk.compressed_bytes as f64 / chunk.non_null_value_count as f64);
+    }
+    let compressed_bytes = mass.compressed_bytes?;
+    let value_count = mass.value_count?;
+    let non_null_values = match mass.null_count {
+        Some(nulls) => value_count.saturating_sub(nulls),
+        None => value_count,
+    };
+    (non_null_values > 0).then(|| compressed_bytes as f64 / non_null_values as f64)
+}
+
+/// What one rule's control proved about one column.
 pub(crate) struct Finding {
     pub(crate) message: String,
-    /// The same advice as one setting per engine, so a reader can apply it in
-    /// whichever engine compacts the table.
-    pub(crate) remedies: Vec<v1::Remedy>,
-    /// How the one-line remedy reads in each writer's terms.
-    pub(crate) advice: RemedyAdvice,
     pub(crate) measure: Measure,
+    /// The rule-specific values its target's setting needs.
+    pub(crate) detail: Detail,
 }
 
-/// The fraction of non-null values that are distinct.
-fn distinct_share<T: Eq + Hash>(values: impl Iterator<Item = Option<T>>) -> f64 {
-    let mut distinct = HashSet::new();
-    let mut total = 0usize;
-    for value in values {
-        let Some(value) = value else { continue };
-        total += 1;
-        distinct.insert(value);
+/// The rule-specific values a target's setting names.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Detail {
+    /// The setting needs nothing beyond the leaf name.
+    #[default]
+    Plain,
+    /// A UUID leaf, and whether its values carry the UUID version and variant.
+    Uuid { annotated: bool },
+    /// Numeric text, and whether any value spells a decimal.
+    Numeric { doubles: bool },
+    /// A decimal leaf narrowed to an `INT32` or an `INT64`.
+    Decimal { int64: bool },
+    /// A chunk that fell back from a dictionary page of this size.
+    DictionaryFallback { cap: usize },
+}
+
+/// Where a rule's knob lives for a target.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Scope {
+    /// A per-column option: one suggestion per column.
+    Column,
+    /// A file- or table-wide option: one suggestion for all verified columns.
+    File,
+}
+
+/// A rule's controlled measurement of its rewrite.
+pub(crate) type Measure = fn(&ColumnSample<'_>) -> Result<Option<Measurement>, Error>;
+
+/// A rule: the detection that makes a column a candidate, the control that
+/// verifies it, and the settings its rewrite names.
+pub(crate) struct Rule {
+    pub(crate) id: &'static str,
+    /// The rule reads the leaf's decoded values. Such a rule runs on scalar
+    /// leaves only, because a repeated leaf's values are nested; a rule that
+    /// reads only page headers, raw page bytes, or footer facts runs on any
+    /// leaf, repeated ones included.
+    pub(crate) values: bool,
+    pub(crate) detect: fn(&ColumnSample<'_>) -> Option<Finding>,
+    /// Where the rule's knob lives on `target`; `None` when the target has no
+    /// setting for it.
+    pub(crate) scope: fn(Target, Choice) -> Option<Scope>,
+    /// The target's setting for the rule's verified columns: one column for a
+    /// per-column knob, the whole group for a file-wide one.
+    pub(crate) setting: fn(Target, &[&Verified<'_>]) -> Option<String>,
+}
+
+/// A verified saving, ready to become a suggestion.
+pub(crate) struct Verified<'a> {
+    pub(crate) rule: &'static str,
+    pub(crate) blob: &'a v1::Blob,
+    pub(crate) leaf: &'a str,
+    pub(crate) column: &'a v1::Column,
+    pub(crate) coverage: Coverage,
+    pub(crate) message: String,
+    pub(crate) saving: u64,
+    pub(crate) detail: Detail,
+    pub(crate) choice: Choice,
+}
+
+/// The rules, in priority order. The first that detects a column and verifies
+/// a saving claims it, so a column's bytes are priced once and two rules never
+/// count the same saving.
+///
+/// The rules that change a column's type (`uuid-text`, `base64-text`,
+/// `text-timestamp`, `int96-timestamp`, `numeric-text`, `int64-narrow`,
+/// `decimal-narrow`) outrank `codec`, because a value stored at a width or in a
+/// shape it does not need beats any codec. `codec` outranks `page-size`: a
+/// weaker codec is the larger win, while a zstd chunk's tiny pages still earn
+/// it. `delta-integer` outranks the narrowing rules because packed deltas on a
+/// dense column beat a narrower plain width; the narrowing rules outrank the
+/// dictionary rules because a dictionary is only what a writer reaches for
+/// after the width is decided. `delta-text-encoding` follows the dictionary
+/// rules — a dictionary is the writer's own answer to repeated text — and
+/// `dictionary-fallback` follows it, since a fallen-back chunk is first a
+/// dictionary question. `stats-truncated` is orthogonal: it reads only the
+/// footer and claims nothing.
+pub(crate) const RULES: &[Rule] = &[
+    Rule {
+        id: UUID_TEXT_RULE,
+        values: true,
+        detect: uuid::detect,
+        scope: uuid::scope,
+        setting: uuid::setting,
+    },
+    Rule {
+        id: BASE64_TEXT_RULE,
+        values: true,
+        detect: base64::detect,
+        scope: base64::scope,
+        setting: base64::setting,
+    },
+    Rule {
+        id: TEXT_TIMESTAMP_RULE,
+        values: true,
+        detect: text_timestamp::detect,
+        scope: text_timestamp::scope,
+        setting: text_timestamp::setting,
+    },
+    Rule {
+        id: INT96_TIMESTAMP_RULE,
+        values: true,
+        detect: int96::detect,
+        scope: int96::scope,
+        setting: int96::setting,
+    },
+    Rule {
+        id: NUMERIC_TEXT_RULE,
+        values: true,
+        detect: numeric_text::detect,
+        scope: numeric_text::scope,
+        setting: numeric_text::setting,
+    },
+    Rule {
+        id: INT64_NARROW_RULE,
+        values: true,
+        detect: int64_narrow::detect,
+        scope: int64_narrow::scope,
+        setting: int64_narrow::setting,
+    },
+    Rule {
+        id: DECIMAL_NARROW_RULE,
+        values: true,
+        detect: decimal_narrow::detect,
+        scope: decimal_narrow::scope,
+        setting: decimal_narrow::setting,
+    },
+    Rule {
+        id: CODEC_RULE,
+        values: false,
+        detect: codec::detect,
+        scope: codec::scope,
+        setting: codec::setting,
+    },
+    Rule {
+        id: PAGE_SIZE_RULE,
+        values: true,
+        detect: page_size::detect,
+        scope: page_size::scope,
+        setting: page_size::setting,
+    },
+    Rule {
+        id: DELTA_INTEGER_RULE,
+        values: true,
+        detect: delta_integer::detect,
+        scope: delta_integer::scope,
+        setting: delta_integer::setting,
+    },
+    Rule {
+        id: DELTA_TEXT_ENCODING_RULE,
+        values: true,
+        detect: delta_text::detect,
+        scope: delta_text::scope,
+        setting: delta_text::setting,
+    },
+    Rule {
+        id: DICTIONARY_UNIQUE_RULE,
+        values: true,
+        detect: dictionary::detect_unique,
+        scope: dictionary::unique_scope,
+        setting: dictionary::unique_setting,
+    },
+    Rule {
+        id: DICTIONARY_MISSING_RULE,
+        values: true,
+        detect: dictionary::detect_missing,
+        scope: dictionary::missing_scope,
+        setting: dictionary::missing_setting,
+    },
+    Rule {
+        id: DICTIONARY_FALLBACK_RULE,
+        values: true,
+        detect: dictionary_fallback::detect,
+        scope: dictionary_fallback::scope,
+        setting: dictionary_fallback::setting,
+    },
+    Rule {
+        id: STATS_TRUNCATED_RULE,
+        values: false,
+        detect: stats::detect,
+        scope: stats::scope,
+        setting: stats::setting,
+    },
+];
+
+/// The rule with this id, when this build has it.
+fn rule(id: &str) -> Option<&'static Rule> {
+    RULES.iter().find(|rule| rule.id == id)
+}
+
+/// Detect and measure every rule, in priority order, over the sample's
+/// columns.
+fn lint_columns<'a>(
+    parquet: &'a ParquetSample,
+    measured: &'a crate::bytemass::MeasuredFile,
+    target: Target,
+) -> Result<Vec<Verified<'a>>, Error> {
+    let large_file = measured
+        .blob
+        .size_bytes
+        .is_some_and(|bytes| bytes >= LARGE_FILE_BYTES);
+    let mut claimed = vec![false; measured.columns.len()];
+    let mut verified = Vec::new();
+
+    for (at, column) in measured.columns.iter().enumerate() {
+        if large_file && !clears_noise_floor(column) {
+            continue;
+        }
+        let Some(sample) = ColumnSample::read(parquet, &measured.blob, column, at)? else {
+            continue;
+        };
+        let outcomes = [
+            first_rule(&sample, target, &mut claimed[at])?,
+            stats_outcome(&sample, target)?,
+        ];
+        for outcome in outcomes.into_iter().flatten() {
+            verified.push(Verified {
+                rule: outcome.rule,
+                blob: sample.blob,
+                leaf: sample.leaf,
+                column: sample.column,
+                coverage: sample.coverage(),
+                message: outcome.message,
+                saving: outcome.saving,
+                detail: outcome.detail,
+                choice: outcome.choice,
+            });
+        }
     }
-    distinct.len() as f64 / total.max(1) as f64
+
+    Ok(verified)
+}
+
+/// The first rule that detects `sample` and proves a saving, if any.
+fn first_rule(
+    sample: &ColumnSample<'_>,
+    target: Target,
+    claimed: &mut bool,
+) -> Result<Option<Outcome>, Error> {
+    if *claimed {
+        return Ok(None);
+    }
+    let scalar = sample.column.max_repetition_level == Some(0);
+    for rule in RULES.iter().filter(|rule| rule.id != STATS_TRUNCATED_RULE) {
+        if rule.values && !scalar {
+            continue;
+        }
+        if (rule.scope)(target, Choice::None).is_none() {
+            continue;
+        }
+        if rule.values {
+            sample.ensure_cells()?;
+        }
+        let Some(outcome) = measure_rule(rule, sample, target)? else {
+            continue;
+        };
+        *claimed = true;
+        return Ok(Some(outcome));
+    }
+    Ok(None)
+}
+
+/// `stats-truncated`, the one rule that does not claim its column.
+fn stats_outcome(sample: &ColumnSample<'_>, target: Target) -> Result<Option<Outcome>, Error> {
+    let Some(rule) = rule(STATS_TRUNCATED_RULE) else {
+        return Ok(None);
+    };
+    if (rule.scope)(target, Choice::None).is_none() {
+        return Ok(None);
+    }
+    measure_rule(rule, sample, target)
+}
+
+/// One rule's detection and control over `sample`, when the control proves a
+/// saving its target can name.
+fn measure_rule(
+    rule: &Rule,
+    sample: &ColumnSample<'_>,
+    target: Target,
+) -> Result<Option<Outcome>, Error> {
+    let Some(finding) = (rule.detect)(sample) else {
+        return Ok(None);
+    };
+    let Some(measurement) = (finding.measure)(sample)? else {
+        return Ok(None);
+    };
+    // The winning arm is the rule's own choice, and a target with no setting
+    // for it has nothing to suggest: the column stays free for the rules below.
+    if (rule.scope)(target, measurement.choice).is_none() {
+        return Ok(None);
+    }
+    let Some(saving) = saving(&measurement, compressed_bytes(sample.column)) else {
+        return Ok(None);
+    };
+    Ok(Some(Outcome {
+        rule: rule.id,
+        message: verdict_message(&finding.message, &measurement, saving),
+        saving,
+        detail: finding.detail,
+        choice: measurement.choice,
+    }))
+}
+
+/// One rule's verified win over one column.
+struct Outcome {
+    rule: &'static str,
+    message: String,
+    saving: u64,
+    detail: Detail,
+    choice: Choice,
+}
+
+/// The candidate's conservative saving, when the control proves one.
+fn saving(measurement: &Measurement, compressed_bytes: u64) -> Option<u64> {
+    if let Some(saving) = measurement.exact_saving {
+        return (saving > 0).then_some(saving);
+    }
+    if measurement.ratio_low <= 0.0 {
+        return None;
+    }
+    let saving = (compressed_bytes as f64 * measurement.ratio_low)
+        .round()
+        .max(0.0) as u64;
+    (saving > 0).then_some(saving)
+}
+
+/// The detection evidence and the control's verdict, in one line.
+fn verdict_message(headline: &str, measurement: &Measurement, saving: u64) -> String {
+    let low = measurement.ratio_low * 100.0;
+    let high = measurement.ratio_high * 100.0;
+    let share = if (high - low).abs() < 0.5 {
+        format!("{low:.0}%")
+    } else {
+        format!("{low:.0}%-{high:.0}%")
+    };
+    let mut message = format!("{headline}; {share} smaller at {}", measurement.levels);
+    if saving < NOISE_FLOOR_BYTES {
+        message.push_str(&format!("; {saving} bytes is below the 64 KiB noise floor"));
+    }
+    message
+}
+
+/// Sort the verified columns by saving and turn them into suggestions.
+fn emit(verified: &[Verified<'_>], target: Target) -> Vec<v1::Suggestion> {
+    let mut suggestions = Vec::new();
+    for entry in verified {
+        let Some(rule) = rule(entry.rule) else {
+            continue;
+        };
+        if (rule.scope)(target, entry.choice) != Some(Scope::Column) {
+            continue;
+        }
+        if let Some(setting) = (rule.setting)(target, &[entry]) {
+            suggestions.push(column_suggestion(entry, setting));
+        }
+    }
+    for rule in RULES {
+        let entries: Vec<&Verified<'_>> = verified
+            .iter()
+            .filter(|entry| {
+                entry.rule == rule.id && (rule.scope)(target, entry.choice) == Some(Scope::File)
+            })
+            .collect();
+        if entries.is_empty() {
+            continue;
+        }
+        if let Some(setting) = (rule.setting)(target, &entries) {
+            suggestions.push(file_suggestion(rule.id, &entries, setting));
+        }
+    }
+    suggestions.sort_by(|left, right| {
+        right
+            .savings_bytes
+            .cmp(&left.savings_bytes)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    suggestions
+}
+
+/// One per-column suggestion.
+fn column_suggestion(entry: &Verified<'_>, remedy: String) -> v1::Suggestion {
+    v1::Suggestion {
+        name: v1::name::suggestion(&entry.blob.name, entry.leaf, entry.rule),
+        rule: entry.rule.to_string(),
+        column: entry.leaf.to_string(),
+        table: entry.column.table.clone(),
+        partition: None,
+        sample_rate: entry.column.sample_rate,
+        size_bytes: entry.column.size_bytes,
+        writer: entry.blob.writer.clone(),
+        message: entry.message.clone(),
+        remedy,
+        savings_bytes: Some(entry.saving),
+        sample_row_count: Some(entry.coverage.row_count),
+        sample_row_group_count: Some(entry.coverage.row_group_count),
+    }
+}
+
+/// One file- or table-wide suggestion over every verified column of a rule.
+fn file_suggestion(
+    rule_id: &'static str,
+    entries: &[&Verified<'_>],
+    remedy: String,
+) -> v1::Suggestion {
+    let first = entries[0];
+    let saving: u64 = entries.iter().map(|entry| entry.saving).sum();
+    let message = match entries.len() {
+        1 => format!("{}: {}", first.leaf, first.message),
+        count => format!(
+            "{count} columns ({}): saves {saving} bytes across file",
+            leaf_list(entries)
+        ),
+    };
+    v1::Suggestion {
+        name: v1::name::blob_suggestion(&first.blob.name, rule_id),
+        rule: rule_id.to_string(),
+        column: String::new(),
+        table: first.column.table.clone(),
+        partition: None,
+        sample_rate: first.column.sample_rate,
+        size_bytes: first.column.size_bytes,
+        writer: first.blob.writer.clone(),
+        message,
+        remedy,
+        savings_bytes: Some(saving),
+        sample_row_count: Some(first.coverage.row_count),
+        sample_row_group_count: Some(first.coverage.row_group_count),
+    }
+}
+
+/// Up to three column names, then `...` when more columns share the setting.
+fn leaf_list(entries: &[&Verified<'_>]) -> String {
+    let names: Vec<&str> = entries.iter().take(3).map(|entry| entry.leaf).collect();
+    let mut list = names.join(", ");
+    if entries.len() > names.len() {
+        list.push_str(", ...");
+    }
+    list
 }
 
 /// `leaf` as a Python string literal: a pyarrow setting takes its column keys
@@ -613,443 +983,6 @@ pub(crate) fn py_string(leaf: &str) -> String {
     }
     literal.push('\'');
     literal
-}
-
-/// A rule's remedy table: one engine and the setting that fixes its column.
-pub(crate) fn remedy_table(
-    rows: impl IntoIterator<Item = (&'static str, String)>,
-) -> Vec<v1::Remedy> {
-    rows.into_iter()
-        .map(|(engine, setting)| v1::Remedy::new(engine, setting))
-        .collect()
-}
-
-/// A rule's setting for `engine`, from its remedy table: empty when the engine
-/// has none.
-pub(crate) fn setting(remedies: &[v1::Remedy], engine: &str) -> String {
-    remedies
-        .iter()
-        .find(|remedy| remedy.engine == engine)
-        .map_or_else(String::new, |remedy| remedy.setting.clone())
-}
-
-/// How one rule's one-line remedy reads in each writer's terms.
-///
-/// The rule's remedy table already names a setting per engine; this picks the
-/// one the file's writer actually has and wraps it in the rule's own wording.
-/// A wording is a template: `{lead}` is the rule's lead clause, `{leaf}` the
-/// column name, and `{setting}` the writer's own setting.
-#[derive(Clone, Copy)]
-pub(crate) struct RemedyAdvice {
-    /// The clause the writer's setting follows; empty when it stands alone.
-    lead: &'static str,
-    /// The engine Photon forwards (unverified): `delta` for a file-level
-    /// setting, `spark` for a per-column one.
-    photon: &'static str,
-    /// The engine a writer this crate does not classify takes.
-    other: &'static str,
-    /// A writer whose remedy is not `lead` + its setting, and its wording.
-    wordings: [Option<&'static str>; Writer::COUNT],
-}
-
-impl RemedyAdvice {
-    /// The common shape: `lead` then the writer's setting, Photon forwarding
-    /// `photon`'s key, and a writer this crate does not classify taking
-    /// `iceberg`'s.
-    pub(crate) const fn new(lead: &'static str, photon: &'static str) -> Self {
-        Self {
-            lead,
-            photon,
-            other: "iceberg",
-            wordings: [None; Writer::COUNT],
-        }
-    }
-
-    /// The same, with a writer this crate does not classify taking `engine`'s
-    /// setting.
-    pub(crate) const fn other(mut self, engine: &'static str) -> Self {
-        self.other = engine;
-        self
-    }
-
-    /// The same, with `writer`'s remedy spelled out.
-    pub(crate) const fn wording(mut self, writer: Writer, wording: &'static str) -> Self {
-        self.wordings[writer.index()] = Some(wording);
-        self
-    }
-
-    /// A remedy that is the same sentence for every writer.
-    pub(crate) const fn sentence(sentence: &'static str) -> Self {
-        Self {
-            lead: "",
-            photon: "spark",
-            other: "iceberg",
-            wordings: [Some(sentence); Writer::COUNT],
-        }
-    }
-}
-
-/// The one-line remedy for `writer`, from the rule's advice and remedy table.
-pub(super) fn remedy_text(
-    writer: Writer,
-    leaf: &str,
-    remedies: &[v1::Remedy],
-    advice: &RemedyAdvice,
-) -> String {
-    let engine = match writer {
-        Writer::ParquetMr => "spark",
-        Writer::Photon => advice.photon,
-        Writer::ArrowCpp => "pyarrow",
-        Writer::ArrowRs => "parquet-rs",
-        Writer::Other => advice.other,
-    };
-    let setting = setting(remedies, engine);
-    let default = match advice.lead.is_empty() {
-        true => "{setting}",
-        false => "{lead}: {setting}",
-    };
-    let wording = advice.wordings[writer.index()].unwrap_or(default);
-    let line = fill(wording, advice.lead, leaf, &setting);
-    match (writer, advice.wordings[writer.index()]) {
-        // Photon forwards the parquet-mr keys, and whether it honors them is
-        // unverified.
-        (Writer::Photon, None) => format!("{line} (Photon forwarding unverified)"),
-        _ => line,
-    }
-}
-
-/// `template` with its keys replaced in one pass, so a column name that spells
-/// one of them is not substituted a second time.
-fn fill(template: &str, lead: &str, leaf: &str, setting: &str) -> String {
-    let mut filled = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(at) = rest.find('{') {
-        filled.push_str(&rest[..at]);
-        rest = &rest[at..];
-        if let Some(tail) = rest.strip_prefix("{lead}") {
-            filled.push_str(lead);
-            rest = tail;
-        } else if let Some(tail) = rest.strip_prefix("{leaf}") {
-            filled.push_str(leaf);
-            rest = tail;
-        } else if let Some(tail) = rest.strip_prefix("{setting}") {
-            filled.push_str(setting);
-            rest = tail;
-        } else {
-            filled.push('{');
-            rest = &rest[1..];
-        }
-    }
-    filled.push_str(rest);
-    filled
-}
-
-/// A rule's controlled measurement of its rewrite.
-pub(crate) type Measure = fn(&ColumnSample<'_>) -> Result<Option<Measurement>, Error>;
-
-/// A rule: the detection that makes a column a candidate, and the control that
-/// verifies it.
-pub(crate) struct Rule {
-    pub(crate) id: &'static str,
-    /// The rule reads the leaf's decoded values. Such a rule runs on scalar
-    /// leaves only, because a repeated leaf's values are nested; a rule that
-    /// reads only page headers, raw page bytes, or footer facts runs on any
-    /// leaf, repeated ones included.
-    pub(crate) values: bool,
-    pub(crate) detect: fn(&ColumnSample<'_>) -> Option<Finding>,
-}
-
-/// The rules, in priority order. The first that detects a column wins, so a
-/// column's bytes are priced once and two rules never count the same saving.
-///
-/// `codec-zstd` outranks the encoding rules because its win is the larger one:
-/// a snappy or uncompressed file's 35-60% codec upgrade must not be masked by a
-/// 0-1% dictionary or Delta encoding tweak. A zstd file never reaches it, so
-/// its columns fall through to the encoding rules. The rules that change a
-/// column's type (`uuid-text`, `base64-text`, `numeric-text`, `text-timestamp`,
-/// `int64-narrow`, `decimal-narrow`) outrank it, because a value stored at a
-/// width or in a shape it does not need beats any codec; `stats-truncated`
-/// comes last, because its few hundred footer bytes are the smallest win a
-/// column can have. `delta-integer` outranks the narrowing rules because packed
-/// deltas on a dense column beat a narrower plain width; the narrowing rules
-/// outrank the dictionary rules because a dictionary is only what a writer
-/// reaches for after the width is decided. `delta-text-encoding` follows the
-/// dictionary rules — a dictionary is the writer's own answer to repeated
-/// text — and prices both Delta encodings and the shared-prefix one.
-/// `page-size` follows `codec-zstd`: a weaker codec is
-/// the larger win, while a zstd chunk's tiny pages still earn it.
-pub(crate) const RULES: &[Rule] = &[
-    Rule {
-        id: UUID_TEXT_RULE,
-        values: true,
-        detect: uuid::detect,
-    },
-    Rule {
-        id: BASE64_TEXT_RULE,
-        values: true,
-        detect: base64::detect,
-    },
-    Rule {
-        id: INT96_TIMESTAMP_RULE,
-        values: true,
-        detect: int96::detect,
-    },
-    Rule {
-        id: TEXT_TIMESTAMP_RULE,
-        values: true,
-        detect: text_timestamp::detect,
-    },
-    Rule {
-        id: NUMERIC_TEXT_RULE,
-        values: true,
-        detect: numeric_text::detect,
-    },
-    Rule {
-        id: CODEC_ZSTD_RULE,
-        values: false,
-        detect: codec::detect,
-    },
-    Rule {
-        id: PAGE_SIZE_RULE,
-        values: true,
-        detect: page_size::detect,
-    },
-    Rule {
-        id: DELTA_INTEGER_RULE,
-        values: true,
-        detect: delta_integer::detect,
-    },
-    Rule {
-        id: INT64_NARROW_RULE,
-        values: true,
-        detect: int64_narrow::detect,
-    },
-    Rule {
-        id: DECIMAL_NARROW_RULE,
-        values: true,
-        detect: decimal_narrow::detect,
-    },
-    Rule {
-        id: DICTIONARY_UNIQUE_RULE,
-        values: true,
-        detect: dictionary::detect_unique,
-    },
-    Rule {
-        id: DICTIONARY_MISSING_RULE,
-        values: true,
-        detect: dictionary::detect_missing,
-    },
-    Rule {
-        id: DELTA_TEXT_ENCODING_RULE,
-        values: true,
-        detect: delta_text::detect,
-    },
-    Rule {
-        id: DICTIONARY_FALLBACK_RULE,
-        values: true,
-        detect: dictionary_fallback::detect,
-    },
-    Rule {
-        id: STATS_TRUNCATED_RULE,
-        values: false,
-        detect: stats::detect,
-    },
-];
-
-/// The rule with this id, when this build has it.
-fn rule(id: &str) -> Option<&'static Rule> {
-    RULES.iter().find(|rule| rule.id == id)
-}
-
-/// One in-memory Parquet file, loaded once to list or verify column
-/// suggestions.
-///
-/// Both `list suggestions` and `get suggestion` work on one local Parquet file.
-/// Loading its bytes and parsing its footer and optional offset index once in
-/// memory avoids reopening the file per column or per candidate.
-pub struct Linter {
-    measured: crate::bytemass::MeasuredFile,
-    parquet: ParquetSample,
-}
-
-impl Linter {
-    /// Load `path` into memory once and parse its footer.
-    ///
-    /// When `blob_name` is given, emitted suggestions carry that blob name
-    /// instead of `blobs/file/{path}`.
-    ///
-    /// # Errors
-    /// Fails when `path` cannot be read, `blob_name` is not a valid blob name,
-    /// or the file is not valid Parquet.
-    pub fn open(path: &Path, blob_name: Option<&str>) -> Result<Self, Error> {
-        let resolved_blob = match blob_name {
-            Some(name) => name.to_owned(),
-            None => {
-                let text = path.to_str().ok_or_else(|| {
-                    Error::Invalid(format!("{} is not a UTF-8 path", path.display()))
-                })?;
-                v1::name::blob_name(text)
-            }
-        };
-        let bytes = Bytes::from(std::fs::read(path).map_err(ParquetError::Io)?);
-        Self::from_bytes(bytes, &resolved_blob)
-    }
-
-    /// Parse an in-memory Parquet buffer once under `blob_name`.
-    ///
-    /// # Errors
-    /// Fails when `blob_name` is not a valid blob name or `bytes` is not valid
-    /// Parquet.
-    pub fn from_bytes(bytes: Bytes, blob_name: &str) -> Result<Self, Error> {
-        let size_bytes = bytes.len() as u64;
-        let (parquet, footer_bytes) = ParquetSample::new(bytes)?;
-        let mut measured = crate::bytemass::measure_metadata(
-            blob_name,
-            size_bytes,
-            footer_bytes,
-            parquet.metadata(),
-        )?;
-        for column in &mut measured.columns {
-            column.size_bytes = measured.blob.size_bytes;
-        }
-        Ok(Self { measured, parquet })
-    }
-
-    /// The rule-facing sample of `column`, with its cells decoded when
-    /// `decode_cells` asks for them. `None` when the column has no leaf in the
-    /// file or the sample has no non-null value.
-    fn sample<'a>(
-        &'a self,
-        column: &'a v1::Column,
-        decode_cells: bool,
-    ) -> Result<Option<ColumnSample<'a>>, Error> {
-        ColumnSample::read(&self.parquet, &self.measured.blob, column, decode_cells)
-    }
-
-    /// The column a suggestion names, when the file has it.
-    fn column(&self, leaf: &str) -> Result<&v1::Column, Error> {
-        self.parquet
-            .column_index(leaf)
-            .and_then(|at| self.measured.columns.get(at))
-            .ok_or_else(|| Error::Invalid(format!("the file has no column `{leaf}`")))
-    }
-
-    /// List potential storage suggestions for the loaded Parquet file.
-    ///
-    /// No rewrite is encoded here: [`Self::verify`] does that. A 1 MiB+ file
-    /// skips columns whose chunk cannot clear the noise floor without decoding
-    /// them; a repeated leaf is measured only by the rules that read its pages
-    /// and footer.
-    ///
-    /// # Errors
-    /// Fails when a target column chunk cannot be decoded.
-    pub fn list_suggestions(&self) -> Result<Vec<v1::Suggestion>, Error> {
-        let blob = &self.measured.blob;
-        let large_file = blob
-            .size_bytes
-            .is_some_and(|bytes| bytes >= LARGE_FILE_BYTES);
-        let mut candidates = Vec::new();
-
-        for column in &self.measured.columns {
-            if large_file && !clears_noise_floor(column) {
-                continue;
-            }
-            let scalar = column.max_repetition_level == Some(0);
-            let Some(sample) = self.sample(column, decode_cells(column, true))? else {
-                continue;
-            };
-            let Some(suggestion) = RULES.iter().find_map(|rule| {
-                if rule.values && !scalar {
-                    return None;
-                }
-                let finding = (rule.detect)(&sample)?;
-                Some(sample.candidate(rule.id, finding))
-            }) else {
-                continue;
-            };
-            candidates.push((compressed_bytes(column), suggestion));
-        }
-
-        candidates.sort_by(|left, right| {
-            right
-                .0
-                .cmp(&left.0)
-                .then_with(|| left.1.column.cmp(&right.1.column))
-        });
-        Ok(candidates
-            .into_iter()
-            .map(|(_, suggestion)| suggestion)
-            .collect())
-    }
-
-    /// Measure one potential suggestion against its control on the loaded
-    /// Parquet file.
-    ///
-    /// # Errors
-    /// Fails when the suggestion is invalid, its rule is unknown, or its
-    /// column chunk cannot be read.
-    pub fn verify(&self, candidate: &v1::Suggestion) -> Result<v1::Suggestion, Error> {
-        let (_, _, column_name, rule_id) = parse_suggestion_name(candidate)?;
-        let blob = &self.measured.blob;
-        let rule = rule(&rule_id).ok_or_else(|| Error::Rule(rule_id.clone()))?;
-        let column = self.column(&column_name)?;
-        let scalar = column.max_repetition_level == Some(0);
-        if rule.values && !scalar {
-            return Ok(reject(
-                candidate,
-                &column_name,
-                &rule_id,
-                blob,
-                None,
-                "the column is repeated; this rule reads scalar values only",
-            ));
-        }
-        let coverage = self.parquet.coverage();
-        let Some(sample) = self.sample(column, decode_cells(column, rule.values))? else {
-            return Ok(reject(
-                candidate,
-                &column_name,
-                &rule_id,
-                blob,
-                Some(coverage),
-                "the sample has no non-null value",
-            ));
-        };
-        let Some(finding) = (rule.detect)(&sample) else {
-            return Ok(reject(
-                candidate,
-                &column_name,
-                &rule_id,
-                blob,
-                Some(coverage),
-                "the rule no longer detects this column",
-            ));
-        };
-        let measurement = (finding.measure)(&sample)?;
-        Ok(enriched(
-            candidate,
-            (&column_name, &rule_id),
-            blob,
-            coverage,
-            finding,
-            measurement,
-            compressed_bytes(column),
-        ))
-    }
-}
-
-/// Whether a rule needs the chunk's cells decoded: a rule that reads values
-/// does, and so does a sample whose non-null count the footer cannot give
-/// exactly (the sample needs the row count to scale its bytes per value).
-fn decode_cells(column: &v1::Column, values: bool) -> bool {
-    let scalar = column.max_repetition_level == Some(0);
-    let exact_footer_non_null = column.max_definition_level == Some(0)
-        || column
-            .mass
-            .as_ref()
-            .and_then(|mass| mass.null_count)
-            .is_some();
-    values || (scalar && !exact_footer_non_null)
 }
 
 /// The column's compressed bytes, as its footer mass records them.
@@ -1072,727 +1005,13 @@ fn clears_noise_floor(column: &v1::Column) -> bool {
         .is_none_or(|bytes| bytes >= NOISE_FLOOR_BYTES)
 }
 
-/// The candidate's validated name fields: service, locator, column, and rule.
-fn parse_suggestion_name(
-    candidate: &v1::Suggestion,
-) -> Result<(String, String, String, String), Error> {
-    let (service, locator, column_name, rule_id) = v1::Suggestion::parse_name(&candidate.name)
-        .ok_or_else(|| Error::Invalid(format!("not a suggestion name: {}", candidate.name)))?;
-    if (!candidate.column.is_empty() && candidate.column != column_name)
-        || (!candidate.rule.is_empty() && candidate.rule != rule_id)
-    {
-        return Err(Error::Invalid(format!(
-            "the suggestion name names `{column_name}` / `{rule_id}`, its fields say `{}` / `{}`",
-            candidate.column, candidate.rule
-        )));
-    }
-    Ok((service, locator, column_name, rule_id))
-}
-
-/// The candidate on the file's own terms: its name fields, writer, and size.
-fn rebased(
-    candidate: &v1::Suggestion,
-    column_name: &str,
-    rule_id: &str,
-    blob: &v1::Blob,
-) -> v1::Suggestion {
-    let mut rebased = candidate.clone();
-    rebased.column = column_name.to_owned();
-    rebased.rule = rule_id.to_owned();
-    rebased.writer = blob.writer.clone();
-    rebased.size_bytes = blob.size_bytes;
-    rebased
-}
-
-/// The candidate's sample coverage, when the control got as far as a sample.
-fn apply_coverage(mut suggestion: v1::Suggestion, coverage: Coverage) -> v1::Suggestion {
-    suggestion.sample_row_count = Some(coverage.row_count);
-    suggestion.sample_row_group_count = Some(coverage.row_group_count);
-    suggestion
-}
-
-/// A candidate the control could not confirm as it stands.
-fn reject(
-    candidate: &v1::Suggestion,
-    column_name: &str,
-    rule_id: &str,
-    blob: &v1::Blob,
-    coverage: Option<Coverage>,
-    reason: &str,
-) -> v1::Suggestion {
-    let mut rejected = rebased(candidate, column_name, rule_id, blob);
-    if let Some(coverage) = coverage {
-        rejected = apply_coverage(rejected, coverage);
-    }
-    rejected.verified = Some(false);
-    rejected.savings_bytes = None;
-    rejected.message = if candidate.message.is_empty() {
-        reason.to_owned()
-    } else {
-        format!("{}; {reason}", candidate.message)
-    };
-    rejected
-}
-
-/// A candidate the control measured.
-fn enriched(
-    candidate: &v1::Suggestion,
-    (column_name, rule_id): (&str, &str),
-    blob: &v1::Blob,
-    coverage: Coverage,
-    finding: Finding,
-    measurement: Option<Measurement>,
-    compressed_bytes: u64,
-) -> v1::Suggestion {
-    let mut enriched = apply_coverage(rebased(candidate, column_name, rule_id, blob), coverage);
-    enriched.remedies = finding.remedies;
-    enriched.remedy = remedy_text(
-        Writer::classify(blob.writer.as_deref()),
-        &enriched.column,
-        &enriched.remedies,
-        &finding.advice,
-    );
-    let Some(measurement) = measurement else {
-        enriched.verified = None;
-        enriched.savings_bytes = None;
-        enriched.message = format!(
-            "{}; not measurable at this sample: the writer cannot reproduce the file's codec",
-            finding.message
-        );
-        return enriched;
-    };
-    let saving = (compressed_bytes as f64 * measurement.ratio_low)
-        .round()
-        .max(0.0) as u64;
-    let verified = measurement.ratio_low > 0.0 && saving > 0;
-    enriched.verified = Some(verified);
-    enriched.savings_bytes = verified.then_some(saving);
-    enriched.message = format!(
-        "{}; {}",
-        finding.message,
-        verdict(&measurement, saving, verified)
-    );
-    enriched
-}
-
-/// The control's result in words.
-fn verdict(measurement: &Measurement, saving: u64, verified: bool) -> String {
-    let low = measurement.ratio_low * 100.0;
-    let high = measurement.ratio_high * 100.0;
-    if verified {
-        let smaller = if (high - low).abs() < 0.1 {
-            format!(
-                "the controlled rewrite is {}% smaller at {}",
-                percent(low),
-                measurement.levels
-            )
-        } else {
-            format!(
-                "the controlled rewrite is {}-{}% smaller at {}",
-                percent(low),
-                percent(high),
-                measurement.levels
-            )
-        };
-        if saving < NOISE_FLOOR_BYTES {
-            format!("{smaller}; {saving} bytes is below the 64 KiB noise floor")
-        } else {
-            smaller
-        }
-    } else if measurement.ratio_high <= 0.0 {
-        format!(
-            "the controlled rewrite is not smaller at {} (best {high:+.1}%)",
-            measurement.levels
-        )
-    } else if measurement.ratio_low <= 0.0 {
-        format!(
-            "the controlled rewrite wins only at some {} settings (best {}%)",
-            measurement.levels,
-            percent(high)
-        )
-    } else {
-        format!("the controlled rewrite saves only {saving} bytes, below the 64 KiB noise floor")
-    }
-}
-
 /// A percentage with enough precision to show a small win.
-fn percent(value: f64) -> String {
+pub(crate) fn percent(value: f64) -> String {
     if value < 0.1 {
         "<0.1".to_string()
     } else if value < 10.0 {
         format!("{value:.1}")
     } else {
         format!("{value:.0}")
-    }
-}
-
-/// Canonical UUID text for `value`, as the rule tests write it.
-#[cfg(test)]
-pub(crate) fn uuid_text(value: usize) -> String {
-    format!("{value:08x}-0000-4000-8000-{value:012x}")
-}
-
-/// The values as a decoded byte-array chunk, as the rule tests write it.
-#[cfg(test)]
-pub(crate) fn cells(values: &[String]) -> Vec<Option<ByteArray>> {
-    values
-        .iter()
-        .map(|value| Some(ByteArray::from(value.clone().into_bytes())))
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-    use std::path::Path;
-    use std::sync::Arc;
-
-    use base64::engine::general_purpose::STANDARD;
-    use base64::Engine as _;
-    use parquet::basic::{Compression, ZstdLevel};
-    use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
-    use parquet::file::properties::WriterProperties;
-    use parquet::file::writer::SerializedFileWriter;
-    use parquet::schema::parser::parse_message_type;
-
-    use super::{
-        cells, remedy_text, rule, setting, uuid_text, ColumnSample, ColumnValues, Linter,
-        RemedyAdvice, BASE64_TEXT_RULE, CODEC_ZSTD_RULE, DECIMAL_NARROW_RULE, DELTA_INTEGER_RULE,
-        DELTA_TEXT_ENCODING_RULE, DICTIONARY_FALLBACK_RULE, DICTIONARY_MISSING_RULE,
-        DICTIONARY_UNIQUE_RULE, INT64_NARROW_RULE, INT96_TIMESTAMP_RULE, NUMERIC_TEXT_RULE,
-        STATS_TRUNCATED_RULE, TEXT_TIMESTAMP_RULE, UUID_TEXT_RULE,
-    };
-    use crate::lint::writer::Writer;
-    use crate::v1;
-
-    /// A column of `physical_data_type` stored at `codec`: one chunk, one
-    /// scalar leaf.
-    fn column(physical_data_type: &str, codec: &str) -> v1::Column {
-        v1::Column {
-            physical_data_type: Some(physical_data_type.into()),
-            max_repetition_level: Some(0),
-            mass: Some(v1::Bytemass {
-                codec: Some(codec.into()),
-                ..v1::Bytemass::default()
-            }),
-            ..v1::Column::default()
-        }
-    }
-
-    /// Check `rule_id`'s finding on a sample of `values` from `column`.
-    fn check_values(
-        rule_id: &'static str,
-        column: &v1::Column,
-        values: ColumnValues<'_>,
-        dictionary: bool,
-        engines: &mut BTreeSet<String>,
-    ) {
-        let sample = ColumnSample::for_test_values(column, values, dictionary);
-        check(rule_id, &sample, engines);
-    }
-
-    /// Check a rule that decodes text values, on one `BYTE_ARRAY` chunk.
-    fn check_text(rule_id: &'static str, values: &[String], engines: &mut BTreeSet<String>) {
-        let cells = cells(values);
-        check_values(
-            rule_id,
-            &column("BYTE_ARRAY", "UNCOMPRESSED"),
-            ColumnValues::ByteArray(&cells),
-            false,
-            engines,
-        );
-    }
-
-    /// Check one rule's finding on `sample`, then check the suggestion it
-    /// makes: every remedy names an engine and a setting, and the record
-    /// round-trips through JSON with its remedies intact.
-    fn check(rule_id: &'static str, sample: &ColumnSample<'_>, engines: &mut BTreeSet<String>) {
-        let rule = rule(rule_id).expect("the rule exists");
-        let finding = (rule.detect)(sample).expect("the sample earns the rule");
-        assert!(!finding.remedies.is_empty(), "{rule_id} has no remedies");
-        let mut named: Vec<String> = Vec::new();
-        for remedy in &finding.remedies {
-            assert!(
-                !remedy.engine.is_empty(),
-                "{rule_id} has a remedy with no engine"
-            );
-            assert!(
-                !remedy.setting.is_empty(),
-                "{rule_id}'s {} remedy has no setting",
-                remedy.engine
-            );
-            assert!(
-                !named.contains(&remedy.engine),
-                "{rule_id} names {} twice",
-                remedy.engine
-            );
-            named.push(remedy.engine.clone());
-            engines.insert(remedy.engine.clone());
-        }
-        for writer in [
-            Writer::Photon,
-            Writer::ParquetMr,
-            Writer::ArrowCpp,
-            Writer::ArrowRs,
-            Writer::Other,
-        ] {
-            let line = remedy_text(writer, sample.leaf, &finding.remedies, &finding.advice);
-            assert!(!line.is_empty(), "{rule_id} has no {writer:?} remedy");
-            for key in ["{lead}", "{leaf}", "{setting}"] {
-                assert!(
-                    !line.contains(key),
-                    "{rule_id}'s {writer:?} remedy leaves `{key}`: {line}"
-                );
-            }
-            if finding.advice.wordings[writer.index()].is_some() {
-                continue;
-            }
-            let engine = match writer {
-                Writer::ParquetMr => "spark",
-                Writer::Photon => finding.advice.photon,
-                Writer::ArrowCpp => "pyarrow",
-                Writer::ArrowRs => "parquet-rs",
-                Writer::Other => finding.advice.other,
-            };
-            let advice = setting(&finding.remedies, engine);
-            assert!(
-                line.contains(&advice),
-                "{rule_id}'s {writer:?} remedy does not name `{advice}`: {line}"
-            );
-            if writer == Writer::Photon {
-                assert!(
-                    line.contains("unverified"),
-                    "{rule_id}'s Photon remedy does not say so: {line}"
-                );
-            }
-        }
-        let suggestion = sample.candidate(rule_id, finding);
-        assert_eq!(suggestion.remedies.len(), named.len(), "{rule_id}");
-        let json = serde_json::to_string(&suggestion).expect("a suggestion serializes");
-        let read: v1::Suggestion = serde_json::from_str(&json).expect("a suggestion parses");
-        assert_eq!(read, suggestion, "{rule_id}");
-    }
-
-    /// Every rule carries structured remedies, and together they name every
-    /// engine a table is compacted with.
-    #[test]
-    fn every_rule_populates_remedies_across_engines() {
-        let mut engines = BTreeSet::new();
-
-        let uuids: Vec<String> = (0..100).map(uuid_text).collect();
-        check_text(UUID_TEXT_RULE, &uuids, &mut engines);
-
-        let payloads: Vec<String> = (0..100u32)
-            .map(|value| {
-                let raw: Vec<u8> = (0..96u32)
-                    .map(|at| (value.wrapping_mul(31).wrapping_add(at * 7) % 251) as u8)
-                    .collect();
-                STANDARD.encode(&raw)
-            })
-            .collect();
-        check_text(BASE64_TEXT_RULE, &payloads, &mut engines);
-
-        check_values(
-            INT96_TIMESTAMP_RULE,
-            &column("INT96", "UNCOMPRESSED"),
-            ColumnValues::ByteArray(&[]),
-            false,
-            &mut engines,
-        );
-
-        let numbers: Vec<String> = (0..100)
-            .map(|value| (100_001 + value).to_string())
-            .collect();
-        check_text(NUMERIC_TEXT_RULE, &numbers, &mut engines);
-
-        let small: Vec<Option<i64>> = (0..100).map(|value| Some(value + 40_000)).collect();
-        check_values(
-            INT64_NARROW_RULE,
-            &column("INT64", "UNCOMPRESSED"),
-            ColumnValues::Int64(&small),
-            false,
-            &mut engines,
-        );
-
-        let mut decimal_column = column("FIXED_LEN_BYTE_ARRAY", "UNCOMPRESSED");
-        decimal_column.mass = Some(v1::Bytemass {
-            codec: Some("UNCOMPRESSED".into()),
-            logical_type: Some("DECIMAL(9,2)".into()),
-            ..v1::Bytemass::default()
-        });
-        let amounts: Vec<Option<ByteArray>> = (0..100)
-            .map(|value| {
-                Some(ByteArray::from(
-                    (1_000 + value as i64).to_be_bytes().to_vec(),
-                ))
-            })
-            .collect();
-        check_values(
-            DECIMAL_NARROW_RULE,
-            &decimal_column,
-            ColumnValues::ByteArray(&amounts),
-            false,
-            &mut engines,
-        );
-
-        check_values(
-            CODEC_ZSTD_RULE,
-            &column("BYTE_ARRAY", "SNAPPY"),
-            ColumnValues::ByteArray(&[]),
-            false,
-            &mut engines,
-        );
-
-        let unique_column = column("BYTE_ARRAY", "ZSTD");
-        let distinct: Vec<String> = (0..100).map(|value| format!("{value:016x}")).collect();
-        let distinct_cells = cells(&distinct);
-        check_values(
-            DICTIONARY_UNIQUE_RULE,
-            &unique_column,
-            ColumnValues::ByteArray(&distinct_cells),
-            true,
-            &mut engines,
-        );
-
-        let repeated: Vec<String> = (0..100)
-            .map(|value| format!("region-{:02}", value % 5))
-            .collect();
-        let repeated_cells = cells(&repeated);
-        check_values(
-            DICTIONARY_MISSING_RULE,
-            &unique_column,
-            ColumnValues::ByteArray(&repeated_cells),
-            false,
-            &mut engines,
-        );
-
-        check_values(
-            DELTA_TEXT_ENCODING_RULE,
-            &unique_column,
-            ColumnValues::ByteArray(&distinct_cells),
-            false,
-            &mut engines,
-        );
-
-        let dense: Vec<Option<i64>> = (0..100).map(|value| Some(i64::from(value))).collect();
-        check_values(
-            DELTA_INTEGER_RULE,
-            &column("INT64", "ZSTD"),
-            ColumnValues::Int64(&dense),
-            false,
-            &mut engines,
-        );
-
-        let fallen_back = ColumnSample::for_test_values(
-            &unique_column,
-            ColumnValues::ByteArray(&distinct_cells),
-            true,
-        )
-        .with_dictionary_page(4_096);
-        check(DICTIONARY_FALLBACK_RULE, &fallen_back, &mut engines);
-
-        let oversized = ColumnSample::for_test_values(
-            &unique_column,
-            ColumnValues::ByteArray(&distinct_cells),
-            false,
-        )
-        .with_chunk_compressed_bytes(100_000)
-        .with_stats_excess(1_024);
-        check(STATS_TRUNCATED_RULE, &oversized, &mut engines);
-
-        let stamps: Vec<String> = (0..100)
-            .map(|value| format!("2024-02-29T12:34:{:02}Z", value % 60))
-            .collect();
-        check_text(TEXT_TIMESTAMP_RULE, &stamps, &mut engines);
-
-        for engine in [
-            "spark",
-            "pyarrow",
-            "parquet-rs",
-            "delta",
-            "iceberg",
-            "duckdb",
-        ] {
-            assert!(engines.contains(engine), "no rule remedies {engine}");
-        }
-    }
-
-    /// The remedy helper wraps a writer's own setting in the rule's lead,
-    /// spells out a writer whose wording differs, substitutes the leaf once,
-    /// and marks Photon's forwarded key unverified.
-    #[test]
-    fn a_remedy_names_each_writer_setting_and_its_own_wording() {
-        let remedies = vec![
-            v1::Remedy::new("spark", "spark.setting"),
-            v1::Remedy::new("delta", "delta.setting"),
-            v1::Remedy::new("duckdb", "duckdb.setting"),
-            v1::Remedy::new("pyarrow", "pyarrow.setting"),
-            v1::Remedy::new("parquet-rs", "parquet-rs.setting"),
-            v1::Remedy::new("iceberg", "iceberg.setting"),
-        ];
-        let advice = RemedyAdvice::new("do the thing", "delta")
-            .wording(Writer::ArrowRs, "write {leaf} directly");
-        assert_eq!(
-            remedy_text(Writer::ParquetMr, "a.b", &remedies, &advice),
-            "do the thing: spark.setting"
-        );
-        assert_eq!(
-            remedy_text(Writer::Photon, "a.b", &remedies, &advice),
-            "do the thing: delta.setting (Photon forwarding unverified)"
-        );
-        assert_eq!(
-            remedy_text(Writer::ArrowCpp, "a.b", &remedies, &advice),
-            "do the thing: pyarrow.setting"
-        );
-        assert_eq!(
-            remedy_text(Writer::ArrowRs, "a.b", &remedies, &advice),
-            "write a.b directly"
-        );
-        assert_eq!(
-            remedy_text(Writer::Other, "a.b", &remedies, &advice),
-            "do the thing: iceberg.setting"
-        );
-
-        let leadless = RemedyAdvice::new("", "spark").other("duckdb");
-        assert_eq!(
-            remedy_text(Writer::ParquetMr, "id", &remedies, &leadless),
-            "spark.setting"
-        );
-        assert_eq!(
-            remedy_text(Writer::Other, "id", &remedies, &leadless),
-            "duckdb.setting"
-        );
-
-        // A leaf that spells a key is substituted once, not expanded twice.
-        let templated = RemedyAdvice::new("", "spark").wording(Writer::ArrowRs, "write {leaf}");
-        assert_eq!(
-            remedy_text(Writer::ArrowRs, "{setting}", &remedies, &templated),
-            "write {setting}"
-        );
-
-        let sentence = RemedyAdvice::sentence("store as BINARY(16)");
-        for writer in [
-            Writer::Photon,
-            Writer::ParquetMr,
-            Writer::ArrowCpp,
-            Writer::ArrowRs,
-            Writer::Other,
-        ] {
-            assert_eq!(
-                remedy_text(writer, "id", &remedies, &sentence),
-                "store as BINARY(16)"
-            );
-        }
-    }
-
-    /// A pyarrow setting takes its column key as a Python string literal, so
-    /// the helper quotes every name and escapes the two characters that would
-    /// end the literal early.
-    #[test]
-    fn a_python_string_literal_quotes_and_escapes() {
-        for leaf in ["request.ext", "site.publisher:ext", "request.@timestamp"] {
-            assert_eq!(super::py_string(leaf), format!("'{leaf}'"));
-        }
-        assert_eq!(super::py_string("a'b\\c"), "'a\\'b\\\\c'");
-    }
-
-    /// Write an OpenRTB-shaped bid stream: a scalar `id` and a repeated
-    /// `imp` group whose `id` is UUID text and whose `ext` holds a long
-    /// payload. `imp.id` is snappy-compressed (a codec candidate) and
-    /// `imp.ext` is zstd-compressed with untruncated statistics (a footer
-    /// candidate).
-    fn write_bid_requests(path: &Path) {
-        let schema = Arc::new(
-            parse_message_type(
-                "message bid_request {
-                    REQUIRED INT64 id;
-                    REPEATED GROUP imp {
-                        REQUIRED BINARY id (STRING);
-                        REQUIRED BINARY ext (STRING);
-                    }
-                }",
-            )
-            .expect("a valid schema"),
-        );
-        let properties = Arc::new(
-            WriterProperties::builder()
-                .set_compression(Compression::SNAPPY)
-                .set_column_compression(
-                    vec!["imp".to_string(), "ext".to_string()].into(),
-                    Compression::ZSTD(ZstdLevel::default()),
-                )
-                .set_statistics_truncate_length(None)
-                .build(),
-        );
-        let output = std::fs::File::create(path).expect("create the fixture");
-        let mut writer =
-            SerializedFileWriter::new(output, schema, properties).expect("a parquet writer");
-        let mut row_group = writer.next_row_group().expect("a row group");
-
-        let rows = 2_000u64;
-        let ids: Vec<i64> = (0..i64::try_from(rows).unwrap()).collect();
-        let mut imp_ids = Vec::with_capacity(rows as usize * 2);
-        let mut imp_ext = Vec::with_capacity(rows as usize * 2);
-        let mut def_levels = Vec::with_capacity(rows as usize * 2);
-        let mut rep_levels = Vec::with_capacity(rows as usize * 2);
-        for row in 0..rows {
-            for place in 0..2 {
-                let uuid = format!("{row:08x}-0000-4000-8000-{row:012x}");
-                imp_ids.push(ByteArray::from(uuid.into_bytes()));
-                let payload = format!("{}-{}", "ext".repeat(100), row % 8);
-                imp_ext.push(ByteArray::from(payload.into_bytes()));
-                def_levels.push(1);
-                rep_levels.push(i16::from(place > 0));
-            }
-        }
-
-        let mut column = row_group.next_column().unwrap().expect("an id column");
-        column
-            .typed::<Int64Type>()
-            .write_batch(&ids, None, None)
-            .expect("write the ids");
-        column.close().expect("close the ids");
-
-        let mut column = row_group.next_column().unwrap().expect("an imp.id column");
-        column
-            .typed::<ByteArrayType>()
-            .write_batch(&imp_ids, Some(&def_levels), Some(&rep_levels))
-            .expect("write imp.id");
-        column.close().expect("close imp.id");
-
-        let mut column = row_group.next_column().unwrap().expect("an imp.ext column");
-        column
-            .typed::<ByteArrayType>()
-            .write_batch(&imp_ext, Some(&def_levels), Some(&rep_levels))
-            .expect("write imp.ext");
-        column.close().expect("close imp.ext");
-
-        row_group.close().expect("close the row group");
-        writer.close().expect("close the file");
-    }
-
-    /// A repeated leaf is priced from its page headers, page bytes, and footer
-    /// facts: `codec-zstd` and `stats-truncated` both detect it and both
-    /// verify a non-zero saving, while the value-decoding rules stay out.
-    #[test]
-    fn a_repeated_leaf_is_priced_by_its_pages_and_footer() {
-        let directory = bid_requests("repeated");
-        let path = directory.join("bid_requests.parquet");
-        let linter = Linter::open(&path, None).expect("open the file");
-        let candidates = linter.list_suggestions().expect("lint the file");
-
-        let codec = candidates
-            .iter()
-            .find(|candidate| candidate.rule == CODEC_ZSTD_RULE && candidate.column == "imp.id")
-            .unwrap_or_else(|| panic!("no codec-zstd on the repeated leaf: {candidates:#?}"));
-        let measured = linter.verify(codec).expect("verify the codec candidate");
-        assert_eq!(measured.verified, Some(true), "{}", measured.message);
-        assert!(
-            measured.savings_bytes.unwrap_or(0) > 0,
-            "{}",
-            measured.message
-        );
-
-        let stats = candidates
-            .iter()
-            .find(|candidate| {
-                candidate.rule == STATS_TRUNCATED_RULE && candidate.column == "imp.ext"
-            })
-            .unwrap_or_else(|| panic!("no stats-truncated on the repeated leaf: {candidates:#?}"));
-        let measured = linter.verify(stats).expect("verify the footer candidate");
-        assert_eq!(measured.verified, Some(true), "{}", measured.message);
-        assert!(
-            measured.savings_bytes.unwrap_or(0) > 0,
-            "{}",
-            measured.message
-        );
-
-        // The values are canonical UUID text, but the leaf repeats: a rule that
-        // decodes values must not claim a repeated leaf.
-        assert!(
-            candidates
-                .iter()
-                .all(|candidate| candidate.rule != UUID_TEXT_RULE),
-            "{candidates:#?}"
-        );
-
-        let _ = std::fs::remove_dir_all(directory);
-    }
-
-    /// The bid-request fixture directory to remove when the test is done: one
-    /// directory per test, so two tests reading the fixture at once do not
-    /// remove each other's.
-    fn bid_requests(name: &str) -> std::path::PathBuf {
-        let directory =
-            std::env::temp_dir().join(format!("pqbench-lint-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).expect("a temporary directory");
-        let path = directory.join("bid_requests.parquet");
-        write_bid_requests(&path);
-        directory
-    }
-
-    /// A `Linter` built from in-memory bytes produces the same candidates and
-    /// verified results as one opened from disk, and verifies a bare resource
-    /// reference string on the same loaded context.
-    #[test]
-    fn in_memory_linter_matches_open_and_verifies_bare_reference() {
-        let directory = bid_requests("in-memory");
-        let path = directory.join("bid_requests.parquet");
-        let blob = v1::name::blob("s3", "bucket/bid_requests.parquet");
-        let from_path = Linter::open(&path, Some(&blob)).expect("open from path");
-        let bytes = bytes::Bytes::from(std::fs::read(&path).expect("read bytes"));
-        let from_memory = Linter::from_bytes(bytes, &blob).expect("open from bytes");
-
-        let candidates = from_path.list_suggestions().expect("list from path");
-        assert_eq!(
-            from_memory.list_suggestions().expect("list from bytes"),
-            candidates
-        );
-        for candidate in &candidates {
-            let expected = from_path.verify(candidate).expect("verify from path");
-            assert_eq!(
-                from_memory.verify(candidate).expect("verify from bytes"),
-                expected
-            );
-            let bare = v1::Suggestion {
-                name: candidate.name.clone(),
-                ..v1::Suggestion::default()
-            };
-            assert_eq!(
-                from_memory.verify(&bare).expect("verify bare ref"),
-                expected
-            );
-        }
-
-        let _ = std::fs::remove_dir_all(directory);
-    }
-
-    /// A suggestion written without remedies reads as one that has none, and
-    /// one with them keeps them: the field is additive on the wire.
-    #[test]
-    fn remedies_are_optional_on_the_wire() {
-        let minimal: v1::Suggestion =
-            serde_json::from_str(r#"{"name":"blobs/file/x/columns/id/suggestions/uuid-text","rule":"uuid-text","column":"id","message":"m","remedy":"r"}"#)
-                .expect("a suggestion without remedies parses");
-        assert!(minimal.remedies.is_empty());
-        assert!(
-            !serde_json::to_string(&minimal)
-                .expect("serializes")
-                .contains("remedies"),
-            "an empty remedies list is not written"
-        );
-
-        let with_remedies = v1::Suggestion {
-            remedies: vec![v1::Remedy {
-                engine: "pyarrow".into(),
-                setting: "column_types={id: pa.uuid()}".into(),
-            }],
-            ..minimal
-        };
-        let json = serde_json::to_string(&with_remedies).expect("serializes");
-        assert_eq!(
-            serde_json::from_str::<v1::Suggestion>(&json).expect("parses"),
-            with_remedies
-        );
     }
 }

@@ -11,20 +11,12 @@
 //! Delta encoding that already shrinks the `INT64` column reports no saving and
 //! the rule is suppressed.
 
-use crate::v1;
-
-use super::control::{self, Arm, Measurement};
+use super::control::{self, Arm, Choice, Measurement};
 use super::price::Values;
-use super::writer::Writer;
-use super::{ColumnSample, Error, Finding, RemedyAdvice};
+use super::{py_string, ColumnSample, Detail, Error, Finding, Scope, Target, Verified};
 
 /// The rule id a suggestion carries.
 pub const INT64_NARROW_RULE: &str = "int64-narrow";
-
-/// The remedy: change the column's type, or, for parquet-rs, write the values
-/// at the narrower physical width.
-const REMEDY: RemedyAdvice =
-    RemedyAdvice::new("", "spark").wording(Writer::ArrowRs, "write {leaf} as INT32");
 
 /// The finding this column earns when every sampled `INT64` value fits `INT32`.
 pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
@@ -38,9 +30,29 @@ pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
              fit in INT32",
             sample.text_bpv
         ),
-        remedies: remedies(sample.leaf),
-        advice: REMEDY,
         measure,
+        detail: Detail::Plain,
+    })
+}
+
+/// A column type is a per-column change on every target.
+pub(super) fn scope(_target: Target, _choice: Choice) -> Option<Scope> {
+    Some(Scope::Column)
+}
+
+/// The target's setting for an `INT32`-sized column, when it has one.
+pub(super) fn setting(target: Target, entries: &[&Verified<'_>]) -> Option<String> {
+    let leaf = entries.first()?.leaf;
+    Some(match target {
+        Target::Spark | Target::Delta => {
+            format!("ALTER TABLE <table> ALTER COLUMN `{leaf}` TYPE INT")
+        }
+        Target::Pyarrow => format!("column_types={{{}: pa.int32()}}", py_string(leaf)),
+        Target::ParquetRs => format!("write {leaf} as INT32"),
+        Target::Iceberg => format!("ALTER TABLE <table> ALTER COLUMN {leaf} TYPE int"),
+        Target::Duckdb => {
+            format!("CAST(\"{leaf}\" AS INTEGER) in the COPY ... SELECT")
+        }
     })
 }
 
@@ -99,127 +111,4 @@ fn measure(sample: &ColumnSample<'_>) -> Result<Option<Measurement>, Error> {
             settings,
         },
     )
-}
-
-/// The settings that store one column's integers at their narrowest width, one
-/// per engine.
-fn remedies(leaf: &str) -> Vec<v1::Remedy> {
-    vec![
-        v1::Remedy::new(
-            "spark",
-            format!("ALTER TABLE <table> ALTER COLUMN `{leaf}` TYPE INT"),
-        ),
-        v1::Remedy::new(
-            "duckdb",
-            format!("CAST(\"{leaf}\" AS INTEGER) in the COPY ... SELECT"),
-        ),
-        v1::Remedy::new(
-            "pyarrow",
-            format!("column_types={{{}: pa.int32()}}", super::py_string(leaf)),
-        ),
-        v1::Remedy::new(
-            "iceberg",
-            format!("ALTER TABLE <table> ALTER COLUMN {leaf} TYPE int"),
-        ),
-    ]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{detect, measure, narrowable};
-    use crate::lint::{ColumnSample, ColumnValues};
-    use crate::v1;
-
-    fn column(logical_type: Option<&str>) -> v1::Column {
-        v1::Column {
-            physical_data_type: Some("INT64".into()),
-            max_repetition_level: Some(0),
-            mass: Some(v1::Bytemass {
-                codec: Some("UNCOMPRESSED".into()),
-                logical_type: logical_type.map(str::to_string),
-                ..v1::Bytemass::default()
-            }),
-            ..v1::Column::default()
-        }
-    }
-
-    /// An `INT64` column of small values is a candidate, and the controlled
-    /// rewrite halves its width.
-    #[test]
-    fn a_narrow_int64_earns_an_int32() {
-        let leaf = column(None);
-        let values: Vec<Option<i64>> = (0..2_000).map(|value| Some(40_000 + value)).collect();
-        let sample = ColumnSample::for_test_values(&leaf, ColumnValues::Int64(&values), false);
-
-        let finding = detect(&sample).expect("a narrow INT64 is a candidate");
-        assert!(finding.message.contains("INT32"));
-        let measurement = measure(&sample).expect("measure").expect("uncompressed");
-        assert!(
-            measurement.ratio_low > 0.45,
-            "four bytes against eight, got {}",
-            measurement.ratio_low
-        );
-    }
-
-    /// A value past the `INT32` range keeps the column an `INT64`, whatever the
-    /// rest of its values are.
-    #[test]
-    fn a_wide_value_keeps_the_column_wide() {
-        let leaf = column(None);
-        let mut values: Vec<Option<i64>> = (0..2_000).map(Some).collect();
-        values[1_000] = Some(i64::from(i32::MAX) + 1);
-        let sample = ColumnSample::for_test_values(&leaf, ColumnValues::Int64(&values), false);
-        assert!(detect(&sample).is_none());
-        assert!(measure(&sample).expect("measure").is_none());
-
-        let negative: Vec<Option<i64>> = (0..2_000)
-            .map(|value| Some(i64::from(i32::MIN) - 1 - value))
-            .collect();
-        assert!(detect(&ColumnSample::for_test_values(
-            &leaf,
-            ColumnValues::Int64(&negative),
-            false
-        ))
-        .is_none());
-    }
-
-    /// A timestamp, time, date, or decimal is an encoded integer whose width is
-    /// part of its meaning, so it is never narrowed.
-    #[test]
-    fn an_encoded_integer_is_not_candidate() {
-        let values: Vec<Option<i64>> = (0..2_000).map(|value| Some(1_700_000 + value)).collect();
-        for logical_type in [
-            "TIMESTAMP(MICROS,UTC)",
-            "TIMESTAMP(MILLIS,LOCAL)",
-            "TIME(MICROS,LOCAL)",
-            "DATE",
-            "DECIMAL(9,2)",
-            "UUID",
-        ] {
-            assert!(
-                detect(&ColumnSample::for_test_values(
-                    &column(Some(logical_type)),
-                    ColumnValues::Int64(&values),
-                    false
-                ))
-                .is_none(),
-                "{logical_type}"
-            );
-        }
-        // The integer annotation a narrowed column carries is still a plain
-        // integer.
-        assert!(detect(&ColumnSample::for_test_values(
-            &column(Some("INT(64,true)")),
-            ColumnValues::Int64(&values),
-            false
-        ))
-        .is_some());
-    }
-
-    /// The range check is over the non-null values, and needs at least one.
-    #[test]
-    fn only_the_values_in_range_are_narrowable() {
-        assert_eq!(narrowable(&[None, None]), None);
-        assert_eq!(narrowable(&[None, Some(7), Some(-9)]), Some((-9, 7)));
-    }
 }

@@ -144,40 +144,38 @@ seatbid.list.element.bid.list.element.ext    SNAPPY  596900
 ```
 
 The repeated leaves own the bytes — `imp.list.element.ext` (1.5 MB) and
-`seatbid...ext` (597 KB) are 46% of this 4.6 MB, 6,000-request stream. Lint and
-verify are the usual two commands; each suggestion is a rewrite measured
-against a control written by the same writer at the same codec:
+`seatbid...ext` (597 KB) are 46% of this 4.6 MB, 6,000-request stream. `lint` is
+one command; each suggestion is a rewrite measured against a control written by
+the same writer at the same codec:
 
 ```console no-run
-$ pqb list suggestions openrtb_bids_snappy.parquet \
->     | pqb get suggestion openrtb_bids_snappy.parquet \
->     | jq -r '[.column, .rule, (.verified|tostring), (.savings_bytes|tostring)] | @tsv' \
+$ pqb lint openrtb_bids_snappy.parquet \
+>     | jq -r '[.column, .rule, (.savings_bytes|tostring)] | @tsv' \
 >     | column -t -s $'\t'
-imp.list.element.ext                       codec-zstd   true  367098
-user.ext                                   base64-text  true  308676
-ext                                        codec-zstd   true  267701
-seatbid.list.element.bid.list.element.ext  codec-zstd   true  155642
-id                                         uuid-text    true  127012
-imp.list.element.bidfloor                  codec-zstd   true  9988
+imp.list.element.ext                       codec        367098
+user.ext                                   base64-text  308676
+ext                                        codec        267701
+seatbid.list.element.bid.list.element.ext  codec        155642
+id                                         uuid-text    127012
+imp.list.element.bidfloor                  codec        9988
 ```
 
-A snappy bid stream yields 1.2 MB of verified savings in one pass. The scanner
-prices the repeated leaves from their page headers and raw pages — `codec-zstd`
+A snappy bid stream yields 1.2 MB of measured savings in one pass. The scanner
+prices the repeated leaves from their page headers and raw pages — `codec`
 needs no decoded values — while the value rules read only scalar leaves:
 `user.ext` is Base64 of a binary payload (four characters per three bytes) and
 `id` is UUID text. Rewrite the file with zstd and the same commands find
 the next layer, including `stats-truncated` on the nested leaves:
 
 ```console no-run
-$ pqb list suggestions openrtb_bids_zstd.parquet \
->     | pqb get suggestion openrtb_bids_zstd.parquet \
->     | jq -r '[.column, .rule, (.verified|tostring), (.savings_bytes|tostring)] | @tsv' \
+$ pqb lint openrtb_bids_zstd.parquet \
+>     | jq -r '[.column, .rule, (.savings_bytes|tostring)] | @tsv' \
 >     | column -t -s $'\t'
-imp.list.element.ext                       stats-truncated    true  336
-user.ext                                   base64-text        true  5668
-ext                                        dictionary-unique  true  8199
-seatbid.list.element.bid.list.element.ext  stats-truncated    true  192
-id                                         uuid-text          true  29194
+imp.list.element.ext                       stats-truncated    336
+user.ext                                   base64-text        5668
+ext                                        dictionary-unique  8199
+seatbid.list.element.bid.list.element.ext  stats-truncated    192
+id                                         uuid-text          29194
 ```
 
 The footer win is small by nature — a chunk's bounds are a few hundred bytes —
@@ -192,5 +190,5 @@ size.
   command, its flags, and its output.
 - **The same pipe over Delta, Iceberg, and a catalog** — [Visual demos](demo.md).
 - **Recipes from the facts** — `pqb skill parquet-advisor`
-  ([Agent skills](../reference/cli.md#pqbench-skill)) turns a `bytemass` or `list suggestions` result
+  ([Agent skills](../reference/cli.md#pqbench-skill)) turns a `bytemass` or `lint` result
   into a write-path or DDL change.

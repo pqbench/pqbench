@@ -111,38 +111,49 @@ fn bytemass_table_format_lists_columns() {
 
 #[test]
 fn suggestions_render_as_one_curated_table() {
-    fn row<'a>(table: &'a str, column: &str) -> Vec<&'a str> {
+    fn row<'a>(table: &'a str, needle: &str) -> Vec<&'a str> {
         table
             .lines()
-            .find(|line| line.starts_with(column))
-            .unwrap_or_else(|| panic!("{column} row in {table}"))
+            .find(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} row in {table}"))
             .split_whitespace()
             .collect()
     }
 
     let document = concat!(
-        r#"{"name":"blobs/s3/bucket%2Forders.parquet/columns/tags/suggestions/dictionary","rule":"dictionary","column":"tags","message":"dictionary on plain strings costs more","remedy":"disable the dictionary"}"#,
+        r#"{"name":"blobs/s3/bucket%2Forders.parquet/columns/id/suggestions/uuid-text","rule":"uuid-text","column":"id","message":"36-byte UUID text","remedy":"write it as BINARY(16)","savings_bytes":65536}"#,
         "\n",
-        r#"{"name":"blobs/s3/bucket%2Forders.parquet/columns/id/suggestions/int96","rule":"int96","column":"id","message":"int96 timestamps cost twice the bytes","remedy":"rewrite as int64","verified":true,"savings_bytes":65536}"#,
+        r#"{"name":"blobs/s3/bucket%2Forders.parquet/suggestions/codec","rule":"codec","message":"2 columns (a, b): saves 4096 bytes across file","remedy":"'delta.parquet.compression.codec'='zstd'","savings_bytes":4096}"#,
         "\n",
-        r#"{"name":"blobs/s3/bucket%2Forders.parquet/columns/note/suggestions/dictionary","rule":"dictionary","column":"note","message":"dictionary on unique strings","remedy":"disable the dictionary","verified":false}"#,
+        r#"{"name":"catalogs/shop/schemas/sales/tables/orders/partitions/day%3D1/suggestions/tombstones","rule":"tombstones","message":"removed files no active file holds","remedy":"VACUUM"}"#,
         "\n",
     );
     let stdout = format_stream(document.as_bytes());
     assert_eq!(
         stdout.matches("COLUMN").count(),
         1,
-        "unverified, verified, and refuted suggestions are one table: {stdout}"
+        "a column, a file-wide, and a partition suggestion are one table: {stdout}"
     );
-    for header in ["RULE", "VERIFIED", "SAVINGS", "REMEDY", "MESSAGE"] {
+    for header in ["COLUMN", "RULE", "SAVINGS", "REMEDY", "MESSAGE"] {
         assert!(stdout.contains(header), "{header} header: {stdout}");
     }
+    assert!(!stdout.contains("VERIFIED"), "{stdout}");
     assert!(
         !stdout.contains("savings_bytes"),
         "the curated table, not a generic one: {stdout}"
     );
-    assert_eq!(row(&stdout, "tags")[2], "-", "unverified: {stdout}");
-    assert_eq!(row(&stdout, "id")[2], "yes", "verified: {stdout}");
-    assert_eq!(row(&stdout, "id")[3..5], ["64.0", "KiB"], "{stdout}");
-    assert_eq!(row(&stdout, "note")[2], "no", "refuted: {stdout}");
+    let column = row(&stdout, "uuid-text");
+    assert_eq!(&column[2..4], ["64.0", "KiB"], "{stdout}");
+    let file_wide = row(&stdout, "codec");
+    assert_eq!(
+        file_wide[0], "-",
+        "a file-wide suggestion has no column: {stdout}"
+    );
+    assert_eq!(&file_wide[2..4], ["4.0", "KiB"], "{stdout}");
+    let partition = row(&stdout, "tombstones");
+    assert_eq!(
+        partition[0], "-",
+        "a partition suggestion has no column: {stdout}"
+    );
+    assert_eq!(partition[2], "-", "no measurement, no savings: {stdout}");
 }

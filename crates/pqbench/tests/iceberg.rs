@@ -868,7 +868,6 @@ async fn superseded_and_deleted_entries_are_removed_files() {
     assert_eq!(records[0].removed_file_count, Some(1));
     assert_eq!(records[0].removed_size_bytes, Some(2 * 1024 * 1024));
     let rule = suggestion(&records[0], pqbench::lint::TOMBSTONES_RULE).unwrap();
-    assert_eq!(rule.verified, Some(true));
     assert_eq!(rule.savings_bytes, Some(2 * 1024 * 1024));
 }
 

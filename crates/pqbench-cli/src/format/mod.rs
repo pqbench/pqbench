@@ -133,12 +133,10 @@ fn classify(record: &Value) -> Option<Class> {
     })
 }
 
-/// A suggestion names its column and its rule, so a `…/suggestions/…` name
-/// with both fields is one.
+/// A suggestion names its rule under `…/suggestions/…`; a file-wide one
+/// carries no `column`, so the rule is what tells it apart.
 fn is_suggestion(record: &Value, name: &str) -> bool {
-    name.contains("/suggestions/")
-        && record.get("rule").and_then(Value::as_str).is_some()
-        && record.get("column").and_then(Value::as_str).is_some()
+    name.contains("/suggestions/") && record.get("rule").and_then(Value::as_str).is_some()
 }
 
 /// A record's keys, in a stable order: records with the same shape share a

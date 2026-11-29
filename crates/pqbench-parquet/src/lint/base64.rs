@@ -12,12 +12,9 @@
 use base64::engine::{general_purpose, Engine as _, GeneralPurpose};
 use parquet::data_type::ByteArray;
 
-use crate::v1;
-
-use super::control::{self, Arm, Measurement};
+use super::control::{self, Arm, Choice, Measurement};
 use super::price::{Settings, Values};
-use super::writer::Writer;
-use super::{py_string, ColumnSample, Error, Finding, RemedyAdvice};
+use super::{py_string, ColumnSample, Detail, Error, Finding, Scope, Target, Verified};
 
 /// The rule id a suggestion carries.
 pub const BASE64_TEXT_RULE: &str = "base64-text";
@@ -40,15 +37,6 @@ const VALID_FRACTION: f64 = 0.99;
 /// (or JSON) text encoded in Base64 is a text column to rewrite on its own
 /// terms, not a binary one.
 const PRINTABLE_FRACTION: f64 = 0.75;
-
-/// The remedy: decode the text before the write. Arrow Rust has no writer
-/// setting for it, so its remedy says to decode it first.
-const REMEDY: RemedyAdvice = RemedyAdvice::new("decode the Base64 text to binary", "spark")
-    .other("duckdb")
-    .wording(
-        Writer::ArrowRs,
-        "{lead}: decode it before the writer sees it",
-    );
 
 /// The finding this column earns when nearly every sampled non-null value is
 /// Base64 text of binary bytes.
@@ -77,9 +65,34 @@ pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
             sample.text_bpv,
             fraction * 100.0
         ),
-        remedies: remedies(sample.leaf),
-        advice: REMEDY,
         measure,
+        detail: Detail::Plain,
+    })
+}
+
+/// Decoding is a per-column change on every target.
+pub(super) fn scope(_target: Target, _choice: Choice) -> Option<Scope> {
+    Some(Scope::Column)
+}
+
+/// The target's setting for a Base64 column, when it has one.
+pub(super) fn setting(target: Target, entries: &[&Verified<'_>]) -> Option<String> {
+    let leaf = entries.first()?.leaf;
+    let quoted = py_string(leaf);
+    Some(match target {
+        Target::Spark | Target::Delta => {
+            format!("CAST(unbase64(`{leaf}`) AS BINARY) before write")
+        }
+        Target::Pyarrow => {
+            format!("base64.b64decode the column, then column_types={{{quoted}: pa.binary()}}")
+        }
+        Target::ParquetRs => {
+            "decode the Base64 text to binary: decode it before the writer sees it".to_string()
+        }
+        Target::Iceberg => "decode the Base64 text to binary at write".to_string(),
+        Target::Duckdb => {
+            format!("CAST(from_base64(\"{leaf}\") AS BLOB) in the COPY ... SELECT")
+        }
     })
 }
 
@@ -111,32 +124,6 @@ fn measure(sample: &ColumnSample<'_>) -> Result<Option<Measurement>, Error> {
         settings: Settings::candidate(None),
     };
     control::compare(sample, &baseline, &candidate)
-}
-
-/// The settings that decode one column's Base64 text to binary, one per engine.
-///
-/// Each engine's remedy keeps the column's key quoted: a dotted, colon-bearing,
-/// or `@` name is not a bare Python or SQL identifier.
-fn remedies(leaf: &str) -> Vec<v1::Remedy> {
-    let quoted = py_string(leaf);
-    let sql = format!("`{leaf}`");
-    vec![
-        v1::Remedy::new(
-            "spark",
-            format!("CAST(unbase64({sql}) AS BINARY) before write"),
-        ),
-        v1::Remedy::new(
-            "duckdb",
-            format!("CAST(from_base64({sql}) AS BLOB) in the COPY ... SELECT"),
-        ),
-        v1::Remedy::new(
-            "pyarrow",
-            format!(
-                "base64.b64decode the column, then \
-                 column_types={{{quoted}: pa.binary()}}"
-            ),
-        ),
-    ]
 }
 
 /// Decode one value's Base64, standard or URL-safe, when it is binary bytes.
@@ -182,179 +169,4 @@ fn binary(raw: &[u8]) -> bool {
         })
         .count();
     printable as f64 / raw.len().max(1) as f64 <= PRINTABLE_FRACTION
-}
-
-#[cfg(test)]
-mod tests {
-    use base64::engine::general_purpose::STANDARD;
-    use base64::Engine as _;
-
-    use super::{decode, detect, measure};
-    use crate::lint::{cells, uuid_text, ColumnSample, ColumnValues};
-    use crate::v1;
-
-    fn column() -> v1::Column {
-        v1::Column {
-            physical_data_type: Some("BYTE_ARRAY".into()),
-            mass: Some(v1::Bytemass {
-                codec: Some("UNCOMPRESSED".into()),
-                compressed_bytes: Some(400_000),
-                ..v1::Bytemass::default()
-            }),
-            ..v1::Column::default()
-        }
-    }
-
-    /// Deterministic incompressible payload bytes of the requested size.
-    fn payload(index: u64, len: usize) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(len);
-        let mut state = 0x9e37_79b9_u32.wrapping_add(index as u32);
-        while bytes.len() < len {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            bytes.push((state >> 24) as u8);
-        }
-        bytes
-    }
-
-    #[test]
-    fn canonical_base64_decodes_to_its_bytes() {
-        let raw = payload(7, 64);
-        let text = STANDARD.encode(&raw);
-        assert_eq!(decode(text.as_bytes()).as_deref(), Some(raw.as_slice()));
-    }
-
-    /// A Base64 spelling that is not canonical (its unused trailing bits are
-    /// set) is not a value this rule reads.
-    #[test]
-    fn non_canonical_base64_is_rejected() {
-        const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        // 19 bytes leave four unused bits in the last character before the
-        // padding; setting one of them keeps the same bytes but is not a
-        // canonical spelling of them.
-        let text = STANDARD.encode(payload(3, 19));
-        assert!(decode(text.as_bytes()).is_some());
-        let at = text.find('=').expect("padded text") - 1;
-        let mut bytes = text.into_bytes();
-        let value = ALPHABET
-            .find(bytes[at] as char)
-            .expect("an alphabet character");
-        bytes[at] = ALPHABET.as_bytes()[(value + 1) % 64];
-        let non_canonical = String::from_utf8(bytes).expect("ascii");
-        assert!(decode(non_canonical.as_bytes()).is_none());
-    }
-
-    /// UUIDs, hex digests, and words use Base64 characters without being
-    /// Base64 of binary bytes.
-    #[test]
-    fn shapes_that_only_look_like_base64_are_rejected() {
-        for text in [
-            uuid_text(0x0011_2233),
-            "00112233445566778899aabbccddeeff00112233".to_string(),
-            "abcdefghijklmnopqrstuvwxyz".to_string(),
-            "thequickbrownfoxjumpsoverthelazydog".to_string(),
-            "dGhlIHF1aWNrIGJyb3duIGZveCBqdW1wcyBvdmVyIHRoZSBsYXp5IGRvZw==".to_string(),
-        ] {
-            assert!(
-                decode(text.as_bytes()).is_none(),
-                "{text} is not Base64 of a binary payload"
-            );
-        }
-    }
-
-    /// A trailing `=` pads a three-byte group, so it only belongs on a
-    /// four-character boundary. A stray one on a `4k+1` length is not a spelling
-    /// of the same bytes, so no engine reads it as one.
-    #[test]
-    fn a_stray_trailing_pad_is_rejected() {
-        let unpadded = STANDARD.encode(payload(3, 18));
-        assert_eq!(unpadded.len() % 4, 0);
-        assert!(decode(unpadded.as_bytes()).is_some());
-
-        let stray = format!("{unpadded}=");
-        assert_eq!(stray.len() % 4, 1);
-        assert!(decode(stray.as_bytes()).is_none());
-    }
-
-    /// A Base64 column of binary payloads is a candidate and the control shows
-    /// the decoded bytes are smaller.
-    #[test]
-    fn base64_binary_payloads_earn_binary_bytes() {
-        let values: Vec<String> = (0..2_000)
-            .map(|index| STANDARD.encode(payload(index, 96)))
-            .collect();
-        let column = column();
-        let cells = cells(&values);
-        let sample = ColumnSample::for_test_values(&column, ColumnValues::ByteArray(&cells), false);
-
-        let finding = detect(&sample).expect("Base64 of binary payloads is a candidate");
-        assert!(finding.message.contains("B/value"));
-        let measurement = measure(&sample).expect("measure").expect("uncompressed");
-        assert!(
-            measurement.ratio_low > 0.15,
-            "Base64 costs a third more than its bytes, got {}",
-            measurement.ratio_low
-        );
-    }
-
-    /// Text columns never earn the rule, however their values are spelled.
-    #[test]
-    fn text_columns_are_not_candidates() {
-        let plain: Vec<String> = (0..2_000)
-            .map(|value| format!("value-{value}-with-some-words"))
-            .collect();
-        let cells_plain = cells(&plain);
-        assert!(detect(&ColumnSample::for_test_values(
-            &column(),
-            ColumnValues::ByteArray(&cells_plain),
-            false
-        ))
-        .is_none());
-
-        let uuids: Vec<String> = (0..2_000).map(uuid_text).collect();
-        let cells_uuid = cells(&uuids);
-        assert!(detect(&ColumnSample::for_test_values(
-            &column(),
-            ColumnValues::ByteArray(&cells_uuid),
-            false
-        ))
-        .is_none());
-
-        let hex: Vec<String> = (0..2_000)
-            .map(|value| format!("{value:016x}{:016x}", value))
-            .collect();
-        let cells_hex = cells(&hex);
-        assert!(detect(&ColumnSample::for_test_values(
-            &column(),
-            ColumnValues::ByteArray(&cells_hex),
-            false
-        ))
-        .is_none());
-
-        let short: Vec<String> = (0..2_000)
-            .map(|value| format!("dGVsbG8t{value:04}"))
-            .collect();
-        let cells_short = cells(&short);
-        assert!(detect(&ColumnSample::for_test_values(
-            &column(),
-            ColumnValues::ByteArray(&cells_short),
-            false
-        ))
-        .is_none());
-    }
-
-    /// A column with a stray text value stays unmeasured rather than credited
-    /// with the decodable values' bytes.
-    #[test]
-    fn a_mixed_column_is_not_measured() {
-        let mut values: Vec<String> = (0..2_000)
-            .map(|index| STANDARD.encode(payload(index, 96)))
-            .collect();
-        values[0] = "not-base64-text-at-all".to_string();
-        let column = column();
-        let cells = cells(&values);
-        let sample = ColumnSample::for_test_values(&column, ColumnValues::ByteArray(&cells), false);
-
-        assert!(detect(&sample).is_some(), "99% decode");
-        assert!(measure(&sample).expect("measure").is_none());
-    }
 }

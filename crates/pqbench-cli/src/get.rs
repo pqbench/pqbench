@@ -27,8 +27,6 @@ enum GetResource {
     /// Read each partition's storage classes and cost (Partition records on stdin)
     #[command(long_about = crate::help::GET_PARTITION_PRICE_LONG_ABOUT)]
     PartitionPrice(crate::partition::price::PriceArgs),
-    /// Verify potential suggestions against one local Parquet file (Suggestion refs on stdin)
-    Suggestion(crate::lint::VerifyArgs),
 }
 
 impl GetResource {
@@ -41,7 +39,6 @@ impl GetResource {
             Self::Table(_) => "get table",
             Self::PartitionVersion(_) => "get partition-version",
             Self::PartitionPrice(_) => "get partition-price",
-            Self::Suggestion(_) => "get suggestion",
         }
     }
 }
@@ -52,14 +49,12 @@ impl GetArgs {
         self.resource.name()
     }
 
-    /// Whether the resource needs `PQB_ENDPOINT`. Suggestions measure a local
-    /// file, like `list suggestions`; a partition's price HEADs its files.
+    /// Whether the resource needs `PQB_ENDPOINT`. A partition's price HEADs
+    /// its files without the catalog.
     pub(crate) fn requires_endpoint(&self) -> bool {
         !matches!(
             &self.resource,
-            GetResource::Suggestion(_)
-                | GetResource::PartitionPrice(_)
-                | GetResource::PartitionVersion(_)
+            GetResource::PartitionPrice(_) | GetResource::PartitionVersion(_)
         )
     }
 }
@@ -67,7 +62,6 @@ impl GetArgs {
 /// Read one resource: the walk's read verb.
 pub(crate) fn run(config: pqbench::Config, args: &GetArgs) -> Result<(), CliError> {
     match &args.resource {
-        GetResource::Suggestion(args) => crate::lint::verify(args),
         GetResource::Metastore(_) => crate::run_remote(config, |workspace, _| async move {
             crate::metastore::get::run(&workspace).await
         }),

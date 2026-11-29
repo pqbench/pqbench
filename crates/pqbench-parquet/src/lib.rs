@@ -28,6 +28,4 @@ pub mod report;
 pub mod stats;
 pub mod text;
 
-pub(crate) mod column;
-
 pub use pqbench_model_v1 as v1;

@@ -14,12 +14,9 @@
 
 use parquet::file::properties::WriterVersion;
 
-use crate::v1;
-
-use super::control::{self, Arm, Measurement};
+use super::control::{self, Arm, Choice, Measurement};
 use super::price::{Settings, Values};
-use super::writer::Writer;
-use super::{ColumnSample, Error, Finding, RemedyAdvice};
+use super::{py_string, ColumnSample, Detail, Error, Finding, Scope, Target, Verified};
 
 /// The rule id a suggestion carries.
 pub const DECIMAL_NARROW_RULE: &str = "decimal-narrow";
@@ -29,11 +26,6 @@ const INT32_PRECISION: u32 = 9;
 
 /// The widest precision an `INT64` decimal may declare.
 const INT64_PRECISION: u32 = 18;
-
-/// The remedy: change the column's type, or, for parquet-rs, write the values
-/// at the narrower physical width.
-const REMEDY: RemedyAdvice =
-    RemedyAdvice::new("", "spark").wording(Writer::ArrowRs, "write {leaf} as an integer decimal");
 
 /// Whether a `DECIMAL` of this precision is stored on `INT32` or `INT64`.
 #[derive(Clone, Copy)]
@@ -60,9 +52,39 @@ pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
             "DECIMAL({precision},{scale}) stored at {:.2} B/value fits in {physical}",
             sample.text_bpv
         ),
-        remedies: remedies(sample.leaf, width),
-        advice: REMEDY,
         measure,
+        detail: Detail::Decimal {
+            int64: matches!(width, Width::Int64),
+        },
+    })
+}
+
+/// A column type is a per-column change on every target.
+pub(super) fn scope(_target: Target, _choice: Choice) -> Option<Scope> {
+    Some(Scope::Column)
+}
+
+/// The target's setting for a narrow decimal column, when it has one.
+pub(super) fn setting(target: Target, entries: &[&Verified<'_>]) -> Option<String> {
+    let entry = entries.first()?;
+    let leaf = entry.leaf;
+    let (sql_type, arrow_type) = match entry.detail {
+        Detail::Decimal { int64: true } => ("BIGINT", "pa.int64()"),
+        _ => ("INT", "pa.int32()"),
+    };
+    Some(match target {
+        Target::Spark | Target::Delta => {
+            format!("CAST(`{leaf}` AS {sql_type}) after scaling by its scale")
+        }
+        Target::Pyarrow => format!(
+            "column_types={{{}: {arrow_type}}} with a decimal precision of at most 18",
+            py_string(leaf)
+        ),
+        Target::ParquetRs => format!("write {leaf} as an integer decimal"),
+        Target::Iceberg => format!("ALTER TABLE <table> ALTER COLUMN {leaf} TYPE {sql_type}"),
+        Target::Duckdb => {
+            format!("CAST(\"{leaf}\" AS {sql_type}) after scaling by its scale")
+        }
     })
 }
 
@@ -185,163 +207,4 @@ fn decode_decimal(bytes: &[u8]) -> Option<i128> {
         value = (value << 8) | i128::from(*byte);
     }
     Some(value)
-}
-
-/// The settings that store one column's decimals on an integer, one per engine.
-fn remedies(leaf: &str, width: Width) -> Vec<v1::Remedy> {
-    let (sql_type, arrow_type) = match width {
-        Width::Int32 => ("INT", "pa.int32()"),
-        Width::Int64 => ("BIGINT", "pa.int64()"),
-    };
-    vec![
-        v1::Remedy::new(
-            "spark",
-            format!("CAST(`{leaf}` AS {sql_type}) after scaling by its scale"),
-        ),
-        v1::Remedy::new(
-            "duckdb",
-            format!("CAST(\"{leaf}\" AS {sql_type}) after scaling by its scale"),
-        ),
-        v1::Remedy::new(
-            "pyarrow",
-            format!(
-                "column_types={{{}: {arrow_type}}} with a decimal precision of at most \
-                 {INT64_PRECISION}",
-                super::py_string(leaf)
-            ),
-        ),
-        v1::Remedy::new(
-            "iceberg",
-            format!("ALTER TABLE <table> ALTER COLUMN {leaf} TYPE {sql_type}"),
-        ),
-    ]
-}
-
-#[cfg(test)]
-mod tests {
-    use parquet::data_type::ByteArray;
-
-    use super::{decode_decimal, detect, measure, parse_decimal_type};
-    use crate::lint::{ColumnSample, ColumnValues};
-    use crate::v1;
-
-    fn column(logical_type: &str) -> v1::Column {
-        v1::Column {
-            physical_data_type: Some("FIXED_LEN_BYTE_ARRAY".into()),
-            max_repetition_level: Some(0),
-            mass: Some(v1::Bytemass {
-                codec: Some("UNCOMPRESSED".into()),
-                logical_type: Some(logical_type.into()),
-                ..v1::Bytemass::default()
-            }),
-            ..v1::Column::default()
-        }
-    }
-
-    /// `value` as a 16-byte big-endian two's-complement decimal.
-    fn fixed16(value: i64) -> ByteArray {
-        let mut bytes = vec![u8::from(value < 0) * 0xFF; 8];
-        bytes.extend_from_slice(&value.to_be_bytes());
-        ByteArray::from(bytes)
-    }
-
-    /// A `DECIMAL(9,2)` in 16 bytes narrows to `INT32`, and the control confirms
-    /// the saving: four bytes of value against sixteen.
-    #[test]
-    fn a_small_decimal_earns_an_int32() {
-        let leaf = column("DECIMAL(9,2)");
-        let cells: Vec<Option<ByteArray>> = (0..2_000)
-            .map(|value| Some(fixed16(1_000_000 + value * 7)))
-            .collect();
-        let sample = ColumnSample::for_test_values(&leaf, ColumnValues::ByteArray(&cells), false);
-
-        let finding = detect(&sample).expect("a DECIMAL(9,2) is a candidate");
-        assert!(finding.message.contains("INT32"));
-        let measurement = measure(&sample).expect("measure").expect("uncompressed");
-        assert!(
-            measurement.ratio_low > 0.5,
-            "four bytes against sixteen, got {}",
-            measurement.ratio_low
-        );
-    }
-
-    /// A `DECIMAL(18,4)` needs `INT64`, and a `DECIMAL(38,10)` fits neither.
-    #[test]
-    fn the_precision_picks_the_width_and_stops_at_eighteen() {
-        assert_eq!(parse_decimal_type("DECIMAL(18,4)"), Some((18, 4)));
-        assert_eq!(parse_decimal_type("DECIMAL(38,10)"), Some((38, 10)));
-        assert_eq!(parse_decimal_type("STRING"), None);
-
-        let leaf = column("DECIMAL(18,4)");
-        let cells: Vec<Option<ByteArray>> = (0..2_000)
-            .map(|value| Some(fixed16(1_000_000_000_000 + value)))
-            .collect();
-        let sample = ColumnSample::for_test_values(&leaf, ColumnValues::ByteArray(&cells), false);
-        let finding = detect(&sample).expect("a DECIMAL(18,4) is a candidate");
-        assert!(finding.message.contains("INT64"));
-        assert!(measure(&sample).expect("measure").is_some());
-
-        let wide = column("DECIMAL(38,10)");
-        assert!(detect(&ColumnSample::for_test_values(
-            &wide,
-            ColumnValues::ByteArray(&cells),
-            false
-        ))
-        .is_none());
-        assert!(measure(&ColumnSample::for_test_values(
-            &wide,
-            ColumnValues::ByteArray(&cells),
-            false
-        ))
-        .expect("measure")
-        .is_none());
-    }
-
-    /// A `FIXED_LEN_BYTE_ARRAY` that is not a decimal is not a candidate, and a
-    /// value the wider integer cannot hold keeps the column out.
-    #[test]
-    fn only_a_narrow_decimal_is_candidate() {
-        let cells: Vec<Option<ByteArray>> = (0..2_000).map(|value| Some(fixed16(value))).collect();
-
-        let mut plain = column("DECIMAL(9,2)");
-        plain.mass = Some(v1::Bytemass {
-            codec: Some("UNCOMPRESSED".into()),
-            ..v1::Bytemass::default()
-        });
-        assert!(detect(&ColumnSample::for_test_values(
-            &plain,
-            ColumnValues::ByteArray(&cells),
-            false
-        ))
-        .is_none());
-
-        let leaf = column("DECIMAL(9,2)");
-        let out_of_range: Vec<Option<ByteArray>> = (0..2_000)
-            .map(|value| Some(fixed16(i64::from(i32::MAX) + 1 + value)))
-            .collect();
-        assert!(detect(&ColumnSample::for_test_values(
-            &leaf,
-            ColumnValues::ByteArray(&out_of_range),
-            false
-        ))
-        .is_none());
-    }
-
-    /// Big-endian two's complement decodes at any width up to sixteen bytes.
-    #[test]
-    fn a_decimal_decodes_with_its_sign() {
-        assert_eq!(decode_decimal(&[0x01]), Some(1));
-        assert_eq!(decode_decimal(&[0xFF]), Some(-1));
-        assert_eq!(
-            decode_decimal(&[0x7F, 0xFF, 0xFF, 0xFF]),
-            Some(2_147_483_647)
-        );
-        assert_eq!(
-            decode_decimal(&[0x80, 0x00, 0x00, 0x00]),
-            Some(i128::from(i32::MIN))
-        );
-        assert_eq!(decode_decimal(&[0x00; 16]), Some(0));
-        assert_eq!(decode_decimal(&[]), None);
-        assert_eq!(decode_decimal(&[0x00; 17]), None);
-    }
 }

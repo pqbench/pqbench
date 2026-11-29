@@ -11,12 +11,9 @@
 
 use parquet::basic::Encoding;
 
-use crate::v1;
-
-use super::control::{self, Arm, Measurement};
+use super::control::{self, Arm, Choice, Measurement};
 use super::price::{price, Settings, Values};
-use super::writer::Writer;
-use super::{py_string, ColumnSample, Error, Finding, RemedyAdvice};
+use super::{py_string, ColumnSample, Detail, Error, Finding, Scope, Target, Verified};
 
 /// The rule id a suggestion carries.
 pub const NUMERIC_TEXT_RULE: &str = "numeric-text";
@@ -26,13 +23,6 @@ const MINIMUM_VALUES: usize = 16;
 
 /// The fraction of sampled non-null values that must be canonical numbers.
 const VALID_FRACTION: f64 = 0.99;
-
-/// The remedy: cast the column before the write, or, for parquet-rs, parse the
-/// text before the writer sees it.
-const REMEDY: RemedyAdvice = RemedyAdvice::new("", "spark").other("duckdb").wording(
-    Writer::ArrowRs,
-    "parse the text with `str::parse` before the writer sees it",
-);
 
 /// What the column's text spells: integers alone, or decimals beside them.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,9 +54,41 @@ pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
             sample.text_bpv,
             fraction * 100.0
         ),
-        remedies: remedies(sample.leaf, numbers),
-        advice: REMEDY,
         measure,
+        detail: Detail::Numeric {
+            doubles: numbers == Numbers::Doubles,
+        },
+    })
+}
+
+/// A column type is a per-column change on every target.
+pub(super) fn scope(_target: Target, _choice: Choice) -> Option<Scope> {
+    Some(Scope::Column)
+}
+
+/// The target's setting for numeric text, when it has one.
+pub(super) fn setting(target: Target, entries: &[&Verified<'_>]) -> Option<String> {
+    let entry = entries.first()?;
+    let leaf = entry.leaf;
+    let doubles = matches!(entry.detail, Detail::Numeric { doubles: true });
+    let (sql_type, arrow_type) = match doubles {
+        true => ("DOUBLE", "pa.float64()"),
+        false => ("BIGINT", "pa.int64()"),
+    };
+    Some(match target {
+        Target::Spark | Target::Delta => {
+            format!("CAST(`{leaf}` AS {sql_type}) in the write's SELECT")
+        }
+        Target::Pyarrow => {
+            format!("column_types={{{}: {arrow_type}}}", py_string(leaf))
+        }
+        Target::ParquetRs => {
+            "parse the text with `str::parse` before the writer sees it".to_string()
+        }
+        Target::Iceberg => format!("CAST({leaf} AS {sql_type}) in the write"),
+        Target::Duckdb => {
+            format!("CAST(\"{leaf}\" AS {sql_type}) in the COPY ... SELECT")
+        }
     })
 }
 
@@ -212,200 +234,4 @@ fn measure(sample: &ColumnSample<'_>) -> Result<Option<Measurement>, Error> {
 /// value is, not how the column is stored, so both arms keep it.
 fn source_settings(sample: &ColumnSample<'_>) -> Settings {
     sample.source_settings(control::source_encoding(sample.mass))
-}
-
-/// The settings that store one column's numbers as numbers, one per engine.
-fn remedies(leaf: &str, numbers: Numbers) -> Vec<v1::Remedy> {
-    let (sql_type, arrow_type) = match numbers {
-        Numbers::Integers => ("BIGINT", "pa.int64()"),
-        Numbers::Doubles => ("DOUBLE", "pa.float64()"),
-    };
-    vec![
-        v1::Remedy::new(
-            "spark",
-            format!("CAST(`{leaf}` AS {sql_type}) in the write's SELECT"),
-        ),
-        v1::Remedy::new(
-            "duckdb",
-            format!("CAST(\"{leaf}\" AS {sql_type}) in the COPY ... SELECT"),
-        ),
-        v1::Remedy::new(
-            "pyarrow",
-            format!("column_types={{{}: {arrow_type}}}", py_string(leaf)),
-        ),
-    ]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{detect, measure, parse_number, Number};
-    use crate::lint::{cells, ColumnSample, ColumnValues};
-    use crate::v1;
-
-    fn column(codec: &str, logical_type: Option<&str>) -> v1::Column {
-        v1::Column {
-            physical_data_type: Some("BYTE_ARRAY".into()),
-            max_repetition_level: Some(0),
-            mass: Some(v1::Bytemass {
-                codec: Some(codec.into()),
-                logical_type: logical_type.map(str::to_string),
-                ..v1::Bytemass::default()
-            }),
-            ..v1::Column::default()
-        }
-    }
-
-    /// Only the spellings a value round-trips through are numbers.
-    #[test]
-    fn only_canonical_numbers_parse() {
-        assert!(matches!(
-            parse_number(b"100001"),
-            Some(Number::Integer(100_001))
-        ));
-        assert!(matches!(parse_number(b"0"), Some(Number::Integer(0))));
-        assert!(matches!(parse_number(b"-42"), Some(Number::Integer(-42))));
-        assert!(matches!(parse_number(b"12.34"), Some(Number::Double(_))));
-        assert!(matches!(parse_number(b"-0.5"), Some(Number::Double(_))));
-
-        for text in [
-            "00123",
-            "+123",
-            " 123",
-            "123 ",
-            "-0",
-            "1e5",
-            "1E5",
-            "NaN",
-            "inf",
-            "-inf",
-            "0x10",
-            "1,234",
-            "12.",
-            ".5",
-            "1.5.5",
-            "",
-            "123abc",
-            "99999999999999999999",
-        ] {
-            assert!(
-                parse_number(text.as_bytes()).is_none(),
-                "{text} is not canonical numeric text"
-            );
-        }
-    }
-
-    /// Canonical integer text is a candidate, and the integer arm is smaller
-    /// than the text's length prefix and digits.
-    #[test]
-    fn integer_text_earns_an_int64() {
-        let column = column("UNCOMPRESSED", Some("STRING"));
-        let values: Vec<String> = (0..2_000)
-            .map(|value| (100_001 + value).to_string())
-            .collect();
-        let cells = cells(&values);
-        let sample = ColumnSample::for_test_values(&column, ColumnValues::ByteArray(&cells), false);
-
-        let finding = detect(&sample).expect("canonical integer text is a candidate");
-        assert!(finding.message.contains("B/value"));
-        assert!(finding.message.contains("integers"));
-        let measurement = measure(&sample).expect("measure").expect("uncompressed");
-        assert!(
-            measurement.ratio_low > 0.1,
-            "eight bytes beat a length prefix and six digits, got {}",
-            measurement.ratio_low
-        );
-    }
-
-    /// Canonical decimal text is a candidate for a `DOUBLE`.
-    #[test]
-    fn decimal_text_earns_a_double() {
-        let column = column("UNCOMPRESSED", Some("STRING"));
-        // Every value is its own shortest round-tripping spelling, and most
-        // carry a point: `1000000.25`, `1000000.26`, …, `1000000.5`, …
-        let values: Vec<String> = (0..2_000)
-            .map(|value| (1_000_000.25 + f64::from(value) * 0.01).to_string())
-            .collect();
-        let cells = cells(&values);
-        let sample = ColumnSample::for_test_values(&column, ColumnValues::ByteArray(&cells), false);
-
-        let finding = detect(&sample).expect("canonical decimal text is a candidate");
-        assert!(finding.message.contains("decimal point"));
-        let measurement = measure(&sample).expect("measure").expect("uncompressed");
-        assert!(
-            measurement.ratio_low > 0.25,
-            "eight bytes beat the point and its characters, got {}",
-            measurement.ratio_low
-        );
-    }
-
-    /// Identifiers and formatted strings are not numbers: a leading zero, a
-    /// sign, padding, or mixed text keeps the column out.
-    #[test]
-    fn padded_ids_and_mixed_text_are_not_candidates() {
-        let column = column("UNCOMPRESSED", Some("STRING"));
-
-        let padded: Vec<String> = (0..2_000).map(|value| format!("{value:06}")).collect();
-        let padded_cells = cells(&padded);
-        assert!(detect(&ColumnSample::for_test_values(
-            &column,
-            ColumnValues::ByteArray(&padded_cells),
-            false
-        ))
-        .is_none());
-
-        let signed: Vec<String> = (0..2_000).map(|value| format!("+{value}")).collect();
-        let signed_cells = cells(&signed);
-        assert!(detect(&ColumnSample::for_test_values(
-            &column,
-            ColumnValues::ByteArray(&signed_cells),
-            false
-        ))
-        .is_none());
-
-        let mut mixed: Vec<String> = (0..2_000).map(|value| value.to_string()).collect();
-        mixed[17] = "unknown".to_string();
-        let mixed_cells = cells(&mixed);
-        assert!(detect(&ColumnSample::for_test_values(
-            &column,
-            ColumnValues::ByteArray(&mixed_cells),
-            false
-        ))
-        .is_some());
-        assert!(
-            measure(&ColumnSample::for_test_values(
-                &column,
-                ColumnValues::ByteArray(&mixed_cells),
-                false
-            ))
-            .expect("measure")
-            .is_none(),
-            "a stray text value is not the same column rewritten"
-        );
-    }
-
-    /// A JSON or binary leaf spells something other than a number.
-    #[test]
-    fn only_text_leaves_are_candidates() {
-        let values: Vec<String> = (0..2_000)
-            .map(|value| (100_001 + value).to_string())
-            .collect();
-        let cells = cells(&values);
-
-        let json = column("UNCOMPRESSED", Some("JSON"));
-        assert!(detect(&ColumnSample::for_test_values(
-            &json,
-            ColumnValues::ByteArray(&cells),
-            false
-        ))
-        .is_none());
-
-        // A text leaf whose logical type the footer omits is still text.
-        let untyped = column("UNCOMPRESSED", None);
-        assert!(detect(&ColumnSample::for_test_values(
-            &untyped,
-            ColumnValues::ByteArray(&cells),
-            false
-        ))
-        .is_some());
-    }
 }

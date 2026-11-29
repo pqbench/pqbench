@@ -30,7 +30,7 @@ $ pqb skill parquet-advisor recipes | head -1
 | --- | --- | --- | --- |
 | L0 footer | `pqb table-file FILE | pqb bytemass` | per column: compressed/uncompressed bytes, codec, data encoding, dictionary bytes, value count, null fraction, first/last value, bytes per value, bytes per row, compression ratio | cheap (footer only) |
 | Table files | `cat TABLE.ndjson \| pqb ls files` | the table's active files (path, blob, size) | cheap (log only) |
-| L1 suggestions | `pqb list suggestions FILE \| pqb get suggestion FILE` | per column: rule, message, remedy, verified, savings_bytes — a potential rewrite, then its controlled estimate (a dictionary, a Delta encoding, zstd, a narrower type) on one representative row group | decode |
+| L1 suggestions | `pqb lint FILE` | per column: rule, message, remedy, savings_bytes — a rewrite measured against a controlled rewrite (a dictionary, a Delta encoding, a codec, a narrower type) on one representative row group | decode |
 
 Not in the CLI (do not invent measurements): ALP encoding, page/min/max
 overlap, JSON-explode rewrites, pairwise/locality measures, and pattern
@@ -44,11 +44,10 @@ unverified).
 
 1. **Where are the bytes?** `pqb table-file FILE | pqb bytemass`. Rank columns by
    `compressed_bytes`. Do not tune a 0.2% column before the 70% column.
-2. **Measured suggestions.** `pqb list suggestions data.parquet | pqb get
-   suggestion data.parquet` detects rewrites on that sample (binary
-   UUIDs, dictionary off) and measures each against a control written by the
-   same writer at the same codec and level; `verified` says whether the
-   control confirms, and only then is `savings_bytes` present.
+2. **Measured suggestions.** `pqb lint data.parquet` detects rewrites on
+   that sample (binary UUIDs, dictionary off) and measures each against a
+   control written by the same writer at the same codec and level;
+   `savings_bytes` is the difference the control measured.
 3. **Hypotheses** from the facts (see the table below).
 4. **Recipes** from the hypotheses: write/ingest settings, table DDL,
    compression level. See [recipes.md](recipes.md) (`pqb skill
@@ -62,8 +61,8 @@ Prioritize `optimization_value ~= byte_mass * expected_improvement`.
 
 | Finding | Hypothesis | Change to try |
 | --- | --- | --- |
-| `get suggestion` `rule=uuid-text` verified | 36-byte UUID text | binary 16 / UUID logical type at ingest; the estimate is measured |
-| `get suggestion` `rule=dictionary-unique` verified | a dictionary page on nearly-unique values | disable the dictionary for that column; the suggestion's `remedy` names the setting for the file's `writer` (Photon forwarding is unverified); the estimate is measured |
+| `lint` `rule=uuid-text` | 36-byte UUID text | binary 16 / UUID logical type at ingest; the estimate is measured |
+| `lint` `rule=dictionary-unique` | a dictionary page on nearly-unique values | disable the dictionary for that column; the suggestion's `remedy` names the setting for the selected target; the estimate is measured |
 | `dictionary: false` on a low-cardinality column in bytemass | dictionary was off at write | enable the dictionary |
 | two numeric filter columns | Z-order / Hilbert | Z-order / Hilbert sort keys |
 | `compression_ratio` near 1 in bytemass | codec or representation is ineffective | cast, dict, or `zstd@3` |

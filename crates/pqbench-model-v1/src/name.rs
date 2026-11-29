@@ -112,6 +112,13 @@ pub fn suggestion(blob: &str, column: &str, rule: &str) -> String {
     )
 }
 
+/// `{blob}/suggestions/{rule}`: a suggestion about a file-wide knob, which no
+/// one column owns.
+#[must_use]
+pub fn blob_suggestion(blob: &str, suggestion: &str) -> String {
+    format!("{blob}/suggestions/{}", encode(suggestion))
+}
+
 /// `{partition}/suggestions/{rule}`: a suggestion a partition's metadata alone
 /// supports, about the partition rather than one column.
 #[must_use]

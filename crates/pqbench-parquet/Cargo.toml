@@ -7,6 +7,11 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 description = "Local Parquet analysis for pqbench: footer masses, page compression, and lint rules."
+autotests = false
+
+[[test]]
+name = "it"
+path = "tests/it.rs"
 
 [dependencies]
 # The codecs `codecs.rs` compresses and decompresses with. `snappy_src` compiles

@@ -14,6 +14,89 @@ pub(crate) struct Measurement {
     pub(crate) ratio_low: f64,
     pub(crate) ratio_high: f64,
     pub(crate) levels: String,
+    /// The rule-specific choice the control made: the winning codec of the
+    /// `codec` rule, or the winning arm of `dictionary-fallback`.
+    pub(crate) choice: Choice,
+    /// The saving a rule reads arithmetically instead of from the ratio: the
+    /// footer bytes `stats-truncated` proves are excess.
+    pub(crate) exact_saving: Option<u64>,
+}
+
+impl Measurement {
+    /// A measurement whose rule needs no further choice.
+    pub(crate) fn new(ratio_low: f64, ratio_high: f64, levels: impl Into<String>) -> Self {
+        Self {
+            ratio_low,
+            ratio_high,
+            levels: levels.into(),
+            choice: Choice::None,
+            exact_saving: None,
+        }
+    }
+
+    /// The same measurement, with the saving the rule counted itself.
+    pub(crate) fn exact(mut self, saving: u64) -> Self {
+        self.exact_saving = Some(saving);
+        self
+    }
+
+    /// The same measurement, with the choice its setting names.
+    pub(crate) fn choose(mut self, choice: Choice) -> Self {
+        self.choice = choice;
+        self
+    }
+}
+
+/// The rule-specific choice a control made.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Choice {
+    /// The rule names no choice.
+    #[default]
+    None,
+    /// The codec family the sample page is smallest with.
+    Codec(CodecFamily),
+    /// The `dictionary-fallback` arm that wins.
+    Dictionary(DictionaryArm),
+}
+
+/// A codec family the `codec` rule prices.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CodecFamily {
+    Zstd,
+    Lz4,
+    Snappy,
+    Uncompressed,
+}
+
+impl CodecFamily {
+    /// The family's lower-case name.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Zstd => "zstd",
+            Self::Lz4 => "lz4",
+            Self::Snappy => "snappy",
+            Self::Uncompressed => "uncompressed",
+        }
+    }
+
+    /// The levels the verdict names.
+    pub(crate) fn levels(self) -> &'static str {
+        match self {
+            Self::Zstd => "zstd levels 1-3",
+            Self::Lz4 => "lz4",
+            Self::Snappy => "snappy",
+            Self::Uncompressed => "uncompressed",
+        }
+    }
+}
+
+/// The `dictionary-fallback` arm that wins.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DictionaryArm {
+    /// Raising the dictionary page size limit past the cap the chunk hit.
+    Raised { cap: usize },
+    /// Turning the column's dictionary off.
+    Disabled,
 }
 
 /// The codec family both arms use, or `None` when this writer cannot reproduce
@@ -133,46 +216,5 @@ pub(super) fn measure_arms(
     if !ratio_low.is_finite() || !ratio_high.is_finite() {
         return Ok(None);
     }
-    Ok(Some(Measurement {
-        ratio_low,
-        ratio_high,
-        levels: levels.to_string(),
-    }))
-}
-
-#[cfg(test)]
-mod tests {
-    use parquet::basic::Encoding;
-
-    use super::{compressions, family, records, source_encoding};
-    use crate::v1::Bytemass;
-
-    #[test]
-    fn codecs_and_levels_bracket_unknown_footer_levels() {
-        assert_eq!(family(Some("ZSTD")), Some("zstd"));
-        assert_eq!(family(Some("ZSTD(ZstdLevel(1))")), Some("zstd"));
-        assert_eq!(compressions(Some("ZSTD")).unwrap().0.len(), 2);
-        assert_eq!(compressions(Some("GZIP")).unwrap().0.len(), 2);
-        assert_eq!(compressions(Some("GZIP(GzipLevel(9))")).unwrap().0.len(), 2);
-        assert_eq!(compressions(Some("SNAPPY")).unwrap().0.len(), 1);
-        assert!(compressions(Some("BROTLI")).is_none());
-        assert!(compressions(None).is_none());
-    }
-
-    #[test]
-    fn a_recorded_encoding_is_the_control() {
-        let mut mass = Bytemass::default();
-        assert_eq!(source_encoding(&mass), None);
-        assert!(!records(&mass, Encoding::DELTA_BINARY_PACKED));
-        mass.encodings = vec!["PLAIN".into(), "DELTA_LENGTH_BYTE_ARRAY".into()];
-        assert_eq!(
-            source_encoding(&mass),
-            Some(Encoding::DELTA_LENGTH_BYTE_ARRAY)
-        );
-        mass.encodings = vec!["DELTA_BYTE_ARRAY".into()];
-        assert_eq!(source_encoding(&mass), Some(Encoding::DELTA_BYTE_ARRAY));
-        mass.encodings = vec!["PLAIN".into(), "DELTA_BINARY_PACKED".into()];
-        assert!(records(&mass, Encoding::DELTA_BINARY_PACKED));
-        assert_eq!(source_encoding(&mass), None);
-    }
+    Ok(Some(Measurement::new(ratio_low, ratio_high, levels)))
 }

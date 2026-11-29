@@ -22,7 +22,7 @@ schema.
 | `PartitionStats` | `{catalog, schema or table}/partitionStats` | [`summarize partition-versions`](cli.md#pqbench-summarize-partition-versions) (`pqbench-driver`) | humans / scripts |
 | `Blob` | `blobs/{service}/{locator}` | [`bytemass`](cli.md#pqbench-bytemass) | humans / scripts |
 | `Column` | `blobs/{service}/{locator}/columns/{column}` | [`bytemass`](cli.md#pqbench-bytemass) | `format`, `format --html`, humans / scripts |
-| `Suggestion` | `blobs/{service}/{locator}/columns/{column}/suggestions/{rule}` | [`list suggestions`](cli.md#pqbench-list-suggestions), [`list partition-suggestions`](cli.md#pqbench-list-partition-suggestions), [`get suggestion`](cli.md#pqbench-get-suggestion) | `get suggestion`, humans / scripts |
+| `Suggestion` | `blobs/{service}/{locator}/columns/{column}/suggestions/{rule}`, or `{blob}/suggestions/{rule}` for a file-wide knob | [`lint`](cli.md#pqbench-lint), [`list partition-suggestions`](cli.md#pqbench-list-partition-suggestions) | humans / scripts |
 
 The `Bytemass` value is nested in `Column.mass`; it
 has no resource name of its own. Besides the column chunk's own bytes, it
@@ -82,12 +82,10 @@ stage streams and never holds the table.
 Each kept `TableFile` records the probability it was kept with as
 `sample_rate`; `bytemass` copies it, with the file's `size_bytes` and
 `storage_class`, onto every `Column` (the `Blob` carries it too), so a column
-prices its own storage. `bytemass` and `list suggestions` also record the
-footer's `created_by` as `writer`, so a suggestion's `remedy` matches what the
-file's writer can actually change; `get suggestion` writes the verdict
-(`verified`, `savings_bytes`). A `sample_rate` therefore rides on `TableFile`,
-`Blob`, `Column`, and `Suggestion`, so a downstream consumer can weight a
-sampled stream. Scale
+prices its own storage. `bytemass` and `lint` also record the footer's
+`created_by` as `writer`, so a suggestion's `remedy` matches what the file's
+writer can actually change; `savings_bytes` is the difference the controlled
+rewrite measured. Scale
 only the additive quantities by its inverse — `size_bytes`, `compressed_bytes`,
 `uncompressed_bytes`, `footer_bytes`, `unaccounted_bytes`, `dictionary_bytes`,
 `unencoded_bytes`, `value_count`,
