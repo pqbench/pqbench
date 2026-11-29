@@ -150,8 +150,9 @@ Two consequences:
   and there is no generator to read them. The AIP *shape* (names, patterns,
   field names) still applies.
 - Credentials are session state, never resource data. A reader resolves the
-  table's vended lease itself — a direct catalog call, cached in the process —
-  and holds it in memory; a `Table` or `TableFile` document carries no keys.
+  table's vended lease itself — a direct catalog call, with no in-process
+  cache — and holds it in memory; a `Table` or `TableFile` document carries no
+  keys.
 - A table references a blob through the `TableFile` association, not as its
   parent (AIP-124).
 

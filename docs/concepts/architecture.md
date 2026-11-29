@@ -32,16 +32,17 @@ tidyings; this page covers structure.
 
 The walk's resource commands (`metastore`, `catalog`, `schema`, `table`,
 `file`) are folders — one per resource, with a subcommand folder per verb. The
-`credentials` folder is the vending implementation the lease cache calls, not
-a walk stage. The measurement commands (`bytemass`, `compression`, `lz`) keep an
+`credentials` folder is the vending implementation a storage level calls, not a
+walk stage. The measurement commands (`bytemass`, `compression`, `lz`) keep an
 `api.rs` and split the implementation across named modules; `profile`, `diff`,
 and `skill` are single modules, and `summarize` is a small folder;
 the library's `viz` renders the HTML page. The shared support (`report`, `mass`, `stats`, `time`, `config`,
 `dialect`, `http`, `capability`, `codecs`) sits at the crate root. The
-CLI adds the lease cache (`leases.rs`) and the proxy (`proxy.rs`); the library
-opens no socket and starts no thread — a `Workspace` is a plain HTTP client
-with a minted-bearer cache, and the CLI resolves a table's vended lease once
-and keeps it for the command.
+CLI adds the credential resolution (`credentials.rs`) and the proxy
+(`proxy.rs`); the library opens no socket and starts no thread, and a
+`Workspace` is a plain HTTP client. Every command is stateless: it asks the
+catalog for a table's vended lease when it reads that table, and `pqbench
+proxy` is the one place that caches.
 
 ```text
 crates/pqbench/src/

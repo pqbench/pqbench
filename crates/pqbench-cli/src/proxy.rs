@@ -12,8 +12,10 @@
 //! - **Caching**: `200` responses for OAuth tokens (`/oidc/v1/token`), vended
 //!   credentials (`/temporary-table-credentials`, Iceberg `/credentials` and
 //!   `vended-credentials`), and read-only catalog `GET`s are cached in memory
-//!   keyed by method, path, headers, and body. Concurrent misses for the same
-//!   key coalesce onto one upstream call.
+//!   keyed by method, path, headers, and body. A credential route also caches
+//!   an ambient `400`/`403`/`404`/`501` — a catalog that does not vend — for a
+//!   cached `GET`'s TTL; `401` and `5xx` are never cached. Concurrent misses
+//!   for the same key coalesce onto one upstream call.
 //! - **Explicit lifecycle**: prints the bound proxy endpoint URL as one line
 //!   on stdout when ready, runs single-threaded until `SIGINT`/`SIGTERM`, and
 //!   writes no files or sockets to disk.
@@ -381,14 +383,16 @@ async fn handle_request(state: &Rc<ProxyState>, request: ParsedRequest) -> Cache
         },
     };
 
-    if cacheable && response.status == 200 {
-        if let Some(ttl) = response_ttl(
+    if cacheable {
+        let ttl = response_ttl(
             request.method,
             &request.target,
             delegation.is_some(),
+            response.status,
             &response.bytes,
             state.get_ttl,
-        ) {
+        );
+        if let Some(ttl) = ttl {
             state
                 .cache
                 .borrow_mut()
@@ -706,13 +710,46 @@ fn may_cache(method: MethodKey, target: &str, delegation: bool, get_cache: bool)
     }
 }
 
+/// Whether the route vends a table's storage credentials: Unity's
+/// `temporary-table-credentials`, or Iceberg REST's `credentials` /
+/// `vended-credentials` delegation.
+fn vends_credentials(method: MethodKey, target: &str, delegation: bool) -> bool {
+    let path = target_path(target);
+    match method {
+        MethodKey::Post => path.ends_with("/temporary-table-credentials"),
+        MethodKey::Get => delegation || path.ends_with("/credentials"),
+        MethodKey::Head => false,
+    }
+}
+
+/// A status that says "this catalog does not vend for this table", not "your
+/// bearer is wrong" (`401`) or "try again" (`5xx`).
+fn ambient_status(status: u16) -> bool {
+    matches!(status, 400 | 403 | 404 | 501)
+}
+
+/// How long an answer may be served from the cache; `None` means it must not
+/// be cached.
+///
+/// A `200` is held for the lifetime its upstream reported. A credential-vending
+/// route also holds the ambient "this catalog does not vend" statuses briefly,
+/// so a catalog that serves no vending route is asked once per proxy rather
+/// than once per file; `401` and a `5xx` are never held, because an auth
+/// failure or a transient server error is not an ambient answer.
 fn response_ttl(
     method: MethodKey,
     target: &str,
     delegation: bool,
+    status: u16,
     body: &[u8],
     get_ttl: Option<Duration>,
 ) -> Option<Duration> {
+    if vends_credentials(method, target, delegation) && ambient_status(status) {
+        return Some(get_ttl.unwrap_or(Duration::from_secs(DEFAULT_GET_TTL_SECS)));
+    }
+    if status != 200 {
+        return None;
+    }
     let path = target_path(target);
     if method == MethodKey::Post && path.ends_with("/oidc/v1/token") {
         let lifetime = json_u64(body, "expires_in").unwrap_or(DEFAULT_OAUTH_LIFETIME_SECS);
@@ -856,6 +893,7 @@ mod tests {
                 MethodKey::Post,
                 "/oidc/v1/token",
                 false,
+                200,
                 br#"{"access_token":"t","expires_in":3600}"#,
                 Some(Duration::from_secs(60)),
             ),
@@ -866,6 +904,7 @@ mod tests {
                 MethodKey::Get,
                 "/api/2.1/unity-catalog/tables/a.b.c",
                 false,
+                200,
                 br#"{}"#,
                 Some(Duration::from_secs(60)),
             ),
@@ -876,6 +915,7 @@ mod tests {
                 MethodKey::Post,
                 "/api/2.1/unity-catalog/other",
                 false,
+                200,
                 br#"{}"#,
                 Some(Duration::from_secs(60)),
             ),
@@ -887,5 +927,52 @@ mod tests {
             false,
             true
         ));
+    }
+
+    /// A catalog that does not vend credentials answers the vending route with
+    /// an ambient refusal, and the proxy holds it briefly so a walk does not
+    /// re-hit upstream for every file. An auth failure and a transient server
+    /// error are never held.
+    #[test]
+    fn a_vending_route_caches_an_ambient_refusal_briefly() {
+        let ttl = Some(Duration::from_secs(60));
+        let unity = "/api/2.1/unity-catalog/temporary-table-credentials";
+        let iceberg = "/v1/namespaces/s/tables/t/credentials";
+        for status in [400, 403, 404, 501] {
+            assert_eq!(
+                response_ttl(MethodKey::Post, unity, false, status, b"{}", ttl),
+                ttl,
+                "a {status} on the Unity vending route is ambient"
+            );
+            assert_eq!(
+                response_ttl(MethodKey::Get, iceberg, false, status, b"{}", ttl),
+                ttl,
+                "a {status} on the Iceberg credentials route is ambient"
+            );
+        }
+        for status in [401, 500, 502, 503] {
+            assert_eq!(
+                response_ttl(MethodKey::Post, unity, false, status, b"{}", ttl),
+                None,
+                "a {status} is not an ambient answer"
+            );
+        }
+        assert_eq!(
+            response_ttl(MethodKey::Post, unity, false, 404, b"{}", None,),
+            Some(Duration::from_secs(DEFAULT_GET_TTL_SECS)),
+            "a disabled GET cache still holds the ambient vending answer"
+        );
+        assert_eq!(
+            response_ttl(
+                MethodKey::Get,
+                "/api/2.1/unity-catalog/tables/a.b.c",
+                false,
+                404,
+                b"{}",
+                ttl,
+            ),
+            None,
+            "a catalog GET holds only its 200"
+        );
     }
 }

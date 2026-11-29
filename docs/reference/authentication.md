@@ -207,25 +207,29 @@ is one page of the endpoint's first listing level under that credential: the
 Unity catalogs, or the Iceberg REST base's namespaces. A failed check does not
 stop the next one, so one run reports every problem.
 
-## Lease cache, pacing, and the proxy
+## Stateless clients, pacing, and the proxy
 
-Each stage of a pipeline is its own process, so the lease cache is
-process-local: a stage resolves a table's lease once and keeps it for the
-command, so `list columns` over a table's thousand files asks the catalog once,
-not once per file. The cache refreshes a lease five minutes before the
-catalog's expiry — or at half its remaining lifetime when the lease is shorter
-than ten minutes. Unity reports `expiration_time` in epoch milliseconds;
-Iceberg reports `s3.session-token-expires-at-ms`; when neither is present the
-cache assumes the usual one-hour lifetime and refreshes at 55 minutes. A
-catalog that vends nothing is remembered for five minutes, and a failed vending
-call for thirty seconds, so a file walk does not retry the same answer once per
-file. A `catalogs/local/…` table is a path, not a catalog: it is read with the
-process's own `AWS_*` and never vends.
+A `pqbench` command is a stateless HTTP client: it keeps no lease or bearer
+cache, so each storage-reading stage resolves the table's vended lease when it
+starts that table and sends a service-principal bearer with each request.
+Nothing is remembered between commands or between tables. A `catalogs/local/…`
+table is a path, not a catalog: it is read with the process's own `AWS_*` and
+never vends.
 
-The pacer lives in `pqbench proxy`, not in the library. A `pqbench` command is
-a plain HTTP client: it sends no more than its caller asks for, and a catalog
-that answers 429 is what a walk sees. Pacing and cross-process sharing are the
-proxy's job because they are not per-call policy:
+`pqbench proxy` is the one cache and the one pacer. It caches a `200` for an
+OAuth token, a vended credential, or a read-only catalog GET until just before
+the lifetime the upstream reported, keyed by method, path, the `Authorization`
+header, and the body. Two separate `pqbench` processes behind one proxy
+therefore ask the catalog once, and a request carrying another bearer — or none
+— is never answered from a first caller's entry. A credential-vending route
+also holds an ambient `400`/`403`/`404`/`501` — a catalog that does not vend —
+for a cached GET's TTL, so a walk does not re-ask for every file; a `401` or a
+`5xx` is never cached.
+
+The pacer lives in the proxy too. A command sends no more than its caller asks
+for, and a catalog that answers 429 is what a walk sees without the proxy.
+Pacing and cross-process sharing are the proxy's job because they are not
+per-call policy:
 
 ```console no-run
 $ pqbench proxy --endpoint https://dbc-….cloud.databricks.com/api/2.1/unity-catalog
@@ -248,8 +252,9 @@ and a request carrying another bearer — or none — is never answered from a
 first caller's entry. `--ttl 0` keeps the token and credential caches and turns
 the GET cache off.
 
-Service-principal tokens are cached the same way: one minted bearer per
-workspace, reused until it is nearly expired.
+A service-principal command mints a bearer for each request, so the proxy's
+token cache is what turns a workspace's mint into one upstream call per token
+lifetime.
 
 A ref the catalog will not vend for is dropped with the cause on standard
 error, and that stage exits non-zero; run the walk over a catalog that is

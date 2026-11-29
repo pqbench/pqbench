@@ -75,11 +75,11 @@ evaluate; a service principal's bearer is minted for the export, and the secret
 is never printed. `pqb setup --check` prints no exports: it reports the resolved
 configuration, the credential, and the endpoint's answer as three `ok`/`fail`
 lines, and exits non-zero when any check failed. A later layer wins, so the
-environment can override the profile. A command mints a service principal's
-bearer in the process and refreshes it before it expires, and its lease cache
-asks the catalog once per table. A command does not pace itself: when many
-processes share one catalog, `pqbench proxy` is the one that caches and paces
-(see [The proxy](#the-proxy)).
+environment can override the profile. A command is a stateless HTTP client: it
+mints a service principal's bearer for each request and asks the catalog for a
+table's vended lease when it reads that table. When many processes share one
+catalog, `pqbench proxy` is the one that caches (tokens, vended credentials,
+catalog GETs) and paces (see [The proxy](#the-proxy)).
 
 ```console run
 $ PQB_CONFIG_FILE=examples/pqbenchrc pqb setup --profile iceberg

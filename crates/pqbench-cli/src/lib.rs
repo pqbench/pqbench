@@ -9,6 +9,7 @@ mod bytemass;
 mod catalog;
 mod compression;
 mod config;
+mod credentials;
 mod diff;
 mod document;
 mod emit;
@@ -17,7 +18,6 @@ mod file;
 mod format;
 mod get;
 mod help;
-mod leases;
 mod lint;
 mod list;
 mod lz;
@@ -187,10 +187,7 @@ async fn dispatch(cli: Cli) -> Result<(), CliError> {
     )?;
     let workspace = pqbench::Workspace::new(config)?;
     let lake = pqbench::Lake::new(&workspace);
-    // The lease cache shares the workspace: one catalog identity, one minted
-    // bearer. Catalog levels take the workspace itself.
-    let leases = leases::Leases::new(workspace.clone());
-    run_command(&cli.command, &workspace, &lake, &leases).await
+    run_command(&cli.command, &workspace, &lake).await
 }
 
 /// Run one command: the levels that read only local bytes or standard input
@@ -199,20 +196,19 @@ async fn run_command(
     command: &Command,
     workspace: &pqbench::Workspace,
     lake: &pqbench::Lake,
-    leases: &leases::Leases,
 ) -> Result<(), CliError> {
     match command {
         Command::Diff(args) => diff::run(lake, args).await,
         Command::Lz(args) => lz::run(args).await,
         Command::Compression(args) => compression::run(args).await,
-        Command::Bytemass(args) => bytemass::run(lake, leases, args).await,
+        Command::Bytemass(args) => bytemass::run(lake, workspace, args).await,
         Command::Format(args) => format::run(args).await,
         Command::TableFile(args) => table_file::run(args).await,
         Command::Sample(args) => sample::run(args).await,
         Command::Profile(args) => profile::run(args).await,
         Command::Summarize(args) => summarize::run(args).await,
         Command::Skill(args) => skill::run(args),
-        catalog => run_catalog(catalog, workspace, lake, leases).await,
+        catalog => run_catalog(catalog, workspace, lake).await,
     }
 }
 
@@ -221,12 +217,11 @@ async fn run_catalog(
     command: &Command,
     workspace: &pqbench::Workspace,
     lake: &pqbench::Lake,
-    leases: &leases::Leases,
 ) -> Result<(), CliError> {
     match command {
-        Command::Get(args) => get::run(workspace, lake, leases, args).await,
-        Command::Download(args) => file::download::run(lake, leases, args).await,
-        Command::List(args) => list::run(workspace, lake, leases, args).await,
+        Command::Get(args) => get::run(workspace, lake, args).await,
+        Command::Download(args) => file::download::run(lake, workspace, args).await,
+        Command::List(args) => list::run(workspace, lake, args).await,
         Command::Setup(args) => setup::run(workspace, args).await,
         Command::Proxy(args) => proxy::run(workspace, args).await,
         local => unreachable!("{} reads no catalog", local.name()),

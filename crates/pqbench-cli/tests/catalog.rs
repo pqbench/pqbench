@@ -427,6 +427,99 @@ fn proxy_caches_a_catalog_read_across_processes() {
     );
 }
 
+/// The proxy holds the ambient "this catalog does not vend" answer: two
+/// separate `pqbench list columns` processes behind one proxy ask the vending
+/// route once, so a walk over a catalog that serves no vending route does not
+/// re-hit upstream for every file.
+#[test]
+fn proxy_caches_an_ambient_credential_refusal_across_processes() {
+    let (upstream, paths) = vending_routes();
+    let proxy = Proxy::start(&upstream, &["--rps", "0"]);
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/small_reddit_none.parquet"
+    );
+    let record = format!(
+        "{{\"name\":\"{}\",\"blob\":\"{}\"}}\n",
+        pqbench::v1::name::table_file_name(
+            "catalogs/dbx/schemas/s/tables/t",
+            "small_reddit_none.parquet"
+        ),
+        pqbench::v1::name::blob_name(fixture),
+    );
+
+    for _ in 0..2 {
+        let output = pipe_env(
+            &["list", "columns"],
+            record.as_bytes(),
+            &[
+                ("PQB_ENDPOINT", proxy.endpoint.as_str()),
+                ("PQB_TOKEN", "dapi-shared"),
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let paths = paths.lock().unwrap();
+    let vendings = paths
+        .iter()
+        .filter(|path| path.ends_with("/temporary-table-credentials"))
+        .count();
+    assert_eq!(
+        vendings, 1,
+        "the second process read the proxy's cache: {paths:?}"
+    );
+}
+
+/// A fake Unity workspace that names a table but vends no credentials, and
+/// records every request path it answers.
+fn vending_routes() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::sync::{Arc, Mutex};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&paths);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buffer = [0u8; 8192];
+            let read = stream.read(&mut buffer).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+            let path = request
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_string();
+            recorded.lock().unwrap().push(path.clone());
+            let (status, body) = if path.ends_with("/temporary-table-credentials") {
+                (
+                    "404 Not Found",
+                    r#"{"message":"this catalog does not vend credentials"}"#,
+                )
+            } else if path.contains("/tables/") {
+                ("200 OK", r#"{"table_id":"table-id"}"#)
+            } else {
+                ("404 Not Found", "{}")
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    (address, paths)
+}
+
 /// One request a fake workspace answered: its path, the bearer it carried, and
 /// when it arrived.
 #[derive(Clone, Debug)]
@@ -489,9 +582,10 @@ fn workspace_routes() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Hit>>>) {
     (address, hits)
 }
 
-/// A service principal needs no daemon: the command mints its own bearer with
-/// the client credentials, sends it on the catalog request, and prints neither
-/// the secret nor the token.
+/// A service principal needs no daemon and keeps no cache: the command mints a
+/// bearer with the client credentials for each catalog request, sends it, and
+/// prints neither the secret nor the token. Behind `pqbench proxy` the token
+/// route's answer is cached, so one mint answers every request.
 #[test]
 fn a_service_principal_mints_a_bearer_and_lists_catalogs() {
     let (address, hits) = workspace_routes();
@@ -518,11 +612,16 @@ fn a_service_principal_mints_a_bearer_and_lists_catalogs() {
         .iter()
         .filter(|hit| hit.path.ends_with("/oidc/v1/token"))
         .count();
-    assert_eq!(tokens, 1, "one minted bearer serves the command: {hits:?}");
-    for listing in hits
+    let listings = hits
         .iter()
         .filter(|hit| !hit.path.ends_with("/oidc/v1/token"))
-    {
+        .collect::<Vec<_>>();
+    assert_eq!(
+        tokens,
+        listings.len(),
+        "a stateless client mints a bearer per request: {hits:?}"
+    );
+    for listing in listings {
         assert_eq!(listing.authorization.as_deref(), Some("Bearer minted"));
     }
 }

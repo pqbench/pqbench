@@ -214,8 +214,9 @@ $ export PQB_ENDPOINT="$(pqbench proxy --endpoint "$UNITY_ENDPOINT")"
 ```
 
 The storage-reading stages resolve the table's vended lease
-themselves — a direct catalog call, cached in the process for the command — and
-the lease never rides a document. The hidden temp name plus `mv` keeps a reader
+themselves — a direct catalog call, with no in-process cache — and the lease
+never rides a document. Behind the proxy the lease is cached once for the
+whole pipeline. The hidden temp name plus `mv` keeps a reader
 from seeing a partial file; it is required only when something reads the
 directory while the pipeline runs.
 

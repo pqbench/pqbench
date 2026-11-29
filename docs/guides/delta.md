@@ -45,9 +45,9 @@ Build with the feature when you run from source: name the table on stdin, e.g.
 the same command in a container.
 
 Remote tables are resolved with `delta-s3` (which enables `aws`). The reader
-resolves the table's vended lease itself — a direct catalog call, cached in the
-process for the command — and never writes it into the process environment or
-a document.
+resolves the table's vended lease itself — a direct catalog call, with no
+in-process cache — and never writes it into the process environment or a
+document.
 The cargo command is
 `echo '{"name":"catalogs/local/schemas/local/tables/events","uri":"s3://bucket/table"}' | cargo run -p pqbench-cli --features delta-s3 -- list files`.
 

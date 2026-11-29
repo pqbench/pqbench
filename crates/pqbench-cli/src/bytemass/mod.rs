@@ -23,7 +23,7 @@ pub(crate) struct BytemassArgs {
 /// List each table file's columns as its record arrives.
 pub(crate) async fn run(
     lake: &pqbench::Lake,
-    leases: &crate::leases::Leases,
+    workspace: &pqbench::Workspace,
     args: &BytemassArgs,
 ) -> Result<(), CliError> {
     let parents = parse::parents::<v1::TableFile>("list columns").await?;
@@ -32,7 +32,7 @@ pub(crate) async fn run(
         parents,
         args.fan_out,
         move |file: v1::TableFile| async move {
-            let measured = crate::measure::table_file(lake, leases, &file, local).await?;
+            let measured = crate::measure::table_file(lake, workspace, &file, local).await?;
             Ok(stream::iter(
                 rows(measured.blob, measured.columns)
                     .into_iter()

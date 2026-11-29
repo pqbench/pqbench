@@ -7,35 +7,20 @@
 //! module — and each command takes only the capability it uses, so no command
 //! depends on another's needs and no library code reaches for a process global.
 //!
-//! A workspace holds the catalog identity, pooled HTTP client, and bearer
-//! resolution (static token, or minted once from service-principal client
-//! credentials and reused until near expiry). Rate limiting and cross-process
-//! caching belong to `pqbench proxy`, not the core library.
-
-use std::sync::Arc;
-use std::time::Instant;
-
-use tokio::sync::Mutex as AsyncMutex;
+//! A workspace holds the catalog identity and the pooled HTTP client. Rate
+//! limiting and caching belong to `pqbench proxy`, not the core library: a
+//! service-principal bearer is minted per request, and the proxy holds it.
 
 use crate::config::Config;
-use crate::oauth::Token;
 use crate::third_party::object_store::r#impl::Stores;
 use crate::third_party::reqwest::r#impl::Http;
 
-/// One minted bearer and when it was minted, so [`Token::fresh`] can say
-/// whether it may still be sent.
-struct Minted {
-    minted: Instant,
-    token: Token,
-}
-
 /// The metadata capability: the catalog identity and the one pooled client.
-/// Cloning is cheap — the client and bearer cache are `Arc`s inside.
+/// Cloning is cheap — the client is an `Arc` inside.
 #[derive(Clone)]
 pub struct Workspace {
     config: Config,
     http: Http,
-    bearer: Arc<AsyncMutex<Option<Minted>>>,
 }
 
 impl Workspace {
@@ -45,11 +30,7 @@ impl Workspace {
     /// Fails when the operating system's TLS trust store cannot be read.
     pub fn new(config: Config) -> Result<Self, crate::third_party::reqwest::Error> {
         let http = Http::new(config.request_timeout)?;
-        Ok(Self {
-            config,
-            http,
-            bearer: Arc::new(AsyncMutex::new(None)),
-        })
+        Ok(Self { config, http })
     }
 
     /// The resolved configuration.
@@ -77,12 +58,9 @@ impl Workspace {
     }
 
     /// The bearer a catalog request sends: the static token when the
-    /// configuration carries one, else a service principal's token — reused
-    /// while [`Token::fresh`] says it may still be sent, minted otherwise —
-    /// else `None`.
-    ///
-    /// The mint is serialized, so a walk with many requests in flight mints one
-    /// token, not one per request.
+    /// configuration carries one, else a service principal's token minted for
+    /// this request, else `None`. Nothing is cached here; `pqbench proxy` holds
+    /// a minted token for every process behind it.
     pub(crate) async fn bearer(&self) -> Result<Option<String>, crate::oauth::Error> {
         if let Some(token) = &self.config.token {
             return Ok(Some(token.clone()));
@@ -90,18 +68,9 @@ impl Workspace {
         if self.config.client_id.is_none() || self.config.client_secret.is_none() {
             return Ok(None);
         }
-        let mut cached = self.bearer.lock().await;
-        let now = Instant::now();
-        if let Some(minted) = cached
-            .as_ref()
-            .filter(|minted| minted.token.fresh(minted.minted, now))
-        {
-            return Ok(Some(minted.token.access_token().to_string()));
-        }
-        let token = crate::oauth::mint(self).await?;
-        let access_token = token.access_token().to_string();
-        *cached = Some(Minted { minted: now, token });
-        Ok(Some(access_token))
+        crate::oauth::mint(self)
+            .await
+            .map(|token| Some(token.access_token().to_string()))
     }
 }
 

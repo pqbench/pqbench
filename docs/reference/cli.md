@@ -130,15 +130,17 @@ Auth (how to reach data):
     for storage-lease vending; a PAT is not an S3 key.
 
     Service-principal OAuth (PQB_CLIENT_ID / PQB_CLIENT_SECRET) mints a
-    bearer in this process, reused until it is nearly expired. A command does
-    not pace itself: `pqbench proxy` caches and paces a catalog for every
-    process in a walk (15/s under Unity, unpaced under Iceberg).
+    bearer for each request: a command is a stateless HTTP client and keeps no
+    cache. `pqbench proxy` owns caching (OAuth tokens, vended credentials,
+    catalog GETs) and paces a catalog for every process in a walk (15/s under
+    Unity, unpaced under Iceberg).
 
   Databricks-governed tables
     Each storage-reading stage resolves the table's vended lease itself — a
-    direct call to the catalog, cached in the process for the command — and
-    reads under it. The keys stay in memory; a table the catalog will not
-    vend for is dropped with the cause.
+    direct call to the catalog, with no in-process cache — and reads under it.
+    The keys stay in memory; a table the catalog will not vend for is dropped
+    with the cause. Behind `pqbench proxy` the vended credentials are cached
+    once for the whole walk.
     https://docs.databricks.com/api/workspace/temporarytablecredentials/generatetemporarytablecredentials
 
   Producer pipe
@@ -373,9 +375,10 @@ table loadTable refuses as not Iceberg compatible falls back to the Unity
 record and its own log (Delta wins UniForm), as the Unity dialect reads it.
 
 The emitted record carries no credentials. Each catalog-backed stage resolves
-the table's vended lease itself — directly from the catalog, cached in the
-process for the command — so a table the catalog will not vend for is dropped
-there with the cause, and the level exits non-zero.
+the table's vended lease itself — directly from the catalog, with no
+in-process cache — so a table the catalog will not vend for is dropped there
+with the cause, and the level exits non-zero. Behind `pqbench proxy` vended
+credentials and catalog GETs are cached once for the whole walk.
 
 The stream is NDJSON.
 
@@ -1071,7 +1074,8 @@ the proxy's URL as one line on standard output:
   pqbench proxy --rps 0                  # caching only, no pacing
 ```
 
-Point the processes that share the catalog at that URL:
+A `pqbench` command is a stateless HTTP client; this proxy is the only cache
+and pacer. Point the processes that share the catalog at its URL:
 
 ```console no-run
   PQB_ENDPOINT="$(pqbench proxy)" pqbench-driver run --store DIR
@@ -1082,6 +1086,9 @@ vended credentials, and read-only catalog GETs, keyed by method, path, the
 Authorization header, and the body, so one caller's bearer never answers
 another's request. Concurrent misses for one key coalesce onto one upstream
 call. Cached entries are refreshed before the lifetime the upstream reported.
+A credential-vending route also holds an ambient 400/403/404/501 — a catalog
+that does not vend — for a cached GET's TTL, so a walk does not re-ask per
+file; a 401 or a 5xx is never cached.
 
 Updates pass through one pacer: --rps requests a second (default 15 under
 unity, unpaced under iceberg), and a 429 holds the next slot for its

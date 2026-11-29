@@ -1,4 +1,5 @@
-//! Vending one table's read credentials, cached by the caller's lease cache.
+//! Vending one table's read credentials; the caller decides whether to cache
+//! them, and `pqbench proxy` is the one that does.
 
 use std::fmt;
 

@@ -22,7 +22,6 @@ pub(crate) struct GetArgs {
 pub(crate) async fn run(
     workspace: &pqbench::Workspace,
     lake: &pqbench::Lake,
-    leases: &crate::leases::Leases,
     args: &GetArgs,
 ) -> Result<(), CliError> {
     let parents = parse::parents::<v1::Table>("get table").await?;
@@ -33,8 +32,8 @@ pub(crate) async fn run(
         let lake = lake.clone();
         async move {
             // The catalog record comes from the workspace; the table's own
-            // metadata is read from storage under the lease the cache vends.
-            let env = leases.resolve_env(&table.name).await?;
+            // metadata is read from storage under the lease the catalog vends.
+            let env = crate::credentials::resolve_env(&workspace, &table.name).await?;
             let credentials = v1::Credentials::from_env(&env);
             let lake = lake.with_lease(Some(&credentials));
             Ok::<_, CliError>(pqbench::table::get::get(&workspace, &lake, &table).await?)

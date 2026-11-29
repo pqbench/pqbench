@@ -9,11 +9,11 @@
 #
 # The catalog levels fan out — one Unity Catalog request per record — and
 # Databricks rate-limits REST calls. A level does not pace itself: `pqbench` is
-# a plain HTTP client, and pacing and sharing belong to `pqbench proxy` — one
+# a plain HTTP client, and pacing and caching belong to `pqbench proxy` — one
 # pacer and one cache for every stage of the walk (15/s by default, the
-# catalog's per-endpoint ceiling). Each storage level caches the vended lease
-# it resolves. The last two stages fold the measured columns into the
-# sample-weighted rows
+# catalog's per-endpoint ceiling). Each storage level resolves the vended lease
+# it reads under, and the proxy caches it for the next one. The last two stages
+# fold the measured columns into the sample-weighted rows
 # and draw the treemap page, so one pass covers the whole
 # `list columns | summarize columns | format --html` pipeline.
 #
