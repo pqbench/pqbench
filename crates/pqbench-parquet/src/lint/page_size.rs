@@ -14,7 +14,7 @@ use crate::v1;
 use super::control::{self, Arm, Measurement};
 use super::decode::{chunk_pages, ChunkPage};
 use super::price::Settings;
-use super::{ColumnSample, Error, Finding, RemedyAdvice};
+use super::{remedy_table, ColumnSample, Error, Finding, RemedyAdvice};
 
 /// The rule id a suggestion carries.
 pub const PAGE_SIZE_RULE: &str = "page-size";
@@ -129,30 +129,30 @@ fn page_sizes(sample: &ColumnSample<'_>) -> Result<Option<PageSizes>, Error> {
 
 /// The setting that writes larger data pages, one per engine.
 fn remedies(leaf: &str) -> Vec<v1::Remedy> {
-    vec![
-        v1::Remedy::new(
+    remedy_table([
+        (
             "spark",
             format!("spark.hadoop.parquet.page.size={CANDIDATE_PAGE_BYTES}"),
         ),
-        v1::Remedy::new("pyarrow", format!("data_page_size={CANDIDATE_PAGE_BYTES}")),
-        v1::Remedy::new(
+        ("pyarrow", format!("data_page_size={CANDIDATE_PAGE_BYTES}")),
+        (
             "parquet-rs",
             format!("set_data_page_size_limit({CANDIDATE_PAGE_BYTES})"),
         ),
-        v1::Remedy::new(
+        (
             "delta",
             format!("spark.hadoop.parquet.page.size={CANDIDATE_PAGE_BYTES}"),
         ),
-        v1::Remedy::new(
+        (
             "iceberg",
             format!("write.parquet.page-size-bytes={CANDIDATE_PAGE_BYTES}"),
         ),
-        v1::Remedy::new(
+        (
             "duckdb",
             format!(
                 "no data-page-size knob for {leaf}: DuckDB sizes pages itself; raise \
                  row_group_size to write larger groups"
             ),
         ),
-    ]
+    ])
 }

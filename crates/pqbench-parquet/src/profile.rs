@@ -1,10 +1,10 @@
-//! `profile`: reduce a decoded row sample into per-column facts.
+//! `profile`: reduce decoded row values into per-column facts.
 //!
-//! The command is one function: [`profile`] takes a
-//! [`crate::third_party::parquet::api::Sample`] plus a [`ProfileRequest`] and
-//! returns a [`Profile`]: for each selected column, nulls, distinct values,
-//! entropy, top values, lexical bounds, string-length stats, run lengths, and
-//! monotonicity. Unlike `bytemass` (footer only), this decodes row values.
+//! The command is one function: [`profile_file`] reads a [`ProfileRequest`]'s
+//! selected columns from a local Parquet file and returns a [`Profile`]: for
+//! each column, nulls, distinct values, entropy, top values, lexical bounds,
+//! string-length stats, run lengths, and monotonicity. Unlike `bytemass`
+//! (footer only), this decodes row values.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -12,12 +12,12 @@ use std::path::Path;
 
 use glob::Pattern;
 use parquet::basic::Type as PhysicalType;
-use parquet::column::reader::{ColumnReader, ColumnReaderImpl};
-use parquet::data_type::DataType;
+use parquet::column::reader::ColumnReader;
 use parquet::file::reader::{FileReader, RowGroupReader, SerializedFileReader};
 use serde::Serialize;
 
-use crate::third_party::parquet::api::{Error as ParquetError, Sample};
+use crate::column::visit_cells;
+use crate::footer::Error as ParquetError;
 
 /// Errors from the profile layer: an empty sample, bad column glob, or parquet
 /// read failure.
@@ -221,45 +221,6 @@ pub fn profile_file(
     })
 }
 
-/// Reduce a decoded sample into per-column facts.
-///
-/// # Errors
-/// Returns [`Error`] when the sample has no columns or no rows, or when a
-/// `columns` glob does not parse.
-pub fn profile(sample: &Sample, request: &ProfileRequest) -> Result<Profile, Error> {
-    if sample.rows.is_empty() {
-        return Err(Error::Empty);
-    }
-    let patterns = compile_patterns(&request.columns)?;
-    let mut columns = Vec::new();
-    for (index, name) in sample.columns.iter().enumerate() {
-        if !patterns.is_empty() && !patterns.iter().any(|pattern| pattern.matches(name)) {
-            continue;
-        }
-        let non_null: Vec<&str> = sample
-            .rows
-            .iter()
-            .filter_map(|row| row.get(index).and_then(|cell| cell.as_deref()))
-            .collect();
-        let kind = infer_kind(&non_null);
-        let mut acc = ColumnAcc::new(name.clone(), kind);
-        for row in &sample.rows {
-            match row.get(index).and_then(|cell| cell.as_deref()) {
-                Some(text) => acc.push_parsed(text),
-                None => acc.push_null(),
-            }
-        }
-        columns.push(acc.finish(request.top));
-    }
-    if !patterns.is_empty() && columns.is_empty() {
-        return Err(Error::NoMatch(request.columns.join(", ")));
-    }
-    Ok(Profile {
-        row_count: sample.rows.len() as u64,
-        columns,
-    })
-}
-
 /// Parse the request globs, preserving order and rejecting bad patterns.
 fn compile_patterns(patterns: &[String]) -> Result<Vec<Pattern>, Error> {
     patterns
@@ -286,22 +247,6 @@ fn physical_kind(physical: PhysicalType) -> &'static str {
         PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY | PhysicalType::INT96 => {
             "string"
         }
-    }
-}
-
-/// Infer a kind from stringified values (used only by [`profile`] on untyped
-/// [`Sample`] inputs).
-fn infer_kind(values: &[&str]) -> &'static str {
-    if values.is_empty() {
-        "empty"
-    } else if values.iter().all(|v| *v == "true" || *v == "false") {
-        "boolean"
-    } else if values.iter().all(|v| v.parse::<i64>().is_ok()) {
-        "integer"
-    } else if values.iter().all(|v| v.parse::<f64>().is_ok()) {
-        "number"
-    } else {
-        "string"
     }
 }
 
@@ -358,8 +303,7 @@ impl OrderKey {
     }
 }
 
-/// Streaming per-column profile accumulator shared by [`profile`] and
-/// [`profile_file`].
+/// Streaming per-column profile accumulator.
 struct ColumnAcc {
     column: String,
     kind: &'static str,
@@ -403,26 +347,6 @@ impl ColumnAcc {
         self.value_count += 1;
         self.null_count += 1;
         self.push_run(None);
-    }
-
-    fn push_parsed(&mut self, text: &str) {
-        match self.kind {
-            "integer" => {
-                if let Ok(value) = text.parse::<i64>() {
-                    self.push_key(text, OrderKey::Integer(value));
-                } else {
-                    self.push_text(text);
-                }
-            }
-            "number" => {
-                if let Ok(value) = text.parse::<f64>() {
-                    self.push_key(text, OrderKey::Number(value));
-                } else {
-                    self.push_text(text);
-                }
-            }
-            _ => self.push_text(text),
-        }
     }
 
     fn push_text(&mut self, text: &str) {
@@ -597,133 +521,249 @@ fn stream_column(
     rows: usize,
     acc: &mut ColumnAcc,
 ) -> Result<(), Error> {
-    match group.get_column_reader(col_idx)? {
+    let visited = match group.get_column_reader(col_idx)? {
         ColumnReader::BoolColumnReader(mut reader) => {
-            feed_typed(&mut reader, max_def, max_rep, rows, acc, |acc, &v| {
-                acc.push_text(if v { "true" } else { "false" });
+            visit_cells(&mut reader, max_def, max_rep, rows, |cell| match cell {
+                Some(value) => acc.push_text(if *value { "true" } else { "false" }),
+                None => acc.push_null(),
             })
         }
         ColumnReader::Int32ColumnReader(mut reader) => {
-            feed_typed(&mut reader, max_def, max_rep, rows, acc, |acc, &v| {
-                acc.push_key(&v.to_string(), OrderKey::Integer(i64::from(v)));
+            visit_cells(&mut reader, max_def, max_rep, rows, |cell| match cell {
+                Some(value) => {
+                    acc.push_key(&value.to_string(), OrderKey::Integer(i64::from(*value)))
+                }
+                None => acc.push_null(),
             })
         }
         ColumnReader::Int64ColumnReader(mut reader) => {
-            feed_typed(&mut reader, max_def, max_rep, rows, acc, |acc, &v| {
-                acc.push_key(&v.to_string(), OrderKey::Integer(v));
+            visit_cells(&mut reader, max_def, max_rep, rows, |cell| match cell {
+                Some(value) => acc.push_key(&value.to_string(), OrderKey::Integer(*value)),
+                None => acc.push_null(),
             })
         }
         ColumnReader::Int96ColumnReader(mut reader) => {
-            feed_typed(&mut reader, max_def, max_rep, rows, acc, |acc, v| {
-                acc.push_text(&v.to_string());
+            visit_cells(&mut reader, max_def, max_rep, rows, |cell| match cell {
+                Some(value) => acc.push_text(&value.to_string()),
+                None => acc.push_null(),
             })
         }
         ColumnReader::FloatColumnReader(mut reader) => {
-            feed_typed(&mut reader, max_def, max_rep, rows, acc, |acc, &v| {
-                acc.push_key(&v.to_string(), OrderKey::Number(f64::from(v)));
+            visit_cells(&mut reader, max_def, max_rep, rows, |cell| match cell {
+                Some(value) => {
+                    acc.push_key(&value.to_string(), OrderKey::Number(f64::from(*value)))
+                }
+                None => acc.push_null(),
             })
         }
         ColumnReader::DoubleColumnReader(mut reader) => {
-            feed_typed(&mut reader, max_def, max_rep, rows, acc, |acc, &v| {
-                acc.push_key(&v.to_string(), OrderKey::Number(v));
+            visit_cells(&mut reader, max_def, max_rep, rows, |cell| match cell {
+                Some(value) => acc.push_key(&value.to_string(), OrderKey::Number(*value)),
+                None => acc.push_null(),
             })
         }
         ColumnReader::ByteArrayColumnReader(mut reader) => {
-            feed_typed(&mut reader, max_def, max_rep, rows, acc, |acc, v| {
-                acc.push_text(&String::from_utf8_lossy(v.data()));
+            visit_cells(&mut reader, max_def, max_rep, rows, |cell| match cell {
+                Some(value) => acc.push_text(&String::from_utf8_lossy(value.data())),
+                None => acc.push_null(),
             })
         }
         ColumnReader::FixedLenByteArrayColumnReader(mut reader) => {
-            feed_typed(&mut reader, max_def, max_rep, rows, acc, |acc, v| {
-                acc.push_text(&String::from_utf8_lossy(v.data()));
+            visit_cells(&mut reader, max_def, max_rep, rows, |cell| match cell {
+                Some(value) => acc.push_text(&String::from_utf8_lossy(value.data())),
+                None => acc.push_null(),
             })
         }
-    }
-}
-
-fn feed_typed<T: DataType>(
-    reader: &mut ColumnReaderImpl<T>,
-    max_def: i16,
-    max_rep: i16,
-    rows: usize,
-    acc: &mut ColumnAcc,
-    mut push: impl FnMut(&mut ColumnAcc, &T::T),
-) -> Result<(), Error> {
-    let mut remaining = rows;
-    let mut values = Vec::new();
-    let mut def_levels = Vec::new();
-    let mut rep_levels = Vec::new();
-    while remaining > 0 {
-        let batch = remaining.min(1024);
-        values.clear();
-        def_levels.clear();
-        rep_levels.clear();
-        let (records, _, levels) = reader.read_records(
-            batch,
-            (max_def > 0).then_some(&mut def_levels),
-            (max_rep > 0).then_some(&mut rep_levels),
-            &mut values,
-        )?;
-        let consumed = if max_rep > 0 {
-            records
-        } else if max_def > 0 {
-            levels
-        } else {
-            values.len()
-        };
-        if consumed == 0 {
-            break;
-        }
-        if max_def == 0 {
-            for value in &values {
-                push(acc, value);
-            }
-        } else {
-            let mut at = 0;
-            for &def in &def_levels[..levels] {
-                if def == max_def {
-                    push(acc, &values[at]);
-                    at += 1;
-                } else {
-                    acc.push_null();
-                }
-            }
-        }
-        remaining = remaining.saturating_sub(consumed);
-    }
+    };
+    visited?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Arc;
 
-    fn sample() -> Sample {
-        let rows = [
-            ["a", "7", "1", "3", "x", "a"],
-            ["a", "", "2", "2", "x", "c"],
-            ["b", "9", "3", "1", "x", "b"],
-        ];
-        Sample {
-            columns: ["vals", "nulls", "inc", "dec", "const", "mixed"]
-                .iter()
-                .map(|name| name.to_string())
-                .collect(),
-            rows: rows
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|cell| {
-                            if cell.is_empty() {
-                                None
-                            } else {
-                                Some(cell.to_string())
-                            }
-                        })
-                        .collect()
-                })
-                .collect(),
+    use parquet::basic::{Compression, Repetition, Type as PhysicalType};
+    use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::types::Type;
+
+    use super::{profile_file, ColumnProfile, Profile, ProfileRequest};
+
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Text,
+        Integer,
+    }
+
+    enum Cell<'a> {
+        Null,
+        Text(&'a str),
+        Integer(i64),
+    }
+
+    struct Column<'a> {
+        name: &'a str,
+        kind: Kind,
+    }
+
+    /// A written fixture that removes itself when the test ends, so a failing
+    /// assertion cannot leave a Parquet file behind.
+    struct Fixture {
+        path: PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
         }
+    }
+
+    /// Write `rows` as `columns`, all optional, uncompressed.
+    fn write_fixture(name: &str, columns: &[Column<'_>], rows: &[Vec<Cell<'_>>]) -> Fixture {
+        let fields = columns
+            .iter()
+            .map(|column| {
+                let physical = match column.kind {
+                    Kind::Text => PhysicalType::BYTE_ARRAY,
+                    Kind::Integer => PhysicalType::INT64,
+                };
+                Type::primitive_type_builder(column.name, physical)
+                    .with_repetition(Repetition::OPTIONAL)
+                    .build()
+                    .map(Arc::new)
+                    .expect("a valid leaf column")
+            })
+            .collect();
+        let schema = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(fields)
+                .build()
+                .expect("a valid schema"),
+        );
+        let properties = Arc::new(
+            WriterProperties::builder()
+                .set_compression(Compression::UNCOMPRESSED)
+                .build(),
+        );
+        let path = std::env::temp_dir().join(format!(
+            "pqbench-profile-{}-{name}.parquet",
+            std::process::id()
+        ));
+        let output = std::fs::File::create(&path).expect("create the fixture");
+        let mut writer =
+            SerializedFileWriter::new(output, schema, properties).expect("a parquet writer");
+        if !rows.is_empty() {
+            let mut group = writer.next_row_group().expect("a row group");
+            for (index, column) in columns.iter().enumerate() {
+                let mut writer = group
+                    .next_column()
+                    .expect("a column writer")
+                    .expect("a column");
+                let def_levels: Vec<i16> = rows
+                    .iter()
+                    .map(|row| i16::from(!matches!(row.get(index), None | Some(Cell::Null))))
+                    .collect();
+                match column.kind {
+                    Kind::Text => {
+                        let values: Vec<ByteArray> = rows
+                            .iter()
+                            .filter_map(|row| match row.get(index) {
+                                Some(Cell::Text(text)) => {
+                                    Some(ByteArray::from(text.as_bytes().to_vec()))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        writer
+                            .typed::<ByteArrayType>()
+                            .write_batch(&values, Some(&def_levels), None)
+                            .expect("write text cells");
+                    }
+                    Kind::Integer => {
+                        let values: Vec<i64> = rows
+                            .iter()
+                            .filter_map(|row| match row.get(index) {
+                                Some(Cell::Integer(value)) => Some(*value),
+                                _ => None,
+                            })
+                            .collect();
+                        writer
+                            .typed::<Int64Type>()
+                            .write_batch(&values, Some(&def_levels), None)
+                            .expect("write integer cells");
+                    }
+                }
+                writer.close().expect("close the column");
+            }
+            group.close().expect("close the row group");
+        }
+        writer.close().expect("close the file");
+        Fixture { path }
+    }
+
+    const SAMPLE_COLUMNS: &[Column<'static>] = &[
+        Column {
+            name: "vals",
+            kind: Kind::Text,
+        },
+        Column {
+            name: "nulls",
+            kind: Kind::Integer,
+        },
+        Column {
+            name: "inc",
+            kind: Kind::Integer,
+        },
+        Column {
+            name: "dec",
+            kind: Kind::Integer,
+        },
+        Column {
+            name: "const",
+            kind: Kind::Text,
+        },
+        Column {
+            name: "mixed",
+            kind: Kind::Text,
+        },
+    ];
+
+    fn sample_fixture(name: &str) -> Fixture {
+        let rows = [
+            [
+                Cell::Text("a"),
+                Cell::Integer(7),
+                Cell::Integer(1),
+                Cell::Integer(3),
+                Cell::Text("x"),
+                Cell::Text("a"),
+            ],
+            [
+                Cell::Text("a"),
+                Cell::Null,
+                Cell::Integer(2),
+                Cell::Integer(2),
+                Cell::Text("x"),
+                Cell::Text("c"),
+            ],
+            [
+                Cell::Text("b"),
+                Cell::Integer(9),
+                Cell::Integer(3),
+                Cell::Integer(1),
+                Cell::Text("x"),
+                Cell::Text("b"),
+            ],
+        ];
+        write_fixture(name, SAMPLE_COLUMNS, &rows.map(Vec::from))
+    }
+
+    fn profile_sample(name: &str, request: &ProfileRequest) -> Profile {
+        let fixture = sample_fixture(name);
+        profile_file(&fixture.path, None, request).expect("profile the fixture")
     }
 
     fn column<'a>(profile: &'a Profile, name: &str) -> &'a ColumnProfile {
@@ -740,7 +780,7 @@ mod tests {
             top: 2,
             ..Default::default()
         };
-        let profile = profile(&sample(), &request).unwrap();
+        let profile = profile_sample("ndv", &request);
         assert_eq!(profile.row_count, 3);
         let vals = column(&profile, "vals");
         assert_eq!(vals.num_values, 3);
@@ -763,7 +803,7 @@ mod tests {
 
     #[test]
     fn nulls_are_counted_and_excluded_from_values() {
-        let profile = profile(&sample(), &ProfileRequest::default()).unwrap();
+        let profile = profile_sample("nulls", &ProfileRequest::default());
         let nulls = column(&profile, "nulls");
         assert_eq!(nulls.num_values, 3);
         assert_eq!(nulls.null_count, 1);
@@ -776,7 +816,7 @@ mod tests {
 
     #[test]
     fn monotonic_classifies_order() {
-        let profile = profile(&sample(), &ProfileRequest::default()).unwrap();
+        let profile = profile_sample("monotonic", &ProfileRequest::default());
         assert_eq!(column(&profile, "inc").monotonic, "INCREASING");
         assert_eq!(column(&profile, "dec").monotonic, "DECREASING");
         assert_eq!(column(&profile, "const").monotonic, "CONSTANT");
@@ -785,7 +825,7 @@ mod tests {
 
     #[test]
     fn run_lengths_and_adjacent_equality() {
-        let profile = profile(&sample(), &ProfileRequest::default()).unwrap();
+        let profile = profile_sample("runs", &ProfileRequest::default());
         let constant = column(&profile, "const");
         assert_eq!(constant.run_length_max, 3);
         assert_eq!(constant.run_length_mean, 3.0);
@@ -805,7 +845,7 @@ mod tests {
             columns: vec!["in*".to_string(), "dec".to_string()],
             ..Default::default()
         };
-        let profiled = profile(&sample(), &request).unwrap();
+        let profiled = profile_sample("globs", &request);
         let names: Vec<&str> = profiled
             .columns
             .iter()
@@ -817,12 +857,12 @@ mod tests {
             columns: vec!["*".to_string()],
             ..Default::default()
         };
-        assert_eq!(profile(&sample(), &request).unwrap().columns.len(), 6);
+        assert_eq!(profile_sample("all-columns", &request).columns.len(), 6);
     }
 
     #[test]
     fn zero_entropy_is_positive_zero() {
-        let profile = profile(&sample(), &ProfileRequest::default()).unwrap();
+        let profile = profile_sample("entropy", &ProfileRequest::default());
         let constant = column(&profile, "const");
         assert_eq!(constant.entropy, 0.0);
         assert!(constant.entropy.is_sign_positive(), "{}", constant.entropy);
@@ -830,15 +870,20 @@ mod tests {
 
     #[test]
     fn numeric_columns_use_numeric_order() {
-        let sample = Sample {
-            columns: vec!["i".to_string()],
-            rows: vec![
-                vec![Some("1".to_string())],
-                vec![Some("2".to_string())],
-                vec![Some("10".to_string())],
+        let fixture = write_fixture(
+            "numeric-order",
+            &[Column {
+                name: "i",
+                kind: Kind::Integer,
+            }],
+            &[
+                vec![Cell::Integer(1)],
+                vec![Cell::Integer(2)],
+                vec![Cell::Integer(10)],
             ],
-        };
-        let profile = profile(&sample, &ProfileRequest::default()).unwrap();
+        );
+        let profile = profile_file(&fixture.path, None, &ProfileRequest::default())
+            .expect("profile the fixture");
         let i = column(&profile, "i");
         assert_eq!(i.physical_kind, "integer");
         assert_eq!(i.min_value.as_deref(), Some("1"));
@@ -848,29 +893,37 @@ mod tests {
 
     #[test]
     fn unmatched_columns_error() {
+        let fixture = sample_fixture("unmatched");
         let request = ProfileRequest {
             columns: vec!["nope".to_string()],
             ..Default::default()
         };
-        assert!(profile(&sample(), &request).is_err());
+        assert!(profile_file(&fixture.path, None, &request).is_err());
     }
 
     #[test]
     fn rejects_bad_globs() {
+        let fixture = sample_fixture("bad-globs");
         let request = ProfileRequest {
             columns: vec!["[".to_string()],
             ..Default::default()
         };
-        assert!(profile(&sample(), &request).is_err());
+        assert!(profile_file(&fixture.path, None, &request).is_err());
     }
 
     #[test]
     fn empty_sample_errors() {
-        assert!(profile(&Sample::default(), &ProfileRequest::default()).is_err());
-        let no_rows = Sample {
-            columns: vec!["a".to_string()],
-            rows: Vec::new(),
-        };
-        assert!(profile(&no_rows, &ProfileRequest::default()).is_err());
+        let fixture = write_fixture(
+            "empty",
+            &[Column {
+                name: "a",
+                kind: Kind::Text,
+            }],
+            &[],
+        );
+        assert!(profile_file(&fixture.path, None, &ProfileRequest::default()).is_err());
+
+        let fixture = sample_fixture("zero-rows");
+        assert!(profile_file(&fixture.path, Some(0), &ProfileRequest::default()).is_err());
     }
 }

@@ -7,32 +7,20 @@
 //! module — and each command takes only the capability it uses, so no command
 //! depends on another's needs and no library code reaches for a process global.
 //!
-//! A workspace may also carry an HTTP GET hook: a caller-supplied transport for
-//! its catalog GETs, which is how the CLI sends every catalog read through its
-//! daemon. Everything above the transport — the status policy and the JSON
-//! decoding — stays the same, so a hooked workspace and a plain one answer
-//! identically.
-
-use std::sync::Arc;
-
-use futures_util::future::{BoxFuture, FutureExt};
+//! A workspace holds the catalog identity and the pooled HTTP client. Rate
+//! limiting and caching belong to `pqbench proxy`, not the core library: a
+//! service-principal bearer is minted per request, and the proxy holds it.
 
 use crate::config::Config;
 use crate::third_party::object_store::r#impl::Stores;
 use crate::third_party::reqwest::r#impl::Http;
-use crate::third_party::reqwest::{Error, Response};
-
-/// The transport one hooked GET runs, and the answer it reports.
-pub(crate) type HttpGet =
-    Arc<dyn Fn(String) -> BoxFuture<'static, Result<Response, Error>> + Send + Sync>;
 
 /// The metadata capability: the catalog identity and the one pooled client.
-/// Cloning is cheap — the client and the hook are `Arc`s inside.
+/// Cloning is cheap — the client is an `Arc` inside.
 #[derive(Clone)]
 pub struct Workspace {
     config: Config,
     http: Http,
-    http_get: Option<HttpGet>,
 }
 
 impl Workspace {
@@ -42,11 +30,7 @@ impl Workspace {
     /// Fails when the operating system's TLS trust store cannot be read.
     pub fn new(config: Config) -> Result<Self, crate::third_party::reqwest::Error> {
         let http = Http::new(config.request_timeout)?;
-        Ok(Self {
-            config,
-            http,
-            http_get: None,
-        })
+        Ok(Self { config, http })
     }
 
     /// The resolved configuration.
@@ -55,7 +39,7 @@ impl Workspace {
     }
 
     /// This workspace with `token` as its bearer, for a caller that minted one:
-    /// the same client, the same pool, a configuration that carries the token
+    /// the same client and pool, with a configuration that carries the token
     /// every catalog request reads.
     // aipnaming: allow(aip-136/method-prepositions)
     #[must_use]
@@ -69,32 +53,24 @@ impl Workspace {
         }
     }
 
-    /// This workspace with `http_get` sending its catalog GETs: the transport
-    /// is called with the URL and answers as the pool would (a status, headers,
-    /// and a body), so the status policy and the JSON decoding above it do not
-    /// change. The hook owns its state and is called concurrently, since a walk
-    /// has many requests in flight.
-    // aipnaming: allow(aip-136/method-prepositions)
-    #[must_use]
-    pub fn with_http_get<F, Fut>(&self, http_get: F) -> Self
-    where
-        F: Fn(String) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Result<Response, Error>> + Send + 'static,
-    {
-        let http_get: HttpGet = Arc::new(move |url| http_get(url).boxed());
-        Self {
-            http_get: Some(http_get),
-            ..self.clone()
-        }
-    }
-
     pub(crate) fn http(&self) -> &Http {
         &self.http
     }
 
-    /// The hook this workspace's catalog GETs run, when one is attached.
-    pub(crate) fn http_get(&self) -> Option<&HttpGet> {
-        self.http_get.as_ref()
+    /// The bearer a catalog request sends: the static token when the
+    /// configuration carries one, else a service principal's token minted for
+    /// this request, else `None`. Nothing is cached here; `pqbench proxy` holds
+    /// a minted token for every process behind it.
+    pub(crate) async fn bearer(&self) -> Result<Option<String>, crate::oauth::Error> {
+        if let Some(token) = &self.config.token {
+            return Ok(Some(token.clone()));
+        }
+        if self.config.client_id.is_none() || self.config.client_secret.is_none() {
+            return Ok(None);
+        }
+        crate::oauth::mint(self)
+            .await
+            .map(|token| Some(token.access_token().to_string()))
     }
 }
 
@@ -183,5 +159,33 @@ mod tests {
             .with_lease(Some(&crate::v1::Credentials::default()))
             .options()
             .is_empty());
+    }
+
+    /// A static token is the bearer, and a workspace without one mints none.
+    #[tokio::test]
+    async fn a_static_token_is_the_bearer() {
+        let workspace = Workspace::new(Config {
+            token: Some("dapi-static".to_string()),
+            ..Config::default()
+        })
+        .expect("a workspace");
+        assert_eq!(
+            workspace.bearer().await.expect("a token").as_deref(),
+            Some("dapi-static")
+        );
+
+        let anonymous = Workspace::new(Config::default()).expect("a workspace");
+        assert!(anonymous.bearer().await.expect("no bearer").is_none());
+    }
+
+    /// A token handed to `with_token` shadows the configuration's own.
+    #[tokio::test]
+    async fn with_token_overrides_bearer() {
+        let workspace = Workspace::new(Config::default()).expect("a workspace");
+        let scoped = workspace.with_token("minted");
+        assert_eq!(
+            scoped.bearer().await.expect("a token").as_deref(),
+            Some("minted")
+        );
     }
 }

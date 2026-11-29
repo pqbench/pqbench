@@ -10,14 +10,12 @@
 //! JSON and Avro manifests. Measurement is a later step: pipe the record to
 //! `bytemass`.
 //!
-//! Enable the `delta` feature to load Delta logs. That feature requires Rust
-//! 1.94.1 or newer because of the Delta snapshot dependencies. Iceberg needs
-//! `iceberg` (`iceberg-s3` for S3).
+//! Enable the `delta` feature to load Delta logs; Iceberg needs `iceberg`
+//! (`iceberg-s3` for S3). Both loaders live in `third_party`.
 
 pub mod get;
 pub mod list;
 
-mod iceberg;
 mod selection;
 pub use selection::FileSelection;
 
@@ -30,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::third_party::delta;
+use crate::third_party::iceberg;
 use crate::third_party::object_store;
 use crate::v1;
 use crate::Lake;
@@ -56,18 +55,16 @@ pub enum Error {
     /// A log record or metadata document was not valid JSON.
     Json(serde_json::Error),
     /// An Avro manifest could not be read.
-    Avro(crate::third_party::avro::Error),
+    Avro {
+        /// What was being read (`"manifest list"`, `"manifest"`).
+        kind: &'static str,
+        /// The underlying Avro failure.
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     /// The object store or a backend store failed.
     Storage(Box<dyn std::error::Error + Send + Sync>),
     /// The snapshot could not be resolved by the format's own loader.
     Snapshot(Box<dyn std::error::Error + Send + Sync>),
-    /// A partition total exceeded `u64`.
-    Overflow {
-        /// The file whose partition total overflowed.
-        file: String,
-        /// Which total overflowed (`"byte"`, `"record"`).
-        kind: &'static str,
-    },
 }
 
 impl std::fmt::Display for Error {
@@ -82,12 +79,9 @@ impl std::fmt::Display for Error {
             Error::Uri(_) => write!(f, "invalid table URI"),
             Error::Io { path, .. } => write!(f, "cannot read {path}"),
             Error::Json(_) => write!(f, "the document was not valid JSON"),
-            Error::Avro(_) => write!(f, "an Avro manifest could not be read"),
+            Error::Avro { kind, .. } => write!(f, "cannot read the {kind}"),
             Error::Storage(_) => write!(f, "object storage failed"),
             Error::Snapshot(_) => write!(f, "the snapshot could not be resolved"),
-            Error::Overflow { file, kind } => {
-                write!(f, "partition {kind} total overflowed for {file}")
-            }
         }
     }
 }
@@ -98,13 +92,10 @@ impl std::error::Error for Error {
             Error::Uri(error) => Some(error),
             Error::Io { source, .. } => Some(source),
             Error::Json(error) => Some(error),
-            Error::Avro(error) => Some(error),
+            Error::Avro { source, .. } => Some(source.as_ref()),
             Error::Storage(error) => Some(error.as_ref()),
             Error::Snapshot(error) => Some(error.as_ref()),
-            Error::Missing(_)
-            | Error::Unrecognized(_)
-            | Error::Invalid(_)
-            | Error::Overflow { .. } => None,
+            Error::Missing(_) | Error::Unrecognized(_) | Error::Invalid(_) => None,
         }
     }
 }
@@ -117,12 +108,7 @@ impl Error {
     }
 }
 
-/// A table's commits, newest first, from [`stream_commits`].
-///
-/// The stream owns the log it reads, so it borrows nothing from the caller.
-pub type CommitStream<'a> = BoxStream<'a, Result<v1::Commit, Error>>;
-
-/// A table's data files, in log order, from [`stream_files`].
+/// A table's data files, in log order.
 ///
 /// Each file carries its path relative to the table's storage root; naming it
 /// under a table is the caller's, which knows the table's resource name.
@@ -132,8 +118,12 @@ pub type FileStream<'a> = BoxStream<'a, Result<v1::TableFile, Error>>;
 
 /// One file of a snapshot, classified for [`crate::partition::list`].
 ///
-/// Any `Removed` entry for a path arrives before a live `Active` entry for the
-/// same path, so a caller cancels tombstones as active files stream past.
+/// The variants can arrive in any order: a `Removed` entry for a path may
+/// follow a live `Active` entry for the same path, so a caller cancels
+/// tombstones by path, not by the order the stream yields them in.
+// Neither loader compiled: nothing constructs the variants, but the stream
+// types stay for the featureless stubs.
+#[cfg_attr(not(any(feature = "delta", feature = "iceberg")), allow(dead_code))]
 pub(crate) enum SnapshotFile {
     /// An active data file in the snapshot.
     Active(v1::TableFile),
@@ -144,25 +134,6 @@ pub(crate) enum SnapshotFile {
 }
 
 pub(crate) type SnapshotStream<'a> = BoxStream<'a, Result<SnapshotFile, Error>>;
-
-/// Byte mass of one partition, summed from the active files' log statistics.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[non_exhaustive]
-pub struct PartitionMass {
-    /// Partition column values. Empty for an unpartitioned table.
-    pub values: BTreeMap<String, Option<String>>,
-    /// Active files in this partition.
-    pub file_count: usize,
-    /// Sum of log file sizes, in bytes.
-    pub size: u64,
-    /// Sum of `numRecords` when every file in the partition has statistics.
-    // aipnaming: allow(aip-141/count-suffix)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub num_records: Option<u64>,
-    /// [`Self::size`] divided by [`Self::num_records`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bytes_per_row: Option<f64>,
-}
 
 /// A table's record: format, log, and the files the snapshot names.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,17 +166,9 @@ pub struct TableInfo {
     /// response that carries it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub iceberg_properties: BTreeMap<String, String>,
-    /// Every available JSON commit, in version order. Checkpoint-only versions
-    /// that have no remaining JSON file are omitted.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub log: Vec<v1::Commit>,
     /// Active data files after replaying the log to `snapshot_version`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<v1::TableFile>,
-    /// Per-partition totals from Delta add statistics. Empty for Iceberg and
-    /// for a Delta snapshot with no active files.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub partitions: Vec<PartitionMass>,
 }
 
 impl TableInfo {
@@ -216,7 +179,6 @@ impl TableInfo {
         uri: impl Into<String>,
         snapshot_version: u64,
         partition_columns: Vec<String>,
-        log: Vec<v1::Commit>,
         files: Vec<v1::TableFile>,
     ) -> Self {
         Self {
@@ -230,9 +192,7 @@ impl TableInfo {
             columns: Vec::new(),
             delta_properties: BTreeMap::new(),
             iceberg_properties: BTreeMap::new(),
-            log,
             files,
-            partitions: Vec::new(),
         }
     }
 }
@@ -263,9 +223,21 @@ impl TableInfo {
                 .collect(),
             properties,
             file_count: non_empty_len(&self.files),
-            partition_count: non_empty_len(&self.partitions),
+            partition_count: self.partition_count(),
             ..v1::Table::default()
         }
+    }
+
+    /// The distinct partitions the active files name; `None` when the record
+    /// names no files. A file without partition values is the one partition of
+    /// an unpartitioned table.
+    fn partition_count(&self) -> Option<u64> {
+        let partitions: BTreeSet<_> = self
+            .files
+            .iter()
+            .map(|file| &file.partition_values)
+            .collect();
+        (!partitions.is_empty()).then_some(partitions.len() as u64)
     }
 }
 
@@ -288,16 +260,10 @@ pub struct LoadRequest {
     pub uri: String,
     /// Snapshot version; `None` selects the latest.
     pub snapshot_version: Option<u64>,
-    /// When false, omit first/last/null maps (keep `record_count` / `bytes_per_row`).
-    pub file_stats: bool,
     /// When false, read only the snapshot metadata: no commit log, no active
     /// files.
     // aipnaming: allow(aip-140/verbs)
     pub require_files: bool,
-    /// Read only these commit versions; `None` reads every commit. Naming the
-    /// commits says the log's own file actions are what the caller wants, so
-    /// the snapshot's active files are not replayed.
-    pub commit_versions: Option<BTreeSet<u64>>,
 }
 
 impl LoadRequest {
@@ -307,18 +273,8 @@ impl LoadRequest {
         Self {
             uri: uri.into(),
             snapshot_version,
-            file_stats: true,
             require_files: true,
-            commit_versions: None,
         }
-    }
-
-    /// Omit heavy min/max/null maps from each file.
-    // aipnaming: allow(aip-136/method-prepositions)
-    #[must_use]
-    pub fn with_file_stats(mut self, file_stats: bool) -> Self {
-        self.file_stats = file_stats;
-        self
     }
 
     /// Read only the snapshot metadata: no commit log, no active files. This is
@@ -328,15 +284,6 @@ impl LoadRequest {
     #[must_use]
     pub fn without_files(mut self) -> Self {
         self.require_files = false;
-        self
-    }
-
-    /// Read only these commit versions. The caller wants the files the log
-    /// itself names, so the snapshot replay is skipped.
-    // aipnaming: allow(aip-136/method-prepositions)
-    #[must_use]
-    pub fn with_commits(mut self, versions: impl IntoIterator<Item = u64>) -> Self {
-        self.commit_versions = Some(versions.into_iter().collect());
         self
     }
 }
@@ -363,8 +310,8 @@ pub async fn detect(lake: &Lake, uri: &str) -> Result<v1::TableFormat, Error> {
 
 /// Load table metadata: detect the format, then fetch the log.
 ///
-/// For Delta this is every remaining JSON commit plus the active files of the
-/// requested snapshot. Iceberg reads metadata JSON and Avro manifests.
+/// For Delta this is the snapshot's header plus its active files, resolved by
+/// the kernel. Iceberg reads metadata JSON and Avro manifests.
 ///
 /// # Errors
 /// As [`detect`], plus format-specific load failures. Delta needs the `delta`
@@ -395,102 +342,44 @@ pub async fn stream_active_files(
     request: &LoadRequest,
 ) -> Result<FileStream<'static>, Error> {
     let format = detect(lake, &request.uri).await?;
-    match format {
-        v1::TableFormat::Delta => delta::stream_active_files(lake, request).await,
-        v1::TableFormat::Iceberg => iceberg::stream_active_files(lake, request).await,
-        _ => Err(unrecognized(&request.uri)),
-    }
-}
-
-/// Stream the files the requested snapshot removed but still holds, without
-/// collecting them: for Delta, the `remove` actions whose tombstones the
-/// table's deleted-file retention has not expired, billed until a vacuum
-/// deletes them; for Iceberg, the data files the snapshot marks deleted plus
-/// the data files only a retained older snapshot still names, billed until an
-/// expire removes them.
-///
-/// A removed path can still be live (a deletion-vector update removes and
-/// re-adds it); drop the paths [`stream_active_files`] yields to count the
-/// bytes only the tombstones hold.
-///
-/// # Errors
-/// As [`stream_active_files`].
-pub async fn stream_removed_files(
-    lake: &Lake,
-    request: &LoadRequest,
-) -> Result<Option<FileStream<'static>>, Error> {
-    match detect(lake, &request.uri).await? {
-        v1::TableFormat::Delta => Ok(Some(delta::stream_removed_files(lake, request).await?)),
-        v1::TableFormat::Iceberg => Ok(Some(iceberg::stream_removed_files(lake, request).await?)),
-        _ => Err(unrecognized(&request.uri)),
-    }
+    Ok(snapshot_stream(lake, request, format, false)
+        .await?
+        .try_filter_map(|item| {
+            std::future::ready(Ok(match item {
+                SnapshotFile::Active(file) => Some(file),
+                SnapshotFile::Removed(_) | SnapshotFile::Delete(_) => None,
+            }))
+        })
+        .boxed())
 }
 
 /// Stream a snapshot's removed, active, and delete files in one pass.
 ///
-/// For Delta this chains the `remove` stream ahead of the `add` stream under
-/// one format check; for Iceberg it reads the metadata JSON, the manifest list,
-/// and each manifest at most once.
+/// For Delta one read of the log segment serves every variant; for Iceberg the
+/// metadata JSON, the manifest list, and each manifest are read at most once,
+/// older snapshots included.
 pub(crate) async fn stream_snapshot_files(
     lake: &Lake,
     request: &LoadRequest,
 ) -> Result<SnapshotStream<'static>, Error> {
-    match detect(lake, &request.uri).await? {
+    let format = detect(lake, &request.uri).await?;
+    snapshot_stream(lake, request, format, true).await
+}
+
+/// The snapshot's files for one detected format.
+async fn snapshot_stream(
+    lake: &Lake,
+    request: &LoadRequest,
+    format: v1::TableFormat,
+    include_removed: bool,
+) -> Result<SnapshotStream<'static>, Error> {
+    match format {
         v1::TableFormat::Delta => {
-            let removed = delta::stream_removed_files(lake, request)
-                .await?
-                .map_ok(SnapshotFile::Removed);
-            let active = delta::stream_active_files(lake, request)
-                .await?
-                .map_ok(SnapshotFile::Active);
-            Ok(removed.chain(active).boxed())
+            delta::stream_snapshot_files(lake, request, include_removed).await
         }
-        v1::TableFormat::Iceberg => iceberg::stream_snapshot_files(lake, request).await,
-        _ => Err(unrecognized(&request.uri)),
-    }
-}
-
-/// Stream a table's commits, newest first, without collecting them.
-///
-/// The stream owns the log it reads, so it borrows nothing from the caller and
-/// nothing grows with the log's length; it reaches as far back as the log's
-/// retention allows.
-///
-/// # Errors
-/// As [`detect`], plus format-specific read failures. A failure raised after the
-/// first commit arrives as a stream item.
-pub async fn stream_commits(
-    lake: &Lake,
-    request: &LoadRequest,
-) -> Result<CommitStream<'static>, Error> {
-    let format = detect(lake, &request.uri).await?;
-    match format {
-        v1::TableFormat::Delta => Ok(delta::stream_commits(lake, request).await?.boxed()),
-        v1::TableFormat::Iceberg => Ok(iceberg::stream_commits(lake, request).await?.boxed()),
-        _ => Err(unrecognized(&request.uri)),
-    }
-}
-
-/// Stream the files the requested commits added, in log order, without
-/// collecting them.
-///
-/// The files are the commits' own `add` actions — the **added** set, not the
-/// table's active files — so Delta reads them from the commits themselves and no
-/// snapshot, checkpoint or active-file replay is involved. Iceberg attaches a
-/// snapshot's files only when that snapshot is resolved, so its files come from
-/// the selected snapshot's manifests.
-///
-/// # Errors
-/// As [`detect`], plus format-specific read failures. A failure raised after the
-/// first file arrives as a stream item.
-pub async fn stream_files(
-    lake: &Lake,
-    request: &LoadRequest,
-) -> Result<FileStream<'static>, Error> {
-    let format = detect(lake, &request.uri).await?;
-    match format {
-        v1::TableFormat::Delta => Ok(delta::stream_files(lake, request).await?.boxed()),
-        v1::TableFormat::Iceberg => Ok(iceberg::stream_files(lake, request).await?.boxed()),
+        v1::TableFormat::Iceberg => {
+            iceberg::stream_snapshot_files(lake, request, include_removed).await
+        }
         _ => Err(unrecognized(&request.uri)),
     }
 }
@@ -552,6 +441,7 @@ async fn probe(lake: &Lake, uri: &str, relative: &str) -> Result<bool, Error> {
 
 /// A data path that stays inside the table: empty, absolute, or URI paths
 /// are rejected here, once, for both the local and the object adapters.
+#[cfg_attr(not(any(feature = "delta", feature = "iceberg")), allow(dead_code))]
 pub(crate) fn relative_data_path(relative: &str) -> Result<&Path, Error> {
     let path = Path::new(relative);
     if relative.is_empty()

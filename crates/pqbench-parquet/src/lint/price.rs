@@ -12,7 +12,7 @@ use parquet::file::properties::{WriterProperties, WriterVersion};
 use parquet::file::writer::{SerializedColumnWriter, SerializedFileWriter};
 use parquet::schema::types::{ColumnPath, Type};
 
-use crate::third_party::parquet::api::Error as ParquetError;
+use crate::footer::Error as ParquetError;
 
 use super::Error;
 

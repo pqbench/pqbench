@@ -1,12 +1,13 @@
 //! Codec wiring + lzbench-style single-buffer benchmark core.
 //!
 //! The [`Codec`] enum is the closed Parquet codec set; its inherent `compress`
-//! and `decompress` delegate to a domain-independent [`crate::third_party`]
-//! wrapper (buffer in, buffer out, never a crate type). [`bench_pages`] is the
-//! lzbench core loop: verify each round-trip, then time the passes.
+//! and `decompress` call the codec crate directly (buffer in, buffer out).
+//! [`bench_pages`] is the lzbench core loop: verify each round-trip, then time
+//! the passes.
 
 use std::fmt;
 use std::hint::black_box;
+use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -75,6 +76,74 @@ fn codec_error(e: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::Codec(Box::new(e))
 }
 
+/// Compress `src` with Snappy's C library.
+fn snappy_compress(src: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+    // SAFETY: `snappy_max_compressed_length` only computes the bound for a byte
+    // count; it reads no memory and cannot fail.
+    let max_len = unsafe { snappy_src::snappy_max_compressed_length(src.len()) };
+    let mut dst = Vec::with_capacity(max_len);
+    let mut len = max_len;
+    // SAFETY: `dst` was just reserved for `max_len` bytes, so its spare capacity
+    // holds at least the worst case, and the C call writes only `len` bytes
+    // there. `src` stays alive and unborrowed for the call.
+    let status = unsafe {
+        snappy_src::snappy_compress(
+            src.as_ptr().cast(),
+            src.len(),
+            dst.spare_capacity_mut().as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if status != snappy_src::snappy_status_SNAPPY_OK {
+        return Err(std::io::Error::other("snappy compression failed"));
+    }
+    // SAFETY: a `SNAPPY_OK` compression wrote `len` bytes into the spare
+    // capacity, and `len` never exceeds that capacity.
+    unsafe { dst.set_len(len) };
+    Ok(dst)
+}
+
+/// Decompress `src` with Snappy's C library into a buffer of `out_cap` bytes.
+fn snappy_decompress(src: &[u8], out_cap: usize) -> Result<Vec<u8>, std::io::Error> {
+    let mut dst = Vec::with_capacity(out_cap);
+    let mut len = out_cap;
+    // SAFETY: `dst` has room for the whole `out_cap`-byte output, which is the
+    // capacity the caller sized the decompression for, and the C call writes at
+    // most that many bytes into its spare capacity.
+    let status = unsafe {
+        snappy_src::snappy_uncompress(
+            src.as_ptr().cast(),
+            src.len(),
+            dst.spare_capacity_mut().as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if status != snappy_src::snappy_status_SNAPPY_OK {
+        return Err(std::io::Error::other("snappy decompression failed"));
+    }
+    // SAFETY: a `SNAPPY_OK` decompression wrote `len` bytes into the spare
+    // capacity, and `len` never exceeds that capacity.
+    unsafe { dst.set_len(len) };
+    Ok(dst)
+}
+
+/// Compress `src` as one LZ4 frame, the standalone stream `lz4cat` reads.
+fn lz4_compress_frame(src: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+    let mut encoder = lz4::EncoderBuilder::new().build(Vec::new())?;
+    encoder.write_all(src)?;
+    let (frame, ended) = encoder.finish();
+    ended?;
+    Ok(frame)
+}
+
+/// Decompress one LZ4 frame, whatever length it decodes to.
+fn lz4_decompress_frame(src: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+    let mut decoder = lz4::Decoder::new(src)?;
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out)?;
+    Ok(out)
+}
+
 /// A codec's valid compression levels, inclusive (AIP-145: levels are a
 /// colloquially-inclusive range, so `first_`/`last_` rather than half-open).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,10 +209,17 @@ impl Codec {
     pub fn compress(&self, level: u8, src: &[u8]) -> Result<Vec<u8>, Error> {
         check_level(self, level)?;
         match self {
-            Codec::Snappy => crate::third_party::snappy::compress(src).map_err(codec_error),
-            Codec::Zstd => crate::third_party::zstd::compress(src, level).map_err(codec_error),
-            Codec::Lz4 => crate::third_party::lz4::compress(src).map_err(codec_error),
-            Codec::Gzip => crate::third_party::flate2::compress(src, level).map_err(codec_error),
+            Codec::Snappy => snappy_compress(src).map_err(codec_error),
+            Codec::Zstd => zstd::bulk::compress(src, i32::from(level)).map_err(codec_error),
+            Codec::Lz4 => lz4::block::compress(src, None, false).map_err(codec_error),
+            Codec::Gzip => {
+                let mut encoder = flate2::write::GzEncoder::new(
+                    Vec::new(),
+                    flate2::Compression::new(u32::from(level)),
+                );
+                encoder.write_all(src).map_err(codec_error)?;
+                encoder.finish().map_err(codec_error)
+            }
         }
     }
 
@@ -155,13 +231,19 @@ impl Codec {
     pub fn decompress(&self, level: u8, src: &[u8], out_cap: usize) -> Result<Vec<u8>, Error> {
         check_level(self, level)?;
         match self {
-            Codec::Snappy => {
-                crate::third_party::snappy::decompress(src, out_cap).map_err(codec_error)
+            Codec::Snappy => snappy_decompress(src, out_cap).map_err(codec_error),
+            Codec::Zstd => zstd::bulk::decompress(src, out_cap).map_err(codec_error),
+            Codec::Lz4 => {
+                lz4::block::decompress(src, Some(i32::try_from(out_cap).unwrap_or(i32::MAX)))
+                    .map_err(codec_error)
             }
-            Codec::Zstd => crate::third_party::zstd::decompress(src, out_cap).map_err(codec_error),
-            Codec::Lz4 => crate::third_party::lz4::decompress(src, out_cap).map_err(codec_error),
             Codec::Gzip => {
-                crate::third_party::flate2::decompress(src, out_cap).map_err(codec_error)
+                let mut out = Vec::with_capacity(out_cap);
+                flate2::read::GzDecoder::new(src)
+                    .take(out_cap as u64)
+                    .read_to_end(&mut out)
+                    .map_err(codec_error)?;
+                Ok(out)
             }
         }
     }
@@ -198,8 +280,8 @@ impl fmt::Display for Codec {
 pub fn compress_frame(codec: Codec, level: u8, src: &[u8]) -> Result<Vec<u8>, Error> {
     check_level(&codec, level)?;
     match codec {
-        Codec::Zstd => crate::third_party::zstd::compress_frame(src, level).map_err(codec_error),
-        Codec::Lz4 => crate::third_party::lz4::compress_frame(src).map_err(codec_error),
+        Codec::Zstd => zstd::stream::encode_all(src, i32::from(level)).map_err(codec_error),
+        Codec::Lz4 => lz4_compress_frame(src).map_err(codec_error),
         Codec::Snappy | Codec::Gzip => Err(Error::Frame {
             codec: codec.name(),
         }),
@@ -213,8 +295,8 @@ pub fn compress_frame(codec: Codec, level: u8, src: &[u8]) -> Result<Vec<u8>, Er
 /// [`Error::Codec`] when the backend fails.
 pub fn decompress_frame(codec: Codec, src: &[u8]) -> Result<Vec<u8>, Error> {
     match codec {
-        Codec::Zstd => crate::third_party::zstd::decompress_frame(src).map_err(codec_error),
-        Codec::Lz4 => crate::third_party::lz4::decompress_frame(src).map_err(codec_error),
+        Codec::Zstd => zstd::stream::decode_all(src).map_err(codec_error),
+        Codec::Lz4 => lz4_decompress_frame(src).map_err(codec_error),
         Codec::Snappy | Codec::Gzip => Err(Error::Frame {
             codec: codec.name(),
         }),

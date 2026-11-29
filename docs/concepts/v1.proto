@@ -344,70 +344,24 @@ message PartitionPrice {
   optional bool restore_required = 6;
 }
 
-// A partition at one etag and where it is in the pipeline: the driver's
-// record of it (`list partition-versions`), and the engine's whole state. A
-// walk makes a version for each etag it finds; the previous one leaves the map
-// and its results are purged.
+// A partition at one etag, as `pqbench-driver`'s store holds it: its totals
+// from the walk's listing, its price, and when its `process-partition.sh` last
+// finished at that etag. The store is the state, so there is no pipeline state
+// here. A walk makes a version for each etag it finds; the previous one is
+// pruned with its results.
 message PartitionVersion {
   // Format: catalogs/{catalog}/schemas/{schema}/tables/{table}/partitions/{partition}/versions/{version}
   // The version id is the partition's etag.
   string name = 1;
 
-  // Where a version is: each transition takes it from the state before it,
-  // through the transition's running state, to the state after it.
-  enum State {
-    STATE_UNSPECIFIED = 0;
-    reserved 1; // was DELETED
-    // Found, not processed yet.
-    PENDING = 2;
-    PRICING = 3;
-    PRICED = 4;
-    // The version's sample file is being copied into its directory.
-    DOWNLOADING = 5;
-    // The sample file is on disk, for the commands that read its data.
-    DOWNLOADED = 6;
-    BYTEMASSING = 7;
-    BYTEMASSED = 8;
-    LINTING = 9;
-    // The potential suggestions are on disk, waiting for the verification that
-    // measures them against their control.
-    LISTED = 17;
-    VERIFYING = 18;
-    // Every transition the version needs is done: a version with no live file, or
-    // whose files need a restore, is done after its price.
-    UP_TO_DATE = 10;
-    // The version failed too many times: it is quarantined, so no transition
-    // runs on it again. Only a walk that finds a new etag — a partition that
-    // was written — makes a version that is tried afresh.
-    FAILED = 19;
-  }
-
-  State state = 2;
-
-  // When a walk first found this version.
-  int64 create_time = 3;
-
-  // When a walk last found this version.
+  // When the walk's listing for this version was written.
   optional int64 list_time = 15;
 
-  reserved 4; // was up_to_date_time
+  // When its `process-partition.sh` last finished at this etag; absent until it
+  // has. This and the directory's `_etag` are what makes a run a no-op.
+  optional int64 last_processed_time = 20;
 
-  // The partition's first scan, carried from version to version.
-  int64 first_listed_time = 5;
-
-  // The partition's versions before this one.
-  int64 etag_change_count = 6;
-
-  // Failures of the current transition on this version; after repeated
-  // failures the version backs off until `retry_time`, and after enough of
-  // them it is FAILED.
-  int64 failure_count = 7;
-
-  // The last failure's error.
-  optional string error = 8;
-
-  // Earliest time (epoch ms) to retry after repeated failures.
-  optional int64 retry_time = 16;
+  reserved 2, 3, 4, 5, 6, 7, 8, 16; // were state, times, failures, retry
 
   // The version's files and bytes, from its listing.
   int64 file_count = 9;
@@ -442,6 +396,11 @@ message PartitionStats {
   // The versions, one per partition.
   int64 partition_count = 2;
 
+  // Those whose `process-partition.sh` finished at their etag.
+  int64 processed_partition_count = 12;
+
+  reserved 10, 11; // was version_counts and failed_version_count
+
   // The partitions' files and bytes, from their listings.
   int64 file_count = 3;
 
@@ -463,12 +422,6 @@ message PartitionStats {
 
   // When the newest file of any partition was written.
   optional int64 last_modification_time = 9;
-
-  // Every version, by its state's value name.
-  map<string, int64> version_counts = 10;
-
-  // The versions whose last command failed.
-  int64 failed_version_count = 11;
 }
 
 // One candidate monthly storage cost: a class with one price, or one access
@@ -483,23 +436,6 @@ message StorageTierCost {
   double dollars_per_gibibyte_per_month = 3;
 
   double cost_per_month = 4;
-}
-
-// One commit of a table's log. The `{commit}` id segment is the log version, a
-// number (a valid URI path segment).
-message Commit {
-  // Format: catalogs/{catalog}/schemas/{schema}/tables/{table}/commits/{commit}
-  string name = 1;
-
-  int64 version = 2;
-
-  // Commit time, milliseconds since the Unix epoch, when the log records one.
-  int64 commit_time = 3;
-
-  repeated LogAction actions = 4;
-
-  // The commit's `commitInfo` action as the log stores it, when it has one.
-  google.protobuf.Value commit_info = 5;
 }
 
 // A file's copy of a declared column: the physical unit the analyses read. The
@@ -733,23 +669,6 @@ message ValueCount {
 message FileStats {
   int64 record_count = 1;
   double bytes_per_row = 2;
-
-  // Inclusive per-column bounds (AIP-145), as the log stores them: a number, a
-  // string, or an object.
-  map<string, google.protobuf.Value> first_values = 3;
-  map<string, google.protobuf.Value> last_values = 4;
-
-  map<string, int64> null_count = 5;
-  bool tight_bounds = 6;
-}
-
-message LogAction {
-  // add, remove, metaData, …
-  string kind = 1;
-  string path = 2;
-
-  // The size the log declares, when the action names one (an `add`).
-  int64 size_bytes = 3;
 }
 
 // ---------------------------------------------------------------------------

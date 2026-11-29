@@ -31,17 +31,13 @@ This document contains the help content for the `pqbench` command-line program.
 * [`pqbench list suggestions`↴](#pqbench-list-suggestions)
 * [`pqbench sample`↴](#pqbench-sample)
 * [`pqbench sample files`↴](#pqbench-sample-files)
-* [`pqbench daemon`↴](#pqbench-daemon)
-* [`pqbench daemon start`↴](#pqbench-daemon-start)
-* [`pqbench daemon stop`↴](#pqbench-daemon-stop)
-* [`pqbench daemon status`↴](#pqbench-daemon-status)
-* [`pqbench daemon serve`↴](#pqbench-daemon-serve)
 * [`pqbench profile`↴](#pqbench-profile)
 * [`pqbench summarize`↴](#pqbench-summarize)
 * [`pqbench summarize columns`↴](#pqbench-summarize-columns)
 * [`pqbench summarize partition-versions`↴](#pqbench-summarize-partition-versions)
 * [`pqbench skill`↴](#pqbench-skill)
 * [`pqbench setup`↴](#pqbench-setup)
+* [`pqbench proxy`↴](#pqbench-proxy)
 
 ## `pqbench`
 
@@ -56,11 +52,11 @@ Commands compose on pipes: each writes a resource the next command reads.
   list          → Catalog / Schema / Table / TableFile / Column
                   a collection of the walk
   sample        → TableFile           keep a rate of them, by size
-  daemon        → leases               cache and refresh catalog-vended leases
   bytemass      → Blob + Column        footer byte masses (alias for list columns)
   summarize     → ColumnMass           estimate each column's mass (summarize columns)
   skill         → markdown             bundled agent recipes (write / DDL / codec)
   format        → tables / HTML        render a stream (--html for the treemap)
+  proxy         → URL                  cache and pace a catalog for many processes
 ```
 
 The walk reads with two verbs: `get` reads one resource, `list` lists a
@@ -79,9 +75,9 @@ Examples:
   pqbench table-file data.parquet | pqbench bytemass
   cat docker/e2e-lakehouse/table.ndjson | pqbench list files | pqbench bytemass
   pqbench list catalogs | pqbench list schemas | pqbench list tables
-  pqbench daemon start
   pqbench list catalogs | pqbench list schemas | pqbench list tables \
     | pqbench get table | pqbench list files | pqbench bytemass
+  pqbench list tables | pqbench get table
   pqbench lz file.bin -c zstd@3 --samples 10
   pqbench compression data.parquet --per-column
   pqbench profile data.parquet --columns 'text' --top 5
@@ -133,11 +129,18 @@ Auth (how to reach data):
     Unity OSS / Iceberg REST URL. The token is a Bearer for catalog reads and
     for storage-lease vending; a PAT is not an S3 key.
 
+    Service-principal OAuth (PQB_CLIENT_ID / PQB_CLIENT_SECRET) mints a
+    bearer for each request: a command is a stateless HTTP client and keeps no
+    cache. `pqbench proxy` owns caching (OAuth tokens, vended credentials,
+    catalog GETs) and paces a catalog for every process in a walk (15/s under
+    Unity, unpaced under Iceberg).
+
   Databricks-governed tables
-    Each storage-reading stage resolves the table's vended lease itself —
-    through `pqbench daemon` when one is running, else by calling the
-    catalog — and reads under it. The keys stay in memory; a table the
-    catalog will not vend for is dropped with the cause.
+    Each storage-reading stage resolves the table's vended lease itself — a
+    direct call to the catalog, with no in-process cache — and reads under it.
+    The keys stay in memory; a table the catalog will not vend for is dropped
+    with the cause. Behind `pqbench proxy` the vended credentials are cached
+    once for the whole walk.
     https://docs.databricks.com/api/workspace/temporarytablecredentials/generatetemporarytablecredentials
 
   Producer pipe
@@ -169,11 +172,11 @@ Format skills (read these when the input is Parquet or a table):
 * `download` — Copy a table file's bytes to a local path
 * `list` — List a collection of the walk
 * `sample` — Keep a rate of a table's files, by size
-* `daemon` — Own the catalog calls and cache storage leases
 * `profile` — Per-column facts from a decoded row sample (nulls, NDV, entropy, runs)
 * `summarize` — Fold a stream into totals: column masses, or partition stats
 * `skill` — Print a bundled agent skill (write / DDL / compression recipes)
 * `setup` — Print the walk's environment as shell exports to eval
+* `proxy` — Serve a catalog through a local cache and pacer
 
 ###### **Options:**
 
@@ -372,9 +375,10 @@ table loadTable refuses as not Iceberg compatible falls back to the Unity
 record and its own log (Delta wins UniForm), as the Unity dialect reads it.
 
 The emitted record carries no credentials. Each catalog-backed stage resolves
-the table's vended lease itself — through the daemon when one is running, else
-directly from the catalog — so a table the catalog will not vend for is dropped
-there with the cause, and the level exits non-zero.
+the table's vended lease itself — directly from the catalog, with no
+in-process cache — so a table the catalog will not vend for is dropped there
+with the cause, and the level exits non-zero. Behind `pqbench proxy` vended
+credentials and catalog GETs are cached once for the whole walk.
 
 The stream is NDJSON.
 
@@ -455,9 +459,9 @@ Read one table's record (`CATALOG.SCHEMA.TABLE`)
 
 ###### **Options:**
 
-* `--fan-out <FAN_OUT>` — tables in flight at once (default: cores) [env: PQB_TABLE_FAN_OUT]
+* `--fan-out <FAN_OUT>` — tables in flight at once (default: 8) [env: PQB_TABLE_FAN_OUT]
 
-  Default value: `the number of cores`
+  Default value: `8`
 
 
 
@@ -635,9 +639,9 @@ A partition's name follows the table's partition column order, so the input is
 `list partition-versions [PARENT]` reads no catalog and no storage: it prints
 pqbench-driver's rows, one PartitionVersion per line in name order, all of
 them or those under a catalog, schema, table or partition name. `get
-partition-version NAME` reads one version's stored results. Both talk to
-`pqbench-driver`, a separate process whose socket `PQB_DRIVER_SOCK` names;
-start it with `pqbench-driver start --store DIR`.
+partition-version NAME` reads one version's stored results. Both read the
+result directories of the store `PQB_DRIVER_STORE` names, which
+`pqbench-driver run --store DIR` fills with its two standalone scripts.
 
 Every level reads its parent's refs on standard input and writes one resource
 per line, so the walk is a pipe:
@@ -859,95 +863,6 @@ Keep a rate of a table's files, by size
 
 
 
-## `pqbench daemon`
-
-Own every catalog request the walk makes and cache the storage lease each table
-is read under. One daemon per resolved identity (endpoint, dialect, and a token
-fingerprint); its socket is derived from that identity, so a reader finds it
-without an environment variable.
-
-```text
-  start   run it in the background, or reuse the one already running
-  stop    stop it
-  status  report whether it is running, and where its socket is
-  serve   run it in the foreground, for a sidecar or a service manager
-```
-
-`list catalogs`, `list schemas`, `list tables`, and every `get` level ask the
-daemon, which paces Unity at 15 requests a second, the catalog's per-endpoint
-ceiling; the storage levels (`list files`, `list columns`) ask it only for the
-table's lease. A command that needs the catalog and finds no daemon fails with a
-hint to start one; a read of local files needs none. Vended leases are session
-state and never ride a Table or TableFile document.
-
-**Usage:** `pqbench daemon <COMMAND>`
-
-```console no-run
-Examples:
-  pqbench daemon start
-  pqbench list tables | pqbench get table | pqbench list files | pqbench bytemass
-  pqbench daemon status
-  pqbench daemon stop
-
-See also:
-  pqbench --help  catalog auth, PQB_* config
-  docs/reference/authentication.md
-```
-
-###### **Subcommands:**
-
-* `start` — Start the daemon in the background
-* `stop` — Stop the daemon
-* `status` — Report whether the daemon is running
-* `serve` — Serve leases and catalog GETs in the foreground
-
-
-
-## `pqbench daemon start`
-
-Start the daemon in the background
-
-**Usage:** `pqbench daemon start [OPTIONS]`
-
-
-###### **Options:**
-
-* `--idle-seconds <IDLE_SECONDS>` — seconds without a connection before the daemon exits
-
-  Default value: `900`
-
-
-
-## `pqbench daemon stop`
-
-Stop the daemon
-
-**Usage:** `pqbench daemon stop`
-
-
-## `pqbench daemon status`
-
-Report whether the daemon is running
-
-**Usage:** `pqbench daemon status`
-
-
-## `pqbench daemon serve`
-
-Serve leases and catalog GETs in the foreground
-
-**Usage:** `pqbench daemon serve [OPTIONS]`
-
-
-###### **Options:**
-
-* `--socket <SOCKET>` — socket path (default: the user's runtime directory)
-* `--idle-seconds <IDLE_SECONDS>` — seconds without a connection before the daemon exits; 0 serves until stopped
-
-  Default value: `0`
-
-
-
 ## `pqbench profile`
 
 Read up to --rows leading rows and decode every value, then report one
@@ -1010,8 +925,8 @@ rows as a static HTML treemap.
 partition-versions`) and writes one PartitionStats per catalog, schema and
 table, in name order, once the input ends: partitions, files, bytes, removed
 bytes, the summed cost bounds of the priced partitions, the newest file time,
-the versions by state, and the failed versions. It holds one total per
-catalog, schema and table, never the versions.
+and the partitions whose `process-partition.sh` finished at their etag. It
+holds one total per catalog, schema and table, never the versions.
 
 **Usage:** `pqbench summarize <COMMAND>`
 
@@ -1106,8 +1021,8 @@ the caller to evaluate:
 The endpoint and token resolve the way the Databricks SDKs do: the flag, then
 PQB_ENDPOINT / PQB_TOKEN, then DATABRICKS_HOST / DATABRICKS_TOKEN. A workspace
 with a service principal's client id and secret and no token exports a bearer
-minted for this run; the secret itself is never printed, so a daemon that
-refreshes the token reads the credentials from the configuration. A notebook
+minted for this run; the secret itself is never printed, so a later command
+reads the credentials from the configuration and mints its own bearer. A notebook
 kernel's dbutils context is not visible to a subprocess, so a notebook sets
 DATABRICKS_* from it first. AWS_REGION comes from the flag or AWS_REGION (a
 vended lease carries no region); AWS_EC2_METADATA_DISABLED=true keeps the AWS
@@ -1136,7 +1051,6 @@ Examples:
   pqbench setup --table-format iceberg --region us-west-2
 
 See also:
-  pqbench daemon --help       cache and refresh vended leases
   pqbench get --help          read a listed table's record
   pqbench --help              auth, PQB_* config
   docs/reference/cli.md
@@ -1146,6 +1060,66 @@ See also:
 
 * `--region <REGION>` — bucket region [env: AWS_REGION]
 * `--check` — check the configuration, the credentials, and the endpoint instead of printing exports
+
+
+
+## `pqbench proxy`
+
+Serve the configured endpoint through a local HTTP cache and pacer, and print
+the proxy's URL as one line on standard output:
+
+```console no-run
+  pqbench proxy                          # 127.0.0.1:port, cached, 15/s under unity
+  pqbench proxy --bind 127.0.0.1:8181    # a fixed address
+  pqbench proxy --rps 0                  # caching only, no pacing
+```
+
+A `pqbench` command is a stateless HTTP client; this proxy is the only cache
+and pacer. Point the processes that share the catalog at its URL:
+
+```console no-run
+  PQB_ENDPOINT="$(pqbench proxy)" pqbench-driver run --store DIR
+```
+
+The proxy holds the one 200 answer for OAuth tokens (POST /oidc/v1/token),
+vended credentials, and read-only catalog GETs, keyed by method, path, the
+Authorization header, and the body, so one caller's bearer never answers
+another's request. Concurrent misses for one key coalesce onto one upstream
+call. Cached entries are refreshed before the lifetime the upstream reported.
+A credential-vending route also holds an ambient 400/403/404/501 — a catalog
+that does not vend — for a cached GET's TTL, so a walk does not re-ask per
+file; a 401 or a 5xx is never cached.
+
+Updates pass through one pacer: --rps requests a second (default 15 under
+unity, unpaced under iceberg), and a 429 holds the next slot for its
+Retry-After (1s when it names none, at most 60s). Nothing is written to disk.
+
+The process runs single-threaded until SIGINT or SIGTERM.
+
+**Usage:** `pqbench proxy [OPTIONS]`
+
+```console no-run
+Examples:
+  pqbench proxy --endpoint https://… --token dapi-…
+  PQB_ENDPOINT="$(pqbench proxy --rps 30)" pqbench list catalogs
+  pqbench proxy --table-format iceberg --endpoint https://…/v1
+  pqbench proxy --ttl 0                  # cache tokens and credentials only
+
+See also:
+  pqbench setup --help        the endpoint and token the proxy forwards to
+  pqbench --help              auth, PQB_* config
+  docs/reference/configuration.md  docs/reference/authentication.md
+```
+
+###### **Options:**
+
+* `--bind <ADDR>` — Local address to listen on (port 0 chooses an ephemeral port)
+
+  Default value: `127.0.0.1:0`
+* `--rps <RPS>` — Upstream catalog requests per second; 0 is unpaced (default: 15 under unity, unpaced under iceberg) [env: PQB_PROXY_RPS]
+* `--ttl <SECS>` — Cache TTL in seconds for read-only catalog GET responses; 0 disables GET caching while keeping OAuth and credential caches active
+
+  Default value: `60`
 
 
 

@@ -31,7 +31,7 @@ use serde::Deserialize;
 
 use super::api::Error;
 use crate::dialect;
-use crate::third_party::reqwest::Request;
+use crate::third_party::reqwest::{Request, Response};
 use crate::v1::Credentials;
 use crate::Workspace;
 
@@ -55,12 +55,22 @@ impl TableRecord {
     }
 }
 
+/// One catalog request under the workspace's bearer.
+async fn send(workspace: &Workspace, mut request: Request) -> Result<Response, Error> {
+    request.bearer = workspace
+        .bearer()
+        .await
+        .map_err(|error| Error::Http(crate::http::Error::Oauth(error)))?;
+    crate::http::forward(workspace, request)
+        .await
+        .map_err(Error::Http)
+}
+
 /// The table's Unity record: the table id and the securable kind.
 async fn table_record(workspace: &Workspace, root: &str, name: &str) -> Result<TableRecord, Error> {
     crate::http::get_json(
         workspace,
         &format!("{root}/tables/{}", dialect::encode(name)),
-        workspace.config().token.as_deref(),
     )
     .await
     .map_err(Error::Http)
@@ -83,15 +93,15 @@ pub(super) async fn vend_unity(
     let Some(table_id) = record.table_id.filter(|id| !id.is_empty()) else {
         return Ok(None);
     };
-    let response = workspace
-        .http()
-        .request(Request::post(
+    let response = send(
+        workspace,
+        Request::post(
             format!("{root}/temporary-table-credentials"),
-            workspace.config().token.clone(),
+            None,
             serde_json::json!({"table_id": table_id, "operation": "READ"}).to_string(),
-        ))
-        .await
-        .map_err(|error| Error::Http(crate::http::Error::Transport(error)))?;
+        ),
+    )
+    .await?;
     if matches!(response.status, 404 | 501) {
         return Ok(None);
     }
@@ -152,11 +162,7 @@ pub(super) async fn vend_iceberg(
         dialect::iceberg_namespace(schema),
         dialect::encode(table)
     );
-    let response = workspace
-        .http()
-        .request(Request::get(url, workspace.config().token.clone()))
-        .await
-        .map_err(|error| Error::Http(crate::http::Error::Transport(error)))?;
+    let response = send(workspace, Request::get(url, None)).await?;
     if response.status == 200 {
         let loaded: LoadedCredentials = serde_json::from_slice(&response.bytes)
             .map_err(|error| Error::Http(crate::http::Error::Body(error)))?;
@@ -183,13 +189,9 @@ async fn vend_iceberg_load(
         dialect::iceberg_namespace(schema),
         dialect::encode(table)
     );
-    let request = Request::get(url, workspace.config().token.clone())
-        .header("X-Iceberg-Access-Delegation", "vended-credentials");
-    let response = workspace
-        .http()
-        .request(request)
-        .await
-        .map_err(|error| Error::Http(crate::http::Error::Transport(error)))?;
+    let request =
+        Request::get(url, None).header("X-Iceberg-Access-Delegation", "vended-credentials");
+    let response = send(workspace, request).await?;
     if matches!(response.status, 404 | 501) {
         return Ok(None);
     }

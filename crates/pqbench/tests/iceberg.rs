@@ -11,8 +11,6 @@ use apache_avro::types::Value as Avro;
 use apache_avro::{Schema, Writer};
 use futures_util::TryStreamExt;
 use pqbench::table::{self, LoadRequest};
-use pqbench::third_party::avro::Value as Avro2;
-use pqbench::third_party::parquet::read_file_masses;
 use pqbench::v1::{self, TableFormat};
 use serde::Serialize;
 use serde_json::json;
@@ -415,7 +413,7 @@ async fn detect_prefers_delta_when_a_uniform_table_has_both_markers() {
 }
 
 #[tokio::test]
-async fn load_emits_active_files_and_names_delete_files_in_the_log() {
+async fn load_emits_active_files() {
     let f = Fixture::new();
     let previous = table::load(
         common::lake(),
@@ -427,7 +425,6 @@ async fn load_emits_active_files_and_names_delete_files_in_the_log() {
     assert_eq!(previous.snapshot_version, 0);
     assert_eq!(previous.files.len(), 1);
     assert_eq!(previous.files[0].size_bytes, Some(f.first_size));
-    assert_eq!(previous.log.len(), 1);
 
     let latest = table::load(
         common::lake(),
@@ -444,12 +441,6 @@ async fn load_emits_active_files_and_names_delete_files_in_the_log() {
         .collect();
     sizes.sort_unstable();
     assert_eq!(sizes, [f.first_size, f.second_size]);
-    let selected = latest.log.iter().find(|c| c.version == 1).unwrap();
-    assert!(selected.actions.iter().any(|action| {
-        action.kind.as_deref() == Some("delete")
-            && action.path.as_deref() == Some("data/deletes.parquet")
-    }));
-    assert_eq!(latest.log.len(), 2);
 }
 
 #[tokio::test]
@@ -478,42 +469,6 @@ async fn file_list_walks_the_active_files() {
 }
 
 #[tokio::test]
-async fn stream_files_resolves_relative_paths_against_the_table_location() {
-    let f = Fixture::new();
-    let manifest = f.table.manifest(
-        "relative.avro",
-        &[],
-        &[Entry::data(
-            "data/first.parquet",
-            f.first_size as i64,
-            3,
-            &[],
-        )],
-    );
-    let list = f.table.list("snap-rel.avro", &[(&manifest, 0, 0, Some(0))]);
-    let mut doc: serde_json::Value =
-        serde_json::from_slice(&fs::read(&f.metadata).unwrap()).unwrap();
-    doc["snapshots"][0]["manifest-list"] = json!(file_uri(&list));
-    fs::write(&f.metadata, serde_json::to_vec(&doc).unwrap()).unwrap();
-
-    let files: Vec<_> = table::stream_files(
-        common::lake(),
-        &load_request(f.metadata.to_string_lossy(), Some(0)),
-    )
-    .await
-    .unwrap()
-    .try_collect()
-    .await
-    .unwrap();
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].path, "data/first.parquet");
-    assert_eq!(
-        files[0].uri().unwrap(),
-        f.table.root.join("data/first.parquet").to_string_lossy()
-    );
-}
-
-#[tokio::test]
 async fn load_then_bytemass_matches_footer_totals() {
     let f = Fixture::new();
     let info = table::load(
@@ -533,7 +488,20 @@ async fn load_then_bytemass_matches_footer_totals() {
     assert_eq!(values, 8);
     let expected: u64 = ["data/first.parquet", "data/second.parquet"]
         .iter()
-        .map(|rel| read_file_masses(&f.table.root.join(rel)).unwrap().columns[0].compressed_bytes)
+        .map(|rel| {
+            let path = f.table.root.join(rel);
+            let measured = pqbench_parquet::bytemass::measure_footer(
+                &v1::name::blob_name(&path.display().to_string()),
+                &path,
+            )
+            .unwrap();
+            measured.columns[0]
+                .mass
+                .as_ref()
+                .unwrap()
+                .compressed_bytes
+                .unwrap()
+        })
         .sum();
     assert_eq!(bytes, expected);
 }
@@ -968,73 +936,6 @@ async fn every_known_format_version_loads_and_no_other_does() {
         .to_string();
         assert!(err.contains("unsupported Iceberg format version"), "{err}");
     }
-}
-
-#[test]
-fn avro_values_keep_their_types() {
-    const SCHEMA: &str = r#"{
-      "type": "record", "name": "entry", "fields": [
-        {"name": "nothing", "type": "null"},
-        {"name": "flag", "type": "boolean"},
-        {"name": "small", "type": "int"},
-        {"name": "big", "type": "long"},
-        {"name": "text", "type": "string"},
-        {"name": "blob", "type": "bytes"},
-        {"name": "day", "type": {"type": "int", "logicalType": "date"}},
-        {"name": "moment", "type": {"type": "long", "logicalType": "timestamp-micros"}},
-        {"name": "local", "type": {"type": "long", "logicalType": "local-timestamp-micros"}},
-        {"name": "amount", "type": {"type": "bytes", "logicalType": "decimal", "precision": 9, "scale": 2}},
-        {"name": "maybe", "type": ["null", "string"]},
-        {"name": "body", "type": {"type": "record", "name": "inner", "fields": [{"name": "leaf", "type": "int"}]}}
-      ]
-    }"#;
-    let schema = Schema::parse_str(SCHEMA).unwrap();
-    let mut writer = Writer::new(&schema, Vec::new());
-    writer
-        .append(Avro::Record(vec![
-            ("nothing".into(), Avro::Null),
-            ("flag".into(), Avro::Boolean(true)),
-            ("small".into(), Avro::Int(-3)),
-            ("big".into(), Avro::Long(1 << 40)),
-            ("text".into(), Avro::String("eu".into())),
-            ("blob".into(), Avro::Bytes(vec![0x0f])),
-            ("day".into(), Avro::Date(20_089)),
-            (
-                "moment".into(),
-                Avro::TimestampMicros(1_735_689_600_000_000),
-            ),
-            (
-                "local".into(),
-                Avro::LocalTimestampMicros(1_735_689_600_000_000),
-            ),
-            (
-                "amount".into(),
-                Avro::Decimal(apache_avro::Decimal::from(vec![0x30, 0x39])),
-            ),
-            (
-                "maybe".into(),
-                Avro::Union(1, Box::new(Avro::String("yes".into()))),
-            ),
-            (
-                "body".into(),
-                Avro::Record(vec![("leaf".into(), Avro::Int(7))]),
-            ),
-        ]))
-        .unwrap();
-    let bytes = writer.into_inner().unwrap();
-    let row = &pqbench::third_party::avro::read_avro_values(&bytes, "value").unwrap()[0];
-    assert_eq!(row.get("nothing"), Some(&Avro2::Null));
-    assert_eq!(row.str("flag"), Some("true"));
-    assert_eq!(row.int("small"), Some(-3));
-    assert_eq!(row.int("big"), Some(1 << 40));
-    assert_eq!(row.str("text"), Some("eu"));
-    assert_eq!(row.get("blob"), Some(&Avro2::Bytes(vec![0x0f])));
-    assert_eq!(row.str("day"), Some("2025-01-01"));
-    assert_eq!(row.str("moment"), Some("2025-01-01T00:00:00Z"));
-    assert_eq!(row.str("local"), Some("2025-01-01T00:00:00Z"));
-    assert_eq!(row.get("amount"), Some(&Avro2::Bytes(vec![0x30, 0x39])));
-    assert_eq!(row.str("maybe"), Some("yes"));
-    assert_eq!(row.get("body").unwrap().int("leaf"), Some(7));
 }
 
 #[tokio::test]

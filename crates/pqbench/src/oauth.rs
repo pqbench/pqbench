@@ -5,21 +5,16 @@
 //! `POST <endpoint>/oidc/v1/token` — `grant_type=client_credentials`,
 //! `scope=all-apis`, HTTP Basic over base64 `client_id:client_secret` — and
 //! lives for the `expires_in` seconds the endpoint reports. [`mint`] is that
-//! one call.
-//!
-//! A caller that serves many requests holds the [`Token`] and asks
-//! [`Token::fresh`] whether it may still send it: a token is replaced five
-//! minutes before it expires, or at half its lifetime when that is shorter than
-//! ten minutes, the same margin the lease cache uses. So a one-hour token is
-//! minted once an hour plus a token request, and a walk never sends an expired
-//! one.
+//! one call: nothing is cached here, because a `pqbench` command is a
+//! stateless HTTP client. Behind `pqbench proxy` one minted token answers every
+//! process's request, which is where the reuse belongs.
 //!
 //! Nothing here prints a credential: [`crate::config::Secret`] and [`Token`]
 //! render redacted, and a failed mint reports only the status and the OAuth
 //! error document's `error`/`error_description`.
 
 use std::fmt;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine as _;
 use serde::Deserialize;
@@ -36,9 +31,6 @@ const REQUEST_BODY: &str = "grant_type=client_credentials&scope=all-apis";
 /// How long a token lives when the endpoint reports no `expires_in`; an hour is
 /// the lifetime a Databricks workspace mints.
 const ASSUMED_LIFETIME: Duration = Duration::from_secs(60 * 60);
-
-/// How long before expiry a token is replaced.
-const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
 
 /// Errors minting a bearer.
 #[derive(Debug)]
@@ -108,15 +100,6 @@ impl Token {
     #[must_use]
     pub fn lifetime(&self) -> Duration {
         self.lifetime
-    }
-
-    /// Whether the token minted at `minted` may still be sent at `now`: it is
-    /// replaced five minutes before it expires, or at half its lifetime when
-    /// that is shorter than ten minutes.
-    #[must_use]
-    pub fn fresh(&self, minted: Instant, now: Instant) -> bool {
-        let margin = REFRESH_MARGIN.min(self.lifetime / 2);
-        now.saturating_duration_since(minted) < self.lifetime.saturating_sub(margin)
     }
 }
 
@@ -403,31 +386,5 @@ mod tests {
         };
         assert!(!format!("{config:?}").contains("s3cret"));
         assert!(format!("{config:?}").contains("client-id"));
-    }
-
-    #[test]
-    fn a_token_is_replaced_before_it_expires() {
-        let now = Instant::now();
-        let hour = Token {
-            access_token: "a".to_string(),
-            lifetime: Duration::from_secs(60 * 60),
-        };
-        assert!(hour.fresh(now, now + Duration::from_secs(54 * 60)));
-        assert!(!hour.fresh(now, now + Duration::from_secs(56 * 60)));
-
-        let short = Token {
-            access_token: "a".to_string(),
-            lifetime: Duration::from_secs(8 * 60),
-        };
-        assert!(short.fresh(now, now + Duration::from_secs(3 * 60)));
-        assert!(!short.fresh(now, now + Duration::from_secs(5 * 60)));
-
-        // A token minted with no lifetime is already spent, so the next
-        // request mints another.
-        let spent = Token {
-            access_token: "a".to_string(),
-            lifetime: Duration::ZERO,
-        };
-        assert!(!spent.fresh(now, now));
     }
 }

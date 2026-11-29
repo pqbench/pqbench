@@ -101,23 +101,24 @@ async fn unity_page(
             dialect::encode(catalog)
         ),
     };
-    let page: SchemasPage =
-        crate::http::get_json(workspace, &url, workspace.config().token.as_deref())
-            .await
-            .map_err(Error::Http)?;
-    let mut rows = Vec::with_capacity(page.schemas.len());
-    for schema in page.schemas {
-        if schema.name.is_empty() {
-            return Err(Error::Malformed(
-                "the endpoint listed a nameless schema".to_string(),
-            ));
-        }
-        // A schema the catalog keeps for itself, like `information_schema`,
-        // holds views over metadata: no files.
-        if schema.securable_kind.as_deref() != Some("SCHEMA_SYSTEM") {
-            rows.push(named_schema(catalog, schema.name));
-        }
-    }
+    let page: SchemasPage = crate::http::get_json(workspace, &url)
+        .await
+        .map_err(Error::Http)?;
+    let rows = page
+        .schemas
+        .into_iter()
+        .filter_map(|schema| {
+            if schema.name.is_empty() {
+                return Some(Err(Error::Malformed(
+                    "the endpoint listed a nameless schema".to_string(),
+                )));
+            }
+            // A schema the catalog keeps for itself, like `information_schema`,
+            // holds views over metadata: no files.
+            (schema.securable_kind.as_deref() != Some("SCHEMA_SYSTEM"))
+                .then(|| Ok(named_schema(catalog, schema.name)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(crate::http::Page {
         rows,
         next_page_token: page.next_page_token.filter(|token| !token.is_empty()),
@@ -138,19 +139,21 @@ async fn iceberg_page(
         ),
         None => format!("{base}/namespaces"),
     };
-    let page: NamespacesPage =
-        crate::http::get_json(workspace, &url, workspace.config().token.as_deref())
-            .await
-            .map_err(Error::Http)?;
-    let mut rows = Vec::with_capacity(page.namespaces.len());
-    for parts in page.namespaces {
-        if parts.is_empty() || parts.iter().any(|part| part.is_empty()) {
-            return Err(Error::Malformed(
-                "the endpoint listed a nameless namespace".to_string(),
-            ));
-        }
-        rows.push(named_schema(catalog, parts.join(".")));
-    }
+    let page: NamespacesPage = crate::http::get_json(workspace, &url)
+        .await
+        .map_err(Error::Http)?;
+    let rows = page
+        .namespaces
+        .into_iter()
+        .map(|parts| {
+            if parts.is_empty() || parts.iter().any(|part| part.is_empty()) {
+                return Err(Error::Malformed(
+                    "the endpoint listed a nameless namespace".to_string(),
+                ));
+            }
+            Ok(named_schema(catalog, parts.join(".")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(crate::http::Page {
         rows,
         next_page_token: page.next_page_token.filter(|token| !token.is_empty()),

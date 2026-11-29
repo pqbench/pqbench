@@ -107,11 +107,7 @@ async fn load_record(
 ) -> Result<(UnityRecord, TableInfo), Error> {
     match hint.filter(|location| !location.is_empty()) {
         Some(location) => {
-            let catalog = crate::http::get_json::<UnityRecord>(
-                workspace,
-                url,
-                workspace.config().token.as_deref(),
-            );
+            let catalog = crate::http::get_json::<UnityRecord>(workspace, url);
             let (record, info) = futures_util::future::try_join(
                 async { catalog.await.map_err(Error::Http) },
                 load_metadata(lake, name, location),
@@ -125,10 +121,9 @@ async fn load_record(
             Ok((record, info))
         }
         None => {
-            let record: UnityRecord =
-                crate::http::get_json(workspace, url, workspace.config().token.as_deref())
-                    .await
-                    .map_err(Error::Http)?;
+            let record: UnityRecord = crate::http::get_json(workspace, url)
+                .await
+                .map_err(Error::Http)?;
             let location = catalog_location(&record, name)?;
             let info = load_metadata(lake, name, &location).await?;
             Ok((record, info))
@@ -202,7 +197,7 @@ struct LoadedTable {
 
 /// The inline metadata is the table's own metadata JSON, so it parses into the
 /// loader's type and its columns and partition columns are read the same way.
-type IcebergMetadata = crate::table::iceberg::TableMetadata;
+type IcebergMetadata = crate::third_party::iceberg::TableMetadata;
 
 async fn iceberg_record(
     workspace: &Workspace,
@@ -217,10 +212,9 @@ async fn iceberg_record(
         dialect::iceberg_namespace(schema),
         dialect::encode(table)
     );
-    let loaded: LoadedTable =
-        crate::http::get_json(workspace, &url, workspace.config().token.as_deref())
-            .await
-            .map_err(Error::Http)?;
+    let loaded: LoadedTable = crate::http::get_json(workspace, &url)
+        .await
+        .map_err(Error::Http)?;
     if loaded.metadata_location.is_empty() {
         return Err(Error::Malformed(format!(
             "the table {name} has no metadata location"
@@ -229,8 +223,8 @@ async fn iceberg_record(
     let metadata = loaded
         .metadata
         .ok_or_else(|| Error::Malformed(format!("the table {name} has no metadata")))?;
-    let columns = crate::table::iceberg::columns(&metadata);
-    let partition_columns = crate::table::iceberg::partition_columns(&metadata);
+    let columns = crate::third_party::iceberg::columns(&metadata);
+    let partition_columns = crate::third_party::iceberg::partition_columns(&metadata);
     // The metadata JSON is what a later stage reads: an Iceberg table root is
     // only detectable when it carries `metadata/version-hint.text`, so the
     // storage path names the metadata JSON instead.
@@ -244,7 +238,6 @@ async fn iceberg_record(
         uri,
         snapshot_version,
         partition_columns,
-        Vec::new(),
         Vec::new(),
     );
     info.name = name;

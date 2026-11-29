@@ -126,9 +126,10 @@ them, and a table's files come from the walk, `pqbench get table |
 pqbench list files`. The walk's context is the environment: `PQB_ENDPOINT`,
 `PQB_TOKEN`, `PQB_TABLE_FORMAT` for the catalog, and `AWS_*` for storage.
 pqbench keeps no catalog dependency. A reader resolves the table's vended
-lease itself, from the daemon or the catalog; no record carries credentials. Both endpoint names appear because pqbench's object store reads
-`AWS_ENDPOINT` while delta-rs reads `AWS_ENDPOINT_URL`; against real AWS
-neither is needed.
+lease itself, from the catalog, cached for the command; no record carries
+credentials. Only `AWS_ENDPOINT` is read: pqbench builds the bucket's store once and hands it
+to every reader, so the Delta kernel's own `AWS_ENDPOINT_URL` never applies.
+Against real AWS neither is needed.
 
 One caveat before copying this shape onto real infrastructure. Unity Catalog OSS
 mints vended credentials by calling AWS STS `AssumeRole` and cannot send that
@@ -221,4 +222,4 @@ stand is opt-in and separate from the fast Rust test suite.
 References: [Unity Catalog Compose](https://docs.unitycatalog.io/docker_compose/),
 [Unity Catalog credential vending](https://docs.databricks.com/aws/en/external-access/credential-vending),
 [rustfs in Docker](https://docs.rustfs.com/en/installation/container/docker/),
-[delta-rs](https://delta-io.github.io/delta-rs/).
+[Delta kernel](https://github.com/delta-io/delta-kernel-rs).

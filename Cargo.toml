@@ -39,7 +39,7 @@ repository = "https://github.com/pqbench/pqbench"
 
 [workspace.dependencies]
 aipnaming = { version = "0.0.13", path = "crates/aipnaming" }
-# Already in the graph through `parquet` 59: the RFC 4648 codec and the civil
+# Already in the graph through `parquet` 60: the RFC 4648 codec and the civil
 # calendar, reused instead of a second parser. `default-features = false` keeps
 # chrono to the date and time values the rules read, with no clock or time zone
 # database.
@@ -61,7 +61,7 @@ incremental = true
 # find the line tables; the executable does not carry them.
 split-debuginfo = "unpacked"
 
-# No debug info for dependencies: the AWS SDK, arrow and deltalake are most of
+# No debug info for dependencies: object_store, arrow and the kernel are most of
 # every test binary and of its link, and their line tables are rarely read. Backtraces still resolve the workspace's own frames.
 [profile.dev.package."*"]
 debug = false

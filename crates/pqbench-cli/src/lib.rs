@@ -9,7 +9,7 @@ mod bytemass;
 mod catalog;
 mod compression;
 mod config;
-mod daemon;
+mod credentials;
 mod diff;
 mod document;
 mod emit;
@@ -26,6 +26,7 @@ mod metastore;
 mod parse;
 mod partition;
 mod profile;
+mod proxy;
 mod render;
 mod rows;
 mod sample;
@@ -123,13 +124,6 @@ enum Command {
     )]
     Sample(sample::SampleArgs),
     #[command(
-        about = help::DAEMON_ABOUT,
-        long_about = help::DAEMON_LONG_ABOUT,
-        after_help = help::DAEMON_AFTER,
-        after_long_help = help::DAEMON_AFTER
-    )]
-    Daemon(daemon::DaemonArgs),
-    #[command(
         about = help::PROFILE_ABOUT,
         long_about = help::PROFILE_LONG_ABOUT,
         after_help = help::PROFILE_AFTER,
@@ -157,6 +151,13 @@ enum Command {
         after_long_help = help::SETUP_AFTER
     )]
     Setup(setup::SetupArgs),
+    #[command(
+        about = help::PROXY_ABOUT,
+        long_about = help::PROXY_LONG_ABOUT,
+        after_help = help::PROXY_AFTER,
+        after_long_help = help::PROXY_AFTER
+    )]
+    Proxy(proxy::ProxyArgs),
 }
 
 /// Parse the command line, resolve the shared configuration, and run one
@@ -179,14 +180,6 @@ pub async fn run() -> ExitCode {
 
 /// Resolve the shared configuration and context once, then run the command.
 async fn dispatch(cli: Cli) -> Result<(), CliError> {
-    // `daemon stop/status` with an explicit socket need no profile, endpoint,
-    // or token; resolve them from an empty configuration.
-    if let Command::Daemon(args) = &cli.command {
-        if args.socket_only() {
-            let workspace = pqbench::Workspace::new(pqbench::Config::default())?;
-            return daemon::run(&workspace, args).await;
-        }
-    }
     let config = config::resolve(
         cli.command.name(),
         &cli.config,
@@ -194,48 +187,77 @@ async fn dispatch(cli: Cli) -> Result<(), CliError> {
     )?;
     let workspace = pqbench::Workspace::new(config)?;
     let lake = pqbench::Lake::new(&workspace);
-    let daemon = daemon::Daemon::client(workspace.clone());
-    // The catalog levels send their requests through the daemon; the daemon
-    // itself keeps the plain workspace, which reads its own endpoint.
-    let catalog_workspace = daemon.http_workspace();
-    match cli.command {
-        Command::Diff(args) => diff::run(&lake, &args).await,
-        Command::Lz(args) => lz::run(&args).await,
-        Command::Compression(args) => compression::run(&args).await,
-        Command::Bytemass(args) => bytemass::run(&lake, &daemon, &args).await,
-        Command::Get(args) => get::run(&catalog_workspace, &lake, &daemon, &args).await,
-        Command::Format(args) => format::run(&args).await,
-        Command::TableFile(args) => table_file::run(&args).await,
-        Command::Download(args) => file::download::run(&lake, &daemon, &args).await,
-        Command::List(args) => list::run(&catalog_workspace, &lake, &daemon, &args).await,
-        Command::Sample(args) => sample::run(&args).await,
-        Command::Daemon(args) => daemon::run(&workspace, &args).await,
-        Command::Profile(args) => profile::run(&args).await,
-        Command::Summarize(args) => summarize::run(&args).await,
-        Command::Skill(args) => skill::run(&args),
-        Command::Setup(args) => setup::run(&workspace, &args).await,
+    run_command(&cli.command, &workspace, &lake).await
+}
+
+/// Run one command: the levels that read only local bytes or standard input
+/// need no workspace, so they are their own group.
+async fn run_command(
+    command: &Command,
+    workspace: &pqbench::Workspace,
+    lake: &pqbench::Lake,
+) -> Result<(), CliError> {
+    match command {
+        Command::Diff(args) => diff::run(lake, args).await,
+        Command::Lz(args) => lz::run(args).await,
+        Command::Compression(args) => compression::run(args).await,
+        Command::Bytemass(args) => bytemass::run(lake, workspace, args).await,
+        Command::Format(args) => format::run(args).await,
+        Command::TableFile(args) => table_file::run(args).await,
+        Command::Sample(args) => sample::run(args).await,
+        Command::Profile(args) => profile::run(args).await,
+        Command::Summarize(args) => summarize::run(args).await,
+        Command::Skill(args) => skill::run(args),
+        catalog => run_catalog(catalog, workspace, lake).await,
+    }
+}
+
+/// Run a command that reads the catalog or the endpoint.
+async fn run_catalog(
+    command: &Command,
+    workspace: &pqbench::Workspace,
+    lake: &pqbench::Lake,
+) -> Result<(), CliError> {
+    match command {
+        Command::Get(args) => get::run(workspace, lake, args).await,
+        Command::Download(args) => file::download::run(lake, workspace, args).await,
+        Command::List(args) => list::run(workspace, lake, args).await,
+        Command::Setup(args) => setup::run(workspace, args).await,
+        Command::Proxy(args) => proxy::run(workspace, args).await,
+        local => unreachable!("{} reads no catalog", local.name()),
     }
 }
 
 impl Command {
-    /// The command's name, used in configuration errors.
+    /// The command's name, used in configuration errors. The four resource
+    /// verbs name the resource they read (`get table`), so they answer for
+    /// themselves; every other subcommand's name is fixed.
     fn name(&self) -> &'static str {
+        match self {
+            Command::Get(args) => args.name(),
+            Command::List(args) => args.name(),
+            Command::Sample(args) => args.name(),
+            Command::Summarize(args) => args.name(),
+            fixed => fixed.fixed_name(),
+        }
+    }
+
+    /// The name of a subcommand whose name does not follow its arguments; the
+    /// resource verbs above never reach it.
+    fn fixed_name(&self) -> &'static str {
         match self {
             Command::Diff(_) => "diff",
             Command::Lz(_) => "lz",
             Command::Compression(_) => "compression",
             Command::Bytemass(_) => "bytemass",
-            Command::Get(args) => args.name(),
             Command::Format(_) => "format",
             Command::TableFile(_) => "table-file",
             Command::Download(_) => "download",
-            Command::List(args) => args.name(),
-            Command::Sample(args) => args.name(),
-            Command::Daemon(_) => "daemon",
             Command::Profile(_) => "profile",
-            Command::Summarize(args) => args.name(),
             Command::Skill(_) => "skill",
             Command::Setup(_) => "setup",
+            Command::Proxy(_) => "proxy",
+            _ => unreachable!("the resource verbs name themselves"),
         }
     }
 
@@ -244,8 +266,9 @@ impl Command {
     fn requires_endpoint(&self) -> bool {
         match self {
             Command::Get(args) => args.requires_endpoint(),
-            Command::Daemon(args) => args.requires_endpoint(),
             Command::List(args) => args.requires_endpoint(),
+            // The proxy forwards to the endpoint the configuration names.
+            Command::Proxy(_) => true,
             _ => false,
         }
     }

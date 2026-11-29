@@ -113,20 +113,20 @@ async fn unity_page(
 ) -> Result<crate::http::Page<Table, String>, Error> {
     let root = dialect::api_root(workspace.config().endpoint.as_str());
     let url = unity_tables_url(&root, catalog, schema, page_token);
-    let page: UnityPage =
-        crate::http::get_json(workspace, &url, workspace.config().token.as_deref())
-            .await
-            .map_err(Error::Http)?;
-    let mut rows = Vec::with_capacity(page.tables.len());
-    for entry in page.tables {
-        let view = entry
-            .table_type
-            .as_deref()
-            .is_some_and(|kind| VIEW_TYPES.contains(&kind));
-        if !view {
-            rows.push(unity_table(catalog, schema, entry)?);
-        }
-    }
+    let page: UnityPage = crate::http::get_json(workspace, &url)
+        .await
+        .map_err(Error::Http)?;
+    let rows = page
+        .tables
+        .into_iter()
+        .filter(|entry| {
+            !entry
+                .table_type
+                .as_deref()
+                .is_some_and(|kind| VIEW_TYPES.contains(&kind))
+        })
+        .map(|entry| unity_table(catalog, schema, entry))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(crate::http::Page {
         rows,
         next_page_token: page.next_page_token.filter(|token| !token.is_empty()),
@@ -184,28 +184,30 @@ async fn iceberg_page(
         ),
         None => format!("{base}/namespaces/{namespace}/tables"),
     };
-    let page: IdentifiersPage =
-        crate::http::get_json(workspace, &url, workspace.config().token.as_deref())
-            .await
-            .map_err(Error::Http)?;
-    let mut rows = Vec::with_capacity(page.identifiers.len());
-    for identifier in page.identifiers {
-        if identifier.name.is_empty() {
-            return Err(Error::Malformed(
-                "the endpoint listed a nameless table".to_string(),
-            ));
-        }
-        let namespace = if identifier.namespaces.is_empty() {
-            schema.to_string()
-        } else {
-            identifier.namespaces.join(".")
-        };
-        rows.push(Table {
-            name: crate::v1::name::table(catalog, &namespace, &identifier.name),
-            display_name: Some(identifier.name),
-            ..Table::default()
-        });
-    }
+    let page: IdentifiersPage = crate::http::get_json(workspace, &url)
+        .await
+        .map_err(Error::Http)?;
+    let rows = page
+        .identifiers
+        .into_iter()
+        .map(|identifier| {
+            if identifier.name.is_empty() {
+                return Err(Error::Malformed(
+                    "the endpoint listed a nameless table".to_string(),
+                ));
+            }
+            let namespace = if identifier.namespaces.is_empty() {
+                schema.to_string()
+            } else {
+                identifier.namespaces.join(".")
+            };
+            Ok(Table {
+                name: crate::v1::name::table(catalog, &namespace, &identifier.name),
+                display_name: Some(identifier.name),
+                ..Table::default()
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(crate::http::Page {
         rows,
         next_page_token: page.next_page_token.filter(|token| !token.is_empty()),

@@ -1,7 +1,129 @@
 //! Helpers shared by the CLI's blackbox tests.
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::process::{Command, Output, Stdio};
+
+use serde_json::Value;
+
+/// A `pqbench` process with no ambient workspace configuration: a test names
+/// the endpoint, token, and profile it means.
+pub(crate) fn pqbench() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pqbench"));
+    for name in [
+        "PQB_ENDPOINT",
+        "PQB_TOKEN",
+        "PQB_PROFILE",
+        "PQB_CONFIG_FILE",
+        "DATABRICKS_HOST",
+        "DATABRICKS_TOKEN",
+    ] {
+        command.env_remove(name);
+    }
+    command
+}
+
+/// `pqbench` with `stdin` and no extra environment.
+pub(crate) fn pipe(args: &[&str], stdin: &[u8]) -> Output {
+    pipe_env(args, stdin, &[])
+}
+
+/// `pqbench` with `stdin` and extra environment: a walk's context comes from
+/// `PQB_*`.
+pub(crate) fn pipe_env(args: &[&str], stdin: &[u8], env: &[(&str, &str)]) -> Output {
+    let mut child = pqbench()
+        .args(args)
+        .envs(env.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = child.stdin.take().unwrap().write_all(stdin);
+    child.wait_with_output().unwrap()
+}
+
+/// One parent record, as a stream carries it.
+pub(crate) fn parent(name: &str) -> Vec<u8> {
+    format!(r#"{{"name":"{name}"}}"#).into_bytes()
+}
+
+/// The walk's config: `PQB_ENDPOINT` names the endpoint.
+pub(crate) fn source(endpoint: &str) -> [(&str, &str); 1] {
+    [("PQB_ENDPOINT", endpoint)]
+}
+
+/// The NDJSON records `stdout` carries.
+pub(crate) fn ndjson(stdout: &[u8]) -> Vec<Value> {
+    stdout
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).expect("ndjson line"))
+        .collect()
+}
+
+/// Render a record stream with `pqbench format`: the table a person reads.
+pub(crate) fn format_table(bytes: &[u8]) -> String {
+    let output = pipe_env(&["format"], bytes, &[]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// One endpoint that answers every request with `status` and `body`.
+pub(crate) fn server(status: u16, body: &'static str) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(16) {
+            let mut stream = stream.unwrap();
+            let mut buffer = [0u8; 2048];
+            let _ = stream.read(&mut buffer);
+            let response = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+        }
+    });
+    address
+}
+
+/// One endpoint that answers by request-line substring: the first matching
+/// route wins, so put the more specific needle first. No match is a 404; a `0`
+/// status closes the connection with no answer, which the caller sees as a
+/// transport failure.
+pub(crate) fn routes(routes: &'static [(&'static str, u16, &'static str)]) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(16) {
+            let mut stream = stream.unwrap();
+            let mut buffer = [0u8; 2048];
+            let read = stream.read(&mut buffer).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buffer[..read]);
+            let (status, body) = routes
+                .iter()
+                .find(|(needle, _, _)| request.contains(needle))
+                .map(|(_, status, body)| (*status, *body))
+                .unwrap_or((404, "{}"));
+            if status == 0 {
+                drop(stream);
+                continue;
+            }
+            let response = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+        }
+    });
+    address
+}
 
 /// The table-file document a local Parquet path names, under `local.local`.
 pub(crate) fn table_file(path: &str) -> String {
@@ -37,63 +159,4 @@ pub(crate) fn measure(path: &str) -> std::process::Child {
 /// Measure one file and wait for its records.
 pub(crate) fn measured(path: &str) -> Output {
     measure(path).wait_with_output().unwrap()
-}
-
-/// A `pqbench daemon serve` for one test command, on a private socket and
-/// with the command's own environment; it stops when dropped.
-pub(crate) struct TestDaemon {
-    child: Option<std::process::Child>,
-    #[allow(dead_code)]
-    directory: tempfile::TempDir,
-}
-
-impl Drop for TestDaemon {
-    fn drop(&mut self) {
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-/// Start the daemon a catalog command needs and point `command` at it. A
-/// command whose environment names no endpoint (a local read, or a test of the
-/// missing endpoint) gets none.
-pub(crate) fn attach_daemon(command: &mut Command) -> TestDaemon {
-    let directory = tempfile::tempdir().unwrap();
-    let names_endpoint = command
-        .get_envs()
-        .any(|(key, value)| key == "PQB_ENDPOINT" && value.is_some_and(|value| !value.is_empty()));
-    if !names_endpoint {
-        return TestDaemon {
-            child: None,
-            directory,
-        };
-    }
-    let socket = directory.path().join("d.sock");
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_pqbench"));
-    daemon
-        .args(["daemon", "serve", "--socket"])
-        .arg(&socket)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    for (key, value) in command.get_envs() {
-        match value {
-            Some(value) => daemon.env(key, value),
-            None => daemon.env_remove(key),
-        };
-    }
-    let mut child = daemon.spawn().unwrap();
-    for _ in 0..500 {
-        if socket.exists() || child.try_wait().ok().flatten().is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    command.env("PQB_DAEMON_SOCK", &socket);
-    TestDaemon {
-        child: Some(child),
-        directory,
-    }
 }

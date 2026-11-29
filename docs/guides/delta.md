@@ -20,11 +20,13 @@ flowchart TD
 ```
 
 `pqb ls files` names the format before it reads anything. `_delta_log` is
-Delta and wins UniForm; Iceberg has its own loader. The Delta module uses
-delta-rs to select a table snapshot and walks its active files.
-It does not measure footers. The only module that names the `object_store` crate
-is `pqbench::third_party::object_store`, which adapts it to the small `ObjectReader`
-interface (`stat` + `read_range`) the rest of the crate uses.
+Delta and wins UniForm; Iceberg has its own loader. The Delta module resolves
+the table's snapshot with the Delta kernel and walks its active files.
+It does not measure footers. `pqbench::third_party::object_store` adapts the
+`object_store` crate to the small `ObjectReader` interface (`stat` +
+`read_range`) the rest of the crate reads through; the Delta loader opens the
+same store, through the kernel's re-export of that crate, so one store serves a
+table's log and the footers behind it.
 
 ## Usage
 
@@ -43,8 +45,9 @@ Build with the feature when you run from source: name the table on stdin, e.g.
 the same command in a container.
 
 Remote tables are resolved with `delta-s3` (which enables `aws`). The reader
-resolves the table's vended lease itself — through the daemon or directly from
-the catalog — and never writes it into the process environment or a document.
+resolves the table's vended lease itself — a direct catalog call, with no
+in-process cache — and never writes it into the process environment or a
+document.
 The cargo command is
 `echo '{"name":"catalogs/local/schemas/local/tables/events","uri":"s3://bucket/table"}' | cargo run -p pqbench-cli --features delta-s3 -- list files`.
 
@@ -56,14 +59,14 @@ because a catalog has nothing to vend for a path:
 ## Backends
 
 S3 support is compiled behind the `aws` feature inside
-`pqbench::third_party::object_store` (the only module that names the
-`object_store` crate). A URI whose backend is
+`pqbench::third_party::object_store`. A URI whose backend is
 not compiled in fails at runtime with a message naming the missing feature.
 Adding another scheme is one arm in the factory plus one feature. The `delta`
 feature flag gates the loader; `third_party/delta/impl` is the only code that
-names the `deltalake` crate and is plain async. `pqb ls files`
-drives a load on a current-thread runtime, so delta-rs selects its own executor
-instead of borrowing the caller's.
+names the `delta_kernel` crates. The kernel's reads are synchronous, so a load
+runs them on a blocking thread, and the kernel's own engine runs its I/O on the
+executor it owns. A table on S3 hands the engine the bucket's shared store, so
+one client serves the table and every other read of the same bucket.
 
 ## Document
 
@@ -91,30 +94,30 @@ the output buffer fills, so a slow consumer still slows the producer — per
 buffer rather than per row, since a row's own write is a copy.
 
 A metadata-only caller asks for the header with `LoadRequest::without_files()`:
-the read resolves a plain delta-rs snapshot, which reads the log's actions but
-never replays its files, so the load reports the snapshot version, schema,
-partition columns, and properties at O(1) in files. `pqb get table` is that
-caller.
+the read resolves the kernel's snapshot without replaying its files, so the load
+reports the snapshot version, schema, partition columns, and properties at O(1)
+in files. `pqb get table` is that caller.
 
-Resolving a snapshot's *active files* uses delta-rs's lazy kernel snapshot and
-its file view stream: the checkpoint and the commits after it are decoded a row
-group at a time, and each file is written before the next is read, so memory is
-one batch plus one file however large the table. `--last`/`--partition` test the
-file's own logged time as it arrives. Memory also includes the largest
-individual commit;
-human table output buffers rows to align columns. The commit reads take their
-versions from the log's own listing, so no version is probed and nothing below
-retention is asked for, and each
-commit is read as a header prefix, not whole
-(1 KB, then 4 KB, whole only as a last resort), so a commit's add-list is neither
-read nor retained. Reads run a window wide (`available_parallelism * 4`), so
-memory is flat in the log's length rather than growing with every commit's
-header. The library API retains the log and files it reads.
+Resolving a snapshot's *active files* asks `delta_kernel` for the snapshot's
+scan metadata: the kernel replays the log segment — the checkpoint's and the
+commits' `add` and `remove` actions — and reconciles the live set, deletion
+vectors included. Each file is written before the next batch is read, so memory
+is one batch plus one file however large the table. The kernel's own stats
+reader parses `add.stats`: a blob it cannot parse costs that file its statistics,
+not the table. `--last`/`--partition` test the file's own logged time as it
+arrives. Memory also includes the largest individual batch; human table output
+buffers rows to align columns. The library API retains the files it reads.
 
-`list files` reads the snapshot, not a window's commits: the checkpoint and the
-commits after it are scanned as add actions, and the window is applied to each
-file's own logged time as it arrives. A file a later commit removed is absent,
-and nothing below the checkpoint is read.
+`list files` reads the snapshot, not a window's commits: the kernel's scan
+yields the active files, and the window is applied to each file's own logged time
+as it arrives. A file a later commit removed is absent, and nothing below the
+checkpoint is read.
+
+Partition listing also reads the tombstones the retained JSON commits still
+hold: `delta_kernel`'s commit-range reader lists the log from the earliest
+retained version to the snapshot's and projects only the `remove` actions,
+newest first. A table whose commits are all checkpointed away has no tombstone
+to read.
 
 ## Limitations
 
@@ -125,5 +128,6 @@ loader ([Iceberg tables](iceberg.md)).
 
 ## Dependencies
 
-Delta resolution delegates to delta-rs 1.1.1, which requires Rust 1.94.1 or
-newer. Delta dependencies are only built when the `delta` feature is enabled.
+Delta resolution delegates to the Delta kernel (`delta_kernel` 0.30) and its
+default engine. Delta dependencies are only built when the `delta` feature is
+enabled.

@@ -104,17 +104,34 @@ impl Fixture {
         .unwrap();
     }
 
+    /// Write the table's checkpoint at its current version, with the kernel
+    /// that reads it, so the reader's view is checked against a writer it does
+    /// not share code with. A checkpoint write reads the log from inside the
+    /// write, so the engine needs an executor whose workers are free: its own
+    /// multi-threaded runtime, not the single background thread a read uses.
     #[cfg(feature = "delta")]
     pub async fn checkpoint(&self) {
+        use delta_kernel::object_store::local::LocalFileSystem;
+        use delta_kernel::Snapshot;
+        use delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
+        use delta_kernel_default_engine::DefaultEngineBuilder;
+
         let url = url::Url::from_directory_path(self.path()).unwrap();
-        let table = deltalake::DeltaTableBuilder::from_url(url)
-            .unwrap()
-            .load()
-            .await
-            .unwrap();
-        deltalake::protocol::checkpoints::create_checkpoint(&table, None)
-            .await
-            .unwrap();
+        let executor =
+            std::sync::Arc::new(TokioMultiThreadExecutor::new_owned_runtime(None, None).unwrap());
+        let engine = DefaultEngineBuilder::new(std::sync::Arc::new(LocalFileSystem::new()))
+            .with_task_executor(executor)
+            .build();
+        tokio::task::spawn_blocking(move || {
+            let snapshot = Snapshot::builder_for(url.as_str())
+                .build(&engine)
+                .expect("the fixture is a readable table");
+            snapshot
+                .checkpoint(&engine, None)
+                .expect("the fixture checkpoints");
+        })
+        .await
+        .unwrap();
     }
 }
 
@@ -132,6 +149,12 @@ pub fn metadata(configuration: Value) -> Value {
     }})
 }
 
+/// A `remove` action for `path`, with the size the log records for it.
 pub fn remove(path: &str) -> Value {
-    json!({"remove": {"path": path.replace(' ', "%20"), "deletionTimestamp": 1, "dataChange": true}})
+    json!({"remove": {
+        "path": path.replace(' ', "%20"),
+        "size": 100,
+        "deletionTimestamp": 1,
+        "dataChange": true
+    }})
 }

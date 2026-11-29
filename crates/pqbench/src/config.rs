@@ -151,13 +151,14 @@ impl Combine for Layer {
 
 impl Layer {
     /// Apply the defaults, yielding the run's [`Config`]: the dialect defaults
-    /// to Unity, and a missing endpoint stays empty — a command that reads only
+    /// to Unity and a missing endpoint stays empty — a command that reads only
     /// storage needs none.
     pub fn resolve(self) -> Config {
+        let dialect = self.dialect.unwrap_or(Dialect::Unity);
         Config {
             endpoint: self.endpoint.unwrap_or_default(),
             token: self.token,
-            dialect: self.dialect.unwrap_or(Dialect::Unity),
+            dialect,
             request_timeout: None,
             client_id: self.client_id,
             client_secret: self.client_secret,

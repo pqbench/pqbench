@@ -36,10 +36,9 @@ pub(crate) async fn get(workspace: &Workspace, name: &str) -> Result<Catalog, Er
         dialect::api_root(workspace.config().endpoint.as_str()),
         catalog
     );
-    let record: Record =
-        crate::http::get_json(workspace, &url, workspace.config().token.as_deref())
-            .await
-            .map_err(Error::Http)?;
+    let record: Record = crate::http::get_json(workspace, &url)
+        .await
+        .map_err(Error::Http)?;
     Ok(Catalog {
         name: name::catalog(&record.name),
         catalog_type: record

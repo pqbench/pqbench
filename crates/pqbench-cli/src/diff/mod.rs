@@ -6,7 +6,7 @@ use crate::document::{self, Input, Record};
 use crate::emit::Emitter;
 use crate::CliError;
 use clap::Args;
-use futures_util::StreamExt;
+use futures_util::TryStreamExt;
 use pqbench::{bytemass, diff, v1};
 
 /// Compare compressed column bytes from Parquet files or bytemass streams.
@@ -47,14 +47,16 @@ async fn read(lake: &pqbench::Lake, input: &str) -> Result<Vec<v1::Column>, CliE
             return Ok(bytemass::list_columns(lake, &blob).await?);
         }
     }
-    let mut columns = Vec::new();
-    let mut records = document::records(source).await?;
-    while let Some(record) = records.next().await {
-        match record? {
-            Record::Column(column) => columns.push(*column),
-            Record::Blob => {}
-            _ => return Err("diff requires a column stream or a Parquet file".into()),
-        }
-    }
+    let columns = document::records(source)
+        .await?
+        .try_fold(Vec::new(), |mut columns, record| async move {
+            match record {
+                Record::Column(column) => columns.push(*column),
+                Record::Blob => {}
+                _ => return Err("diff requires a column stream or a Parquet file".into()),
+            }
+            Ok(columns)
+        })
+        .await?;
     Ok(columns)
 }

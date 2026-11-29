@@ -72,10 +72,9 @@ async fn fetch_page(
         }
         None => format!("{root}/catalogs?max_results={PAGE_SIZE}"),
     };
-    let page: CatalogsPage =
-        crate::http::get_json(workspace, &url, workspace.config().token.as_deref())
-            .await
-            .map_err(Error::Http)?;
+    let page: CatalogsPage = crate::http::get_json(workspace, &url)
+        .await
+        .map_err(Error::Http)?;
     let mut rows: Vec<Catalog> = page
         .catalogs
         .into_iter()

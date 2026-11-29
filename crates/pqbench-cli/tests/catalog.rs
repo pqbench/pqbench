@@ -1,111 +1,11 @@
-use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::Stdio;
 
-use serde_json::{json, Value};
+use serde_json::json;
 
-fn pqbench() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_pqbench"))
-}
-
-fn pipe(args: &[&str], source: &[(&str, &str)]) -> std::process::Output {
-    pipe_env(args, b"", source)
-}
-
-/// pqbench with stdin, no extra environment.
-fn pipe_stdin(args: &[&str], stdin: &[u8]) -> std::process::Output {
-    pipe_env(args, stdin, &[])
-}
-
-/// pqbench with extra environment: the walk's context comes from `PQB_*`.
-fn pipe_env(args: &[&str], stdin: &[u8], env: &[(&str, &str)]) -> std::process::Output {
-    let mut command = pqbench();
-    command
-        .args(args)
-        .envs(env.iter().copied())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let _daemon = crate::common::attach_daemon(&mut command);
-    let mut child = command.spawn().unwrap();
-    let _ = child.stdin.take().unwrap().write_all(stdin);
-    child.wait_with_output().unwrap()
-}
-
-fn ndjson(stdout: &[u8]) -> Vec<Value> {
-    stdout
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-        .map(|line| serde_json::from_slice(line).expect("ndjson line"))
-        .collect()
-}
-
-/// Render a command's stdout with `pqbench format`.
-fn table(bytes: &[u8]) -> String {
-    use std::io::Write as _;
-    use std::process::{Command, Stdio};
-
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pqbench"))
-        .arg("format")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.as_mut().unwrap().write_all(bytes).unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap()
-}
-/// One endpoint that answers every GET with `status` and `body`.
-fn server(status: u16, body: &'static str) -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for stream in listener.incoming().take(8) {
-            let mut stream = stream.unwrap();
-            let mut buffer = [0u8; 2048];
-            let _ = stream.read(&mut buffer);
-            let response = format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.write_all(body.as_bytes());
-        }
-    });
-    address
-}
-
-/// One endpoint that answers by request-line substring: the first matching
-/// route wins, so put the more specific needle first. No match is a 404.
-fn routes(routes: &'static [(&'static str, u16, &'static str)]) -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for stream in listener.incoming().take(8) {
-            let mut stream = stream.unwrap();
-            let mut buffer = [0u8; 2048];
-            let read = stream.read(&mut buffer).unwrap_or(0);
-            let request = String::from_utf8_lossy(&buffer[..read]);
-            let (status, body) = routes
-                .iter()
-                .find(|(needle, _, _)| request.contains(needle))
-                .map(|(_, status, body)| (*status, *body))
-                .unwrap_or((404, "{}"));
-            let response = format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.write_all(body.as_bytes());
-        }
-    });
-    address
-}
+use crate::common::{
+    format_table, ndjson, parent, pipe, pipe_env, pqbench, routes, server, source,
+};
 
 /// One endpoint that answers one page per request, in order.
 fn server_pages(bodies: &'static [&'static str]) -> String {
@@ -147,16 +47,6 @@ const PAGES: [&str; 2] = [
     r#"{"catalogs":[{"name":"samples","catalog_type":"SYSTEM_CATALOG"},{"name":"workspace","catalog_type":"MANAGED_CATALOG","securable_kind":"CATALOG_DB_STORAGE"},{"name":"pqbench_ext","catalog_type":"MANAGED_CATALOG","securable_kind":"CATALOG_STANDARD"}]}"#,
 ];
 
-/// The walk's config: `PQB_ENDPOINT` names the endpoint.
-/// One parent record, as the stream carries it.
-fn parent(name: &str) -> Vec<u8> {
-    format!(r#"{{"name":"{name}"}}"#).into_bytes()
-}
-
-fn source(endpoint: &str) -> [(&str, &str); 1] {
-    [("PQB_ENDPOINT", endpoint)]
-}
-
 #[test]
 fn catalog_get_prints_the_record_as_a_table() {
     let address = server(200, CATALOG);
@@ -170,7 +60,7 @@ fn catalog_get_prints_the_record_as_a_table() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = table(&output.stdout);
+    let stdout = format_table(&output.stdout);
     assert!(stdout.contains("dbx_samples"), "{stdout}");
     assert!(stdout.contains("CATALOG_TYPE_MANAGED"), "{stdout}");
 }
@@ -211,27 +101,6 @@ fn catalog_get_reports_an_unknown_catalog() {
 }
 
 #[test]
-fn catalog_get_reports_an_unauthorized_endpoint() {
-    let address = server(401, r#"{"message":"Unauthorized"}"#);
-    let output = pipe_env(
-        &["get", "catalog"],
-        &parent("catalogs/dbx_samples"),
-        &source(&address),
-    );
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("401"), "{stderr}");
-}
-
-#[test]
-fn catalog_get_rejects_an_empty_document() {
-    let output = pipe_stdin(&["get", "catalog"], &parent("catalogs/dbx_samples"));
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("PQB_ENDPOINT"), "{stderr}");
-}
-
-#[test]
 fn catalog_get_enriches_a_catalog_stream() {
     let address = routes(&[
         ("/catalogs/dbx_samples", 200, CATALOG),
@@ -261,7 +130,7 @@ fn catalog_get_enriches_a_catalog_stream() {
 
 #[test]
 fn catalog_get_rejects_a_bad_fan_out() {
-    let output = pipe_stdin(&["get", "catalog", "--fan-out", "lots"], b"");
+    let output = pipe(&["get", "catalog", "--fan-out", "lots"], b"");
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("fan-out"), "{stderr}");
@@ -270,13 +139,13 @@ fn catalog_get_rejects_a_bad_fan_out() {
 #[test]
 fn catalog_ls_prints_the_catalogs_as_a_table() {
     let address = server(200, CATALOGS);
-    let output = pipe(&["list", "catalogs"], &source(&address));
+    let output = pipe_env(&["list", "catalogs"], b"", &source(&address));
     assert!(
         output.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = table(&output.stdout);
+    let stdout = format_table(&output.stdout);
     assert!(stdout.contains("dbx_samples"), "{stdout}");
     assert!(stdout.contains("CATALOG_TYPE_MANAGED"), "{stdout}");
 }
@@ -284,7 +153,7 @@ fn catalog_ls_prints_the_catalogs_as_a_table() {
 #[test]
 fn catalog_ls_streams_one_catalog_per_line() {
     let address = server(200, CATALOGS);
-    let output = pipe(&["list", "catalogs"], &source(&address));
+    let output = pipe_env(&["list", "catalogs"], b"", &source(&address));
     assert!(
         output.status.success(),
         "stderr: {}",
@@ -300,7 +169,7 @@ fn catalog_ls_streams_one_catalog_per_line() {
 #[test]
 fn catalog_ls_follows_the_next_page_token() {
     let address = server_pages(&PAGES);
-    let output = pipe(&["list", "catalogs"], &source(&address));
+    let output = pipe_env(&["list", "catalogs"], b"", &source(&address));
     assert!(
         output.status.success(),
         "stderr: {}",
@@ -318,7 +187,7 @@ fn catalog_ls_follows_the_next_page_token() {
 #[test]
 fn catalog_ls_reports_an_unauthorized_endpoint() {
     let address = server(401, r#"{"message":"Unauthorized"}"#);
-    let output = pipe(&["list", "catalogs"], &source(&address));
+    let output = pipe_env(&["list", "catalogs"], b"", &source(&address));
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("401"), "{stderr}");
@@ -412,4 +281,347 @@ fn catalog_ls_and_get_name_the_iceberg_rest_catalog() {
     );
     assert!(got.status.success());
     assert_eq!(ndjson(&got.stdout), [json!({"name": "catalogs/demo"})]);
+}
+
+/// A `pqbench proxy` in front of one upstream, killed when the test ends.
+struct Proxy {
+    child: std::process::Child,
+    endpoint: String,
+}
+
+impl Proxy {
+    /// Start a proxy and read the endpoint it prints when it is ready.
+    fn start(upstream: &str, args: &[&str]) -> Self {
+        let mut child = pqbench()
+            .args(["proxy", "--endpoint", upstream])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("pqbench proxy");
+        let mut endpoint = String::new();
+        BufReader::new(child.stdout.take().expect("proxy stdout"))
+            .read_line(&mut endpoint)
+            .expect("the proxy's endpoint line");
+        let proxy = Self {
+            child,
+            endpoint: endpoint.trim().to_string(),
+        };
+        assert!(!proxy.endpoint.is_empty(), "the proxy printed no endpoint");
+        proxy
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let mut report = String::new();
+        if let Some(mut stderr) = self.child.stderr.take() {
+            let _ = stderr.read_to_string(&mut report);
+        }
+        let _ = self.child.wait();
+        if !report.trim().is_empty() {
+            eprintln!("pqbench proxy: {report}");
+        }
+    }
+}
+
+/// One plain `GET` through the proxy, read to the end; the status it answered.
+fn proxy_get(endpoint: &str, path: &str) -> u16 {
+    let address = endpoint.trim_start_matches("http://");
+    let mut stream = std::net::TcpStream::connect(address).expect("proxy connection");
+    let request = format!("GET {path} HTTP/1.1\r\nHost: proxy\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).expect("proxy request");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).expect("proxy response");
+    String::from_utf8_lossy(&response)
+        .split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .expect("a status line")
+}
+
+/// Unity's ceiling is a proactive pace, not a discovery: two distinct catalog
+/// requests through one proxy reach the endpoint at the rate `--rps` names.
+#[test]
+fn proxy_spaces_requests_at_the_configured_rate() {
+    let (upstream, hits) = workspace_routes();
+    let proxy = Proxy::start(&upstream, &["--rps", "2"]);
+
+    for catalog in ["one", "two"] {
+        let path = format!("/api/2.1/unity-catalog/schemas?catalog_name={catalog}");
+        assert_eq!(proxy_get(&proxy.endpoint, &path), 200);
+    }
+
+    let hits = hits.lock().unwrap().clone();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    let gap = hits[1].request_time - hits[0].request_time;
+    assert!(
+        gap >= std::time::Duration::from_millis(400),
+        "two requests at 2/s were {gap:?} apart"
+    );
+}
+
+/// The cache lives in the proxy, not in the client: two separate `pqbench list
+/// schemas` processes behind one proxy read the catalog once. A request with
+/// another bearer, or with none, is not answered from that entry — one
+/// caller's token never answers another's request.
+#[test]
+fn proxy_caches_a_catalog_read_across_processes() {
+    let (upstream, hits) = workspace_routes();
+    let proxy = Proxy::start(&upstream, &["--rps", "0"]);
+    let request = parent("catalogs/dbx_samples");
+
+    for token in ["dapi-shared", "dapi-shared"] {
+        let output = pipe_env(
+            &["list", "schemas"],
+            &request,
+            &[
+                ("PQB_ENDPOINT", proxy.endpoint.as_str()),
+                ("PQB_TOKEN", token),
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(ndjson(&output.stdout).len(), 1);
+    }
+    let listings = || -> Vec<Option<String>> {
+        hits.lock()
+            .unwrap()
+            .iter()
+            .filter(|hit| !hit.path.ends_with("/oidc/v1/token"))
+            .map(|hit| hit.authorization.clone())
+            .collect()
+    };
+    assert_eq!(
+        listings(),
+        [Some("Bearer dapi-shared".to_string())],
+        "the second process read the proxy's cache"
+    );
+
+    // Another bearer, and no bearer at all, miss the entry the first token made.
+    for token in [Some("dapi-other"), None] {
+        let mut environment = vec![("PQB_ENDPOINT", proxy.endpoint.as_str())];
+        if let Some(token) = token {
+            environment.push(("PQB_TOKEN", token));
+        }
+        let output = pipe_env(&["list", "schemas"], &request, &environment);
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(
+        listings(),
+        [
+            Some("Bearer dapi-shared".to_string()),
+            Some("Bearer dapi-other".to_string()),
+            None,
+        ],
+        "a different bearer must not read the cached entry"
+    );
+}
+
+/// The proxy holds the ambient "this catalog does not vend" answer: two
+/// separate `pqbench list columns` processes behind one proxy ask the vending
+/// route once, so a walk over a catalog that serves no vending route does not
+/// re-hit upstream for every file.
+#[test]
+fn proxy_caches_an_ambient_credential_refusal_across_processes() {
+    let (upstream, paths) = vending_routes();
+    let proxy = Proxy::start(&upstream, &["--rps", "0"]);
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/small_reddit_none.parquet"
+    );
+    let record = format!(
+        "{{\"name\":\"{}\",\"blob\":\"{}\"}}\n",
+        pqbench::v1::name::table_file_name(
+            "catalogs/dbx/schemas/s/tables/t",
+            "small_reddit_none.parquet"
+        ),
+        pqbench::v1::name::blob_name(fixture),
+    );
+
+    for _ in 0..2 {
+        let output = pipe_env(
+            &["list", "columns"],
+            record.as_bytes(),
+            &[
+                ("PQB_ENDPOINT", proxy.endpoint.as_str()),
+                ("PQB_TOKEN", "dapi-shared"),
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let paths = paths.lock().unwrap();
+    let vendings = paths
+        .iter()
+        .filter(|path| path.ends_with("/temporary-table-credentials"))
+        .count();
+    assert_eq!(
+        vendings, 1,
+        "the second process read the proxy's cache: {paths:?}"
+    );
+}
+
+/// A fake Unity workspace that names a table but vends no credentials, and
+/// records every request path it answers.
+fn vending_routes() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::sync::{Arc, Mutex};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&paths);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buffer = [0u8; 8192];
+            let read = stream.read(&mut buffer).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+            let path = request
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_string();
+            recorded.lock().unwrap().push(path.clone());
+            let (status, body) = if path.ends_with("/temporary-table-credentials") {
+                (
+                    "404 Not Found",
+                    r#"{"message":"this catalog does not vend credentials"}"#,
+                )
+            } else if path.contains("/tables/") {
+                ("200 OK", r#"{"table_id":"table-id"}"#)
+            } else {
+                ("404 Not Found", "{}")
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    (address, paths)
+}
+
+/// One request a fake workspace answered: its path, the bearer it carried, and
+/// when it arrived.
+#[derive(Clone, Debug)]
+struct Hit {
+    path: String,
+    authorization: Option<String>,
+    request_time: std::time::Instant,
+}
+
+/// The `Authorization` header a request carried, as the fake endpoint read it.
+fn bearer(request: &str) -> Option<String> {
+    request.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("authorization")
+            .then(|| value.trim().to_string())
+    })
+}
+
+/// A fake Unity workspace: it serves the OAuth token route and a one-item
+/// `list schemas` page, and records every request it answers.
+fn workspace_routes() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Hit>>>) {
+    use std::sync::{Arc, Mutex};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&hits);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buffer = [0u8; 8192];
+            let read = stream.read(&mut buffer).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+            let path = request
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_string();
+            recorded.lock().unwrap().push(Hit {
+                path: path.clone(),
+                authorization: bearer(&request),
+                request_time: std::time::Instant::now(),
+            });
+            let body = if path.ends_with("/oidc/v1/token") {
+                r#"{"access_token":"minted","expires_in":3600}"#
+            } else {
+                r#"{"schemas":[{"name":"s1"}]}"#
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    (address, hits)
+}
+
+/// A service principal needs no daemon and keeps no cache: the command mints a
+/// bearer with the client credentials for each catalog request, sends it, and
+/// prints neither the secret nor the token. Behind `pqbench proxy` the token
+/// route's answer is cached, so one mint answers every request.
+#[test]
+fn a_service_principal_mints_a_bearer_and_lists_catalogs() {
+    let (address, hits) = workspace_routes();
+    let output = pipe_env(
+        &["list", "schemas"],
+        CATALOG_REFS.as_bytes(),
+        &[
+            ("PQB_ENDPOINT", address.as_str()),
+            ("PQB_CLIENT_ID", "0123-4567"),
+            ("PQB_CLIENT_SECRET", "oauth-secret-value"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("oauth-secret-value"), "stderr: {stderr}");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("minted"),
+        "the bearer reached the output"
+    );
+    assert_eq!(ndjson(&output.stdout).len(), 2);
+
+    let hits = hits.lock().unwrap().clone();
+    let tokens = hits
+        .iter()
+        .filter(|hit| hit.path.ends_with("/oidc/v1/token"))
+        .count();
+    let listings = hits
+        .iter()
+        .filter(|hit| !hit.path.ends_with("/oidc/v1/token"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        tokens,
+        listings.len(),
+        "a stateless client mints a bearer per request: {hits:?}"
+    );
+    for listing in listings {
+        assert_eq!(listing.authorization.as_deref(), Some("Bearer minted"));
+    }
 }

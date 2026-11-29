@@ -48,9 +48,8 @@ impl Summary {
 }
 
 fn add(stats: &mut PartitionStats, version: &PartitionVersion) {
-    *stats.version_counts.entry(version.state).or_default() += 1;
-    if version.failure_count > 0 {
-        stats.failed_version_count += 1;
+    if version.last_processed_time.is_some() {
+        stats.processed_partition_count += 1;
     }
     stats.partition_count += 1;
     stats.file_count += version.file_count;

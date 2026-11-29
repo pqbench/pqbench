@@ -46,9 +46,9 @@ impl std::error::Error for Error {
 
 /// List a table's active files, in the order the log's scan yields them.
 ///
-/// The snapshot is resolved first — for Delta the log, its checkpoint, and the
-/// commits after it — so the files are the ones active at that version (the
-/// table record's own, when it carries one), not the ones some commit added. Files a later commit removed are absent.
+/// The snapshot is resolved first by the kernel's scan, so the files are the
+/// ones active at that version (the table record's own, when it carries one),
+/// not the ones some commit added. Files a later commit removed are absent.
 ///
 /// `window` keeps only the files whose log records a modification time inside
 /// it; the test runs before a file reaches the caller, so a daily run holds

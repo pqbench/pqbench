@@ -20,6 +20,11 @@ service principal's credentials come from ``DBX_SAMPLES_SP_CLIENT_ID`` /
 Without ``DBX_HOST`` or credentials every test skips, so a leg without secrets
 stays green.
 
+With ``DBX_HOST`` set, ``main`` starts one ``pqbench proxy`` in front of the
+Unity Catalog root and every Unity and Iceberg REST test reads through it, so
+the suite exercises the cache and the pacer the driver and the docs put in a
+walk's path. The proxy is terminated when the run ends, whatever the result.
+
 Run with ``make dbx-e2e``; ``-k`` filters to the tests whose name contains it.
 """
 
@@ -34,7 +39,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -71,7 +75,6 @@ SCRUBBED = [
 ]
 
 _WORK = tempfile.TemporaryDirectory(prefix="pqbench-e2e-")
-_SOCKET = os.path.join(_WORK.name, "daemon.sock")
 
 # The schemas `dbx_samples` answers with over Iceberg REST.
 DBX_SAMPLES_SCHEMAS = [
@@ -124,20 +127,61 @@ def unity_endpoint(host: str) -> str:
 
 
 def iceberg_endpoint(host: str, catalog: str = "dbx_samples") -> str:
-    return f"{unity_endpoint(host)}/iceberg-rest/v1/catalogs/{catalog}"
+    return f"{catalog_endpoint(host)}/iceberg-rest/v1/catalogs/{catalog}"
+
+
+def catalog_endpoint(host: str) -> str:
+    """The endpoint the Unity dialect reads through.
+
+    One `pqbench proxy` serves the whole run, so every test shares its cache
+    and its one pacer; `main` names its URL in `PQB_E2E_PROXY`. Without a
+    proxy the tests read the workspace directly.
+    """
+    return environment("PQB_E2E_PROXY") or unity_endpoint(host)
+
+
+def start_proxy(host: str) -> tuple[subprocess.Popen, str]:
+    """Serve the live Unity endpoint through one `pqbench proxy`.
+
+    The process prints the proxy's URL as its one line on standard output when
+    it is ready. It runs under the tests' scrubbed environment, so no
+    developer's `PQB_*` or bearer reaches it; `main` terminates it.
+    """
+    process = subprocess.Popen(
+        [PQ_BENCH, "proxy", "--endpoint", unity_endpoint(host)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        env=local.env.getdict(),
+        text=True,
+    )
+    endpoint = process.stdout.readline().strip()
+    if not endpoint:
+        terminate_proxy(process)
+        raise SystemExit("pqbench proxy printed no endpoint")
+    print(f"proxy: {endpoint}")
+    return process, endpoint
+
+
+def terminate_proxy(process: subprocess.Popen) -> None:
+    """Stop the proxy on SIGTERM and reap it."""
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
 
 
 def scrub_environment() -> None:
     """Give every child the tests' environment, not the caller's.
 
-    The daemon socket is pinned too, so no test can attach to a developer's
-    daemon; each run then starts its own (`daemon`). Each `run`/`pipeline`
-    adds its own context on top; the base stays read-only, so test cases can
-    run concurrently.
+    Each `run`/`pipeline` adds its own context on top; the base stays
+    read-only, so test cases can run concurrently.
     """
     for name in SCRUBBED:
         local.env.pop(name, None)
-    local.env["PQB_DAEMON_SOCK"] = _SOCKET
     # There is no instance metadata service here; point the AWS credential
     # chain at a closed local port so a credential-less read fails at once
     # instead of waiting out the link-local address. Vended leases bring their
@@ -148,42 +192,12 @@ def scrub_environment() -> None:
 scrub_environment()
 
 
-@contextlib.contextmanager
-def daemon(env: dict[str, str] | None):
-    """A `pqbench daemon serve` for one run, on a private socket and with the
-    run's environment; yields the environment that points the run at it.
-
-    Every catalog call goes through a daemon, so each run gets its own: runs
-    stay independent and can go concurrently. A daemon that cannot start (no
-    endpoint) is skipped, and the run reports what it would without one.
-    """
-    directory = tempfile.mkdtemp(dir=_WORK.name)
-    socket = os.path.join(directory, "d.sock")
-    merged = {**local.env.getdict(), **(env or {})}
-    process = subprocess.Popen(
-        [PQ_BENCH, "daemon", "serve", "--socket", socket],
-        env=merged,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    deadline = time.monotonic() + 10
-    while not os.path.exists(socket) and process.poll() is None and time.monotonic() < deadline:
-        time.sleep(0.01)
-    try:
-        yield {**(env or {}), "PQB_DAEMON_SOCK": socket}
-    finally:
-        process.terminate()
-        process.wait()
-
-
 def run(args: list[str], stdin: str | None = None, env: dict[str, str] | None = None):
     """Run pqbench and return `(status, stdout, stderr)`."""
     command = local[PQ_BENCH][args]
     if stdin is not None:
         command = command << stdin
-    with daemon(env) as env:
-        return command.run(retcode=None, env=env)
+    return command.run(retcode=None, env=env)
 
 
 def pipeline(
@@ -212,8 +226,7 @@ def pipeline(
     combined = commands[0]
     for command in commands[1:]:
         combined = combined | command
-    with daemon(env) as env:
-        return combined.run(retcode=None, env=env)
+    return combined.run(retcode=None, env=env)
 
 
 def ndjson(text: str) -> list[dict]:
@@ -315,7 +328,7 @@ def any_token(host: str) -> str | None:
 
 def source(host: str, token: str | None) -> dict[str, str]:
     """The walk's config: `PQB_ENDPOINT` / `PQB_TOKEN` for the live endpoint."""
-    env = {"PQB_ENDPOINT": unity_endpoint(host)}
+    env = {"PQB_ENDPOINT": catalog_endpoint(host)}
     if token:
         env["PQB_TOKEN"] = token
     return env
@@ -382,10 +395,9 @@ class LiveE2E(unittest.TestCase):
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "walk_metastore.py")
         env = source(host, token)
         env.update({"PQB_CONFIG_FILE": "/dev/null"})
-        with daemon(env) as env:
-            status, out, err = (
-                local[sys.executable][script, "--pqbench", PQ_BENCH, "--fan-out", "64"]
-            ).run(retcode=None, env=env)
+        status, out, err = (
+            local[sys.executable][script, "--pqbench", PQ_BENCH, "--fan-out", "64"]
+        ).run(retcode=None, env=env)
         self.assertEqual(status, 0, f"walk stderr: {err}")
         self.assertIn("walk: 1 catalog,", out, "the walk did not finish")
         print(out, end="")
@@ -485,7 +497,7 @@ class LiveE2E(unittest.TestCase):
         host = self.require_host()
         token = self.require_token(host)
         for endpoint, iceberg in [
-            (unity_endpoint(host), False),
+            (catalog_endpoint(host), False),
             (iceberg_endpoint(host), True),
         ]:
             env = {"PQB_ENDPOINT": endpoint, "PQB_TOKEN": token}
@@ -814,20 +826,24 @@ class LiveE2E(unittest.TestCase):
             names.append(resource_id(record))
         self.assertEqual(names, DBX_SAMPLES_SCHEMAS)
 
-    # A missing bearer is rejected by Unity with 401.
+    # A missing bearer is rejected by Unity with 401, through the proxy: no
+    # cached entry answers a request that carries no other caller's token.
     def test_metastore_get_rejects_a_missing_token(self):
         host = self.require_host()
         stderr = self.assert_fails(
-            ["get", "metastore"], env={"PQB_ENDPOINT": unity_endpoint(host)}
+            ["get", "metastore"], env={"PQB_ENDPOINT": catalog_endpoint(host)}
         )
         self.assertIn("401", stderr)
 
-    # An invalid bearer is rejected by Unity with 401.
+    # An invalid bearer is rejected by Unity with 401, through the proxy.
     def test_metastore_get_rejects_an_invalid_token(self):
         host = self.require_host()
         stderr = self.assert_fails(
             ["get", "metastore"],
-            env={"PQB_ENDPOINT": unity_endpoint(host), "PQB_TOKEN": "not-a-real-token"},
+            env={
+                "PQB_ENDPOINT": catalog_endpoint(host),
+                "PQB_TOKEN": "not-a-real-token",
+            },
         )
         self.assertIn("401", stderr)
 
@@ -889,10 +905,17 @@ def main() -> int:
         print(f"no test matches {args.pattern!r}", file=sys.stderr)
         return 1
     host = environment("DBX_HOST")
-    if host:
-        # Mint once; the forked workers inherit the bearer.
-        any_token(host)
-    return 0 if run_parallel(names) else 1
+    if not host:
+        return 0 if run_parallel(names) else 1
+    # Mint once; the forked workers inherit the bearer.
+    any_token(host)
+    # One proxy for the whole run: the tests share its cache and its one pacer.
+    proxy, endpoint = start_proxy(host)
+    try:
+        os.environ["PQB_E2E_PROXY"] = endpoint
+        return 0 if run_parallel(names) else 1
+    finally:
+        terminate_proxy(proxy)
 
 
 if __name__ == "__main__":

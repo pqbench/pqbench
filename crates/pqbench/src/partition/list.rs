@@ -1,6 +1,6 @@
 //! `partition::list`: a table's partitions, from one pass over its files.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fmt::Write;
 
@@ -49,17 +49,18 @@ impl std::error::Error for Error {
 
 /// List a table's partitions, sorted by name.
 ///
-/// The snapshot's active files are read once — for Delta the checkpoint and
-/// the commits after it, without the per-column statistics — and each file is
-/// folded into its partition as it arrives, so the run holds one accumulator
-/// per partition and one log batch, not the table's files. A table that fails
-/// mid-read yields no partitions rather than partial ones.
+/// The snapshot's files are read once — the Delta scan and the retained
+/// tombstones — and each file is folded into its partition as it arrives, so the
+/// run holds one accumulator per partition and one log batch, not the table's
+/// files. A table that fails mid-read yields no partitions rather than partial
+/// ones.
 ///
-/// The removed files are read first (for Delta the `remove` actions, a second
-/// read of the log projected to them) and kept as a path hash, a partition and
-/// a size each; an active file under the same path cancels its tombstone, so
-/// a deletion-vector update is not counted as removed. A partition that holds
-/// only removed files is listed with no files.
+/// A removed file is kept as a path hash, a partition and a size each; the
+/// active paths are kept alongside, and a tombstone whose path is active is
+/// dropped, so a deletion-vector update is not counted as removed. The two
+/// kinds can arrive in either order: the decision waits for the end of the
+/// stream rather than the order of the entries. A partition that holds only
+/// removed files is listed with no files.
 ///
 /// The delete files follow the active ones: a merge-on-read table's position
 /// and equality deletes are counted in the partition they narrow, and mixed
@@ -74,57 +75,64 @@ pub async fn list(lake: &Lake, table: &v1::Table) -> Result<Vec<v1::Partition>, 
     let uri = table.uri.as_deref().ok_or_else(|| {
         Error::Invalid("a table record has no storage path; run `pqbench get table` first".into())
     })?;
-    let request = crate::table::LoadRequest::new(uri.to_string(), table.snapshot_version)
-        .with_file_stats(false);
-    let mut entries = crate::table::stream_snapshot_files(lake, &request)
+    let request = crate::table::LoadRequest::new(uri.to_string(), table.snapshot_version);
+    let walk = crate::table::stream_snapshot_files(lake, &request)
         .await
-        .map_err(Error::Table)?;
-    let mut removed: HashMap<u64, Option<(PartitionValues, u64)>> = HashMap::new();
-    let mut partitions: HashMap<PartitionValues, Fold> = HashMap::new();
-    while let Some(entry) = entries.try_next().await.map_err(Error::Table)? {
-        match entry {
-            SnapshotFile::Removed(file) => {
-                let size = file.size_bytes.unwrap_or_default();
-                removed
-                    .entry(path_hash(&file.path))
-                    .or_insert(Some((file.partition_values, size)));
-            }
-            SnapshotFile::Active(file) => {
-                let size_bytes = file.size_bytes.ok_or_else(|| {
-                    let name = v1::name::table_file_name(&table.name, &file.path);
-                    Error::Invalid(format!("the log gives no size for {name}"))
-                })?;
-                let v1::TableFile {
-                    blob,
-                    path,
-                    modification_time,
-                    partition_values,
-                    stats,
-                    ..
-                } = file;
-                let reference = v1::TableFile {
-                    blob,
-                    path,
-                    size_bytes: Some(size_bytes),
-                    modification_time,
-                    ..v1::TableFile::default()
-                };
-                if let Some(slot) = removed.get_mut(&path_hash(&reference.path)) {
-                    *slot = None;
+        .map_err(Error::Table)?
+        .map_err(Error::Table)
+        .try_fold(Walk::default(), |mut walk, entry| async move {
+            match entry {
+                SnapshotFile::Removed(file) => {
+                    let size_bytes = file.size_bytes.unwrap_or_default();
+                    walk.removed
+                        .entry(path_hash(&file.path))
+                        .or_insert((file.partition_values, size_bytes));
                 }
-                let record_count = stats.map(|stats| stats.record_count);
-                partition_fold(&mut partitions, partition_values, &table.partition_columns)?
+                SnapshotFile::Active(file) => {
+                    let size_bytes = file.size_bytes.ok_or_else(|| {
+                        let name = v1::name::table_file_name(&table.name, &file.path);
+                        Error::Invalid(format!("the log gives no size for {name}"))
+                    })?;
+                    let v1::TableFile {
+                        blob,
+                        path,
+                        modification_time,
+                        partition_values,
+                        stats,
+                        ..
+                    } = file;
+                    let reference = v1::TableFile {
+                        blob,
+                        path,
+                        size_bytes: Some(size_bytes),
+                        modification_time,
+                        ..v1::TableFile::default()
+                    };
+                    walk.active_paths.insert(path_hash(&reference.path));
+                    let record_count = stats.map(|stats| stats.record_count);
+                    partition_fold(
+                        &mut walk.partitions,
+                        partition_values,
+                        &table.partition_columns,
+                    )?
                     .add(reference, record_count);
+                }
+                SnapshotFile::Delete(mut file) => {
+                    let values = std::mem::take(&mut file.partition_values);
+                    partition_fold(&mut walk.partitions, values, &table.partition_columns)?
+                        .add_delete(&file);
+                }
             }
-            SnapshotFile::Delete(mut file) => {
-                let values = std::mem::take(&mut file.partition_values);
-                partition_fold(&mut partitions, values, &table.partition_columns)?
-                    .add_delete(&file);
-            }
-        }
-    }
-    for (hash, slot) in removed {
-        if let Some((values, size_bytes)) = slot {
+            Ok(walk)
+        })
+        .await?;
+    let Walk {
+        active_paths,
+        removed,
+        mut partitions,
+    } = walk;
+    for (hash, (values, size_bytes)) in removed {
+        if !active_paths.contains(&hash) {
             partition_fold(&mut partitions, values, &table.partition_columns)?.add_removed(
                 1,
                 size_bytes,
@@ -138,6 +146,15 @@ pub async fn list(lake: &Lake, table: &v1::Table) -> Result<Vec<v1::Partition>, 
         .collect();
     records.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     Ok(records)
+}
+
+/// The fold's running state: the active paths already seen, the tombstones not
+/// yet cancelled, and each partition's totals.
+#[derive(Default)]
+struct Walk {
+    active_paths: HashSet<u64>,
+    removed: HashMap<u64, (PartitionValues, u64)>,
+    partitions: HashMap<PartitionValues, Fold>,
 }
 
 fn partition_fold<'a>(

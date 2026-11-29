@@ -218,8 +218,8 @@ impl Stores {
     }
 
     /// The bucket-rooted store for `url`, on the one shared client, for a caller
-    /// that opens the store itself: the Delta path hands it to delta-rs instead
-    /// of letting delta-rs build a native-roots client per table.
+    /// that opens the store itself: the Delta path hands it to the kernel's
+    /// engine instead of letting the engine build its own client per table.
     pub(crate) fn root_store(
         &self,
         url: &Url,
@@ -496,17 +496,16 @@ async fn match_objects(store: &dyn ObjectStore, mask: &str) -> Result<Vec<String
     let pattern = super::super::api::KeyPattern::parse(mask)?;
     let directory = pattern.prefix();
     let prefix = ::object_store::path::Path::from(directory);
-    let mut objects = store.list((!directory.is_empty()).then_some(&prefix));
-    let mut result = Vec::new();
-    while let Some(object) = objects
-        .try_next()
-        .await
-        .map_err(|e| Error::Store(Box::new(e)))?
-    {
-        if pattern.matches(object.location.as_ref()) {
-            result.push(object.location.to_string());
-        }
-    }
+    let mut result: Vec<String> = store
+        .list((!directory.is_empty()).then_some(&prefix))
+        .map_err(|e| Error::Store(Box::new(e)))
+        .try_filter_map(|object| {
+            std::future::ready(Ok(pattern
+                .matches(object.location.as_ref())
+                .then(|| object.location.to_string())))
+        })
+        .try_collect()
+        .await?;
     result.sort();
     result.dedup();
     if result.is_empty() {

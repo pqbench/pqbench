@@ -8,11 +8,12 @@
 #     | list columns | summarize columns | format --html
 #
 # The catalog levels fan out — one Unity Catalog request per record — and
-# Databricks rate-limits REST calls. `daemon start` owns those requests and
-# paces them at 15/s, the catalog's per-endpoint ceiling, so no `ratelimit`
-# stage is needed. The same daemon shares the vended lease with `list files`
-# and `list columns`; the storage levels read object storage, not the catalog.
-# The last two stages fold the measured columns into the sample-weighted rows
+# Databricks rate-limits REST calls. A level does not pace itself: `pqbench` is
+# a plain HTTP client, and pacing and caching belong to `pqbench proxy` — one
+# pacer and one cache for every stage of the walk (15/s by default, the
+# catalog's per-endpoint ceiling). Each storage level resolves the vended lease
+# it reads under, and the proxy caches it for the next one. The last two stages
+# fold the measured columns into the sample-weighted rows
 # and draw the treemap page, so one pass covers the whole
 # `list columns | summarize columns | format --html` pipeline.
 #
@@ -49,12 +50,13 @@
 #   scripts/dbx-walk.sh
 #   PQB_WALK_DIALECT=iceberg scripts/dbx-walk.sh
 #
-# The table stages keep a small fan-out on top of the daemon's pace: the daemon
-# serializes the catalog calls, so more refs in flight only queue.
+# The table stages keep a small fan-out: a run that puts `pqbench proxy` in
+# front of the endpoint queues behind its one pacer, so more refs in flight
+# only wait.
 #
 # Tunables (environment): PQB, PQB_WALK_RETRIES, PQB_WALK_CATALOG,
 # PQB_WALK_DIALECT, PQB_WALK_FAN_OUT, PQB_WALK_PAGE, PQB_WALK_ICEBERG_PAGE,
-# PQB_ENDPOINT, PQB_TOKEN, PQB_DAEMON_SOCK, AWS_REGION.
+# PQB_ENDPOINT, PQB_TOKEN, AWS_REGION.
 
 set -euo pipefail
 
@@ -66,14 +68,15 @@ FAN_OUT="${PQB_WALK_FAN_OUT:-8}"
 REGION="${AWS_REGION:-us-east-2}"
 
 WORK="$(mktemp -d)"
+PROXY_PID=""
 
-# Stop both identities' daemons, then drop the working tree.
+# Stop the proxy and drop the working tree.
 cleanup() {
-    rm -rf "$WORK"
-    "$PQB" daemon stop >/dev/null 2>&1 || true
-    if [ "${ICEBERG_ENDPOINT:-}" ]; then
-        "$PQB" daemon stop --table-format iceberg --endpoint "$ICEBERG_ENDPOINT" >/dev/null 2>&1 || true
+    if [ -n "$PROXY_PID" ]; then
+        kill "$PROXY_PID" 2>/dev/null || true
+        wait "$PROXY_PID" 2>/dev/null || true
     fi
+    rm -rf "$WORK"
 }
 trap cleanup EXIT
 
@@ -222,14 +225,16 @@ main() {
     fi
     export PQB_ENDPOINT PQB_TOKEN AWS_REGION="$REGION" PQB_TABLE_FORMAT=unity
     unset PQB_PROFILE PQB_CONFIG_FILE
+    exec 3< <("$PQB" proxy --endpoint "$PQB_ENDPOINT")
+    PROXY_PID=$!
+    IFS= read -r PQB_ENDPOINT <&3
+    exec 3<&-
+    [ -n "$PQB_ENDPOINT" ] || {
+        echo "pqbench proxy printed no endpoint" >&2
+        return 1
+    }
+    export PQB_ENDPOINT
     ICEBERG_ENDPOINT="${PQB_ENDPOINT%/}/iceberg-rest/v1/catalogs/$CATALOG"
-
-    # One daemon per identity: the Unity pass and the Iceberg pass speak
-    # different dialects, so each gets its own socket and cache.
-    "$PQB" daemon start
-    if [ "$DIALECT" != "unity" ]; then
-        "$PQB" daemon start --table-format iceberg --endpoint "$ICEBERG_ENDPOINT"
-    fi
 
     case "$DIALECT" in
         unity) retry walk_unity ;;

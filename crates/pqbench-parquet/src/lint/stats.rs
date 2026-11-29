@@ -12,7 +12,7 @@ use crate::v1;
 
 use super::control::Measurement;
 use super::writer::Writer;
-use super::{ColumnSample, Error, Finding, RemedyAdvice};
+use super::{remedy_table, ColumnSample, Error, Finding, RemedyAdvice};
 
 /// The rule id a suggestion carries.
 pub const STATS_TRUNCATED_RULE: &str = "stats-truncated";
@@ -72,27 +72,32 @@ fn measure(sample: &ColumnSample<'_>) -> Result<Option<Measurement>, Error> {
 /// which costs the pruning they exist for. That engine's remedy says so rather
 /// than naming a setting that does not exist.
 fn remedies() -> Vec<v1::Remedy> {
-    vec![
-        v1::Remedy::new(
+    remedy_table([
+        (
             "spark",
-            "spark.hadoop.parquet.statistics.truncate.length=64",
+            "spark.hadoop.parquet.statistics.truncate.length=64".to_string(),
         ),
-        v1::Remedy::new(
+        (
             "pyarrow",
             "no truncation length in Arrow C++: stats are written in full; \
-             write_statistics=False drops them (and the pruning)",
+             write_statistics=False drops them (and the pruning)"
+                .to_string(),
         ),
-        v1::Remedy::new("parquet-rs", "set_statistics_truncate_length(Some(64))"),
-        v1::Remedy::new(
+        (
+            "parquet-rs",
+            "set_statistics_truncate_length(Some(64))".to_string(),
+        ),
+        (
             "delta",
-            "spark.hadoop.parquet.statistics.truncate.length=64",
+            "spark.hadoop.parquet.statistics.truncate.length=64".to_string(),
         ),
-        v1::Remedy::new(
+        (
             "iceberg",
             "no truncation length in Iceberg: write.parquet.stats-enabled.column.<column>=false \
-             drops them (and the pruning)",
+             drops them (and the pruning)"
+                .to_string(),
         ),
-    ]
+    ])
 }
 
 #[cfg(test)]

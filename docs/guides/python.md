@@ -190,7 +190,6 @@ import subprocess
 PQB = "pqbench"
 script = f"""
 set -euo pipefail
-{PQB} daemon start
 {PQB} list catalogs \
   | {PQB} list schemas \
   | {PQB} list tables \
@@ -202,14 +201,24 @@ mv .files.jsonl.zst files.jsonl.zst
 subprocess.run(["bash", "-o", "pipefail", "-c", script], check=True)
 ```
 
-The daemon makes the catalog requests for `list schemas`, `list tables`, and
-`get table`, and paces them at 15/s. The catalog endpoints allow about 15
-requests per second, and every record at these levels is one request. Without
-a daemon each level makes its own request. The storage-reading stages resolve
-the table's vended lease themselves — through the daemon when one is running,
-else directly from the catalog — and the lease never rides a document. The
-hidden temp name plus `mv` keeps a reader from seeing a partial file; it is
-required only when something reads the directory while the pipeline runs.
+Each stage makes its own catalog requests for `list schemas`, `list tables`,
+and `get table`, and one `pqbench proxy` in front of the endpoint paces them at
+15/s: the catalog endpoints allow about 15 requests per second, and every
+record at these levels is one request. Start the proxy and export the URL it
+prints as `PQB_ENDPOINT` before the pipeline runs — every stage then shares its
+pacer and its cache, so a catalog page two stages ask for costs one upstream
+call:
+
+```console no-run
+$ export PQB_ENDPOINT="$(pqbench proxy --endpoint "$UNITY_ENDPOINT")"
+```
+
+The storage-reading stages resolve the table's vended lease
+themselves — a direct catalog call, with no in-process cache — and the lease
+never rides a document. Behind the proxy the lease is cached once for the
+whole pipeline. The hidden temp name plus `mv` keeps a reader
+from seeing a partial file; it is required only when something reads the
+directory while the pipeline runs.
 
 ## Read the stream
 

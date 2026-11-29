@@ -1,7 +1,7 @@
 //! Every `pqbench` integration test, as one Cargo test target.
 //!
 //! Cargo gives each `tests/*.rs` file its own target, and each target statically
-//! links the whole dependency graph (arrow, parquet, deltalake, the AWS SDK).
+//! links the whole dependency graph (arrow, parquet, delta_kernel, the AWS SDK).
 //! One target links that graph once instead of once per file, which is what
 //! keeps `make check` fast. `autotests = false` in `Cargo.toml` stops Cargo
 //! from also building the individual files as targets.

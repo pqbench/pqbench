@@ -12,8 +12,8 @@
 //! `PQB_*`, then `DATABRICKS_*`, then `~/.pqbenchrc`. A workspace configured
 //! with a service principal's client id and secret and no static token mints
 //! its bearer for the export, so the shell carries a token that works now. The
-//! secret is never printed: the daemon that needs to refresh the token reads
-//! the client credentials from the configuration itself. A notebook kernel's
+//! secret is never printed: a later `pqbench` run reads the client credentials
+//! from the configuration and mints its own bearer. A notebook kernel's
 //! `dbutils` workspace is not visible to a subprocess, so a notebook exports
 //! `DATABRICKS_*` from it first. `AWS_REGION` comes from the flag or the
 //! environment; the vended lease carries none.

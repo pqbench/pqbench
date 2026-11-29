@@ -6,11 +6,22 @@
 //! base (`{root}/v1` or `{root}/v1/{prefix}`), so the commands append
 //! `/namespaces…` directly.
 
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+
 use crate::v1::CatalogType;
 
-// A name segment and a query value encode the same way, and a name is only
-// encoded segments, so the one encoder lives with the names.
-pub(crate) use pqbench_model_v1::name::encode;
+/// The RFC 3986 unreserved set: a catalog name segment and a query value keep
+/// `A-Z a-z 0-9 - . _ ~` and percent-encode everything else as UTF-8 bytes.
+const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+/// One catalog name segment or query value, percent-encoded.
+pub(crate) fn encode(value: &str) -> String {
+    utf8_percent_encode(value, UNRESERVED).to_string()
+}
 
 /// The workspace root an endpoint of either dialect names: an Iceberg REST
 /// catalog base was built from it (`{root}/iceberg-rest/v1[/{prefix}]`), and a
@@ -78,7 +89,21 @@ pub(crate) fn catalog_type(kind: &str) -> Option<CatalogType> {
 
 #[cfg(test)]
 mod tests {
-    use super::iceberg_catalog;
+    use super::{encode, iceberg_catalog};
+
+    /// The encoder keeps RFC 3986's unreserved characters and encodes the rest
+    /// as uppercase UTF-8 percent triplets, so it round-trips through the wire
+    /// model's decoder.
+    #[test]
+    fn a_segment_keeps_unreserved_characters_and_encodes_the_rest() {
+        assert_eq!(encode("dbx_samples-1.2~3"), "dbx_samples-1.2~3");
+        assert_eq!(encode("a b/c"), "a%20b%2Fc");
+        assert_eq!(encode("é"), "%C3%A9");
+        assert_eq!(
+            pqbench_model_v1::name::decode(&encode("catalog.with/slash ünïcode")),
+            "catalog.with/slash ünïcode"
+        );
+    }
 
     #[test]
     fn iceberg_catalog_reads_the_prefix_or_defaults() {

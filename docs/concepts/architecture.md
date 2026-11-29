@@ -18,24 +18,31 @@ tidyings; this page covers structure.
   read object storage, Delta, Iceberg, or Unity, their domain types, and the
   network third-party adapters.
 - `crates/pqbench-cli` — a thin wrapper: argument parsing, the JSON documents,
-  and output formatting. No command logic.
-- `crates/pqbench-driver` — the partition-version state driver, a separate
-  process (`pqbench-driver`) with its own socket and store. Its engine holds
-  the map of partition versions and the driver runs the pqbench commands that
-  move them; the CLI reads the map through `PQB_DRIVER_SOCK`.
+  and output formatting. No command logic. `pqbench proxy` is the one command
+  that serves instead of walking: a local caching, pacing reverse proxy in
+  front of the configured endpoint.
+- `crates/pqbench-driver` — a stateless runner (`pqbench-driver`) that writes
+  two plain bash scripts into a store and runs them with bounded concurrency:
+  `walk.sh` lists partitions, and `process-partition.sh` processes one. The
+  result directories are the state; the CLI reads them through
+  `PQB_DRIVER_STORE`. A run that reaches a catalog starts one `pqbench proxy`
+  from the same pinned image and points both scripts at it.
 
 ## Commands
 
 The walk's resource commands (`metastore`, `catalog`, `schema`, `table`,
 `file`) are folders — one per resource, with a subcommand folder per verb. The
-`credentials` folder is the vending implementation behind the daemon, not
-a walk stage. The measurement commands (`bytemass`, `compression`, `lz`) keep an
+`credentials` folder is the vending implementation a storage level calls, not a
+walk stage. The measurement commands (`bytemass`, `compression`, `lz`) keep an
 `api.rs` and split the implementation across named modules; `profile`, `diff`,
 and `skill` are single modules, and `summarize` is a small folder;
 the library's `viz` renders the HTML page. The shared support (`report`, `mass`, `stats`, `time`, `config`,
-`dialect`, `http`, `capability`, `codecs`) sits at the crate root. The CLI
-adds the `daemon` command and its socket client; the library never opens a
-socket.
+`dialect`, `http`, `capability`, `codecs`) sits at the crate root. The
+CLI adds the credential resolution (`credentials.rs`) and the proxy
+(`proxy.rs`); the library opens no socket and starts no thread, and a
+`Workspace` is a plain HTTP client. Every command is stateless: it asks the
+catalog for a table's vended lease when it reads that table, and `pqbench
+proxy` is the one place that caches.
 
 ```text
 crates/pqbench/src/
@@ -48,8 +55,7 @@ crates/pqbench/src/
 
 crates/pqbench-parquet/src/
   lint/, compression/, profile.rs, codecs.rs, mass.rs, diff.rs
-  third_party/
-    <codec>/{api.rs, impl.rs, mod.rs}
+  footer.rs, pages.rs, bytemass/
 ```
 
 - `api.rs` — the command's public entry point and the few helpers a caller
@@ -75,39 +81,53 @@ schema, table, file. Each level's `list` module lists that level's resources
 (the parent rides the argument, or parent refs on standard input); `get` reads
 one resource.
 
-## Partition-version states
+## The proxy
 
-`pqbench-driver` moves each `PartitionVersion` through the pipeline one command
-at a time, and a price with nothing left to read stops it there.
+One process's rate limit is not a catalog's: Unity caps REST calls per
+endpoint, and a pipeline of stages — or a fan-out of `pqbench-driver`
+workers — is many processes. `pqbench proxy` is the one place that turns those
+processes into one client: it serves the configured endpoint on a local port,
+caches the `200` answers it may cache, and spaces the rest through one pacer.
+
+It is a reverse proxy and nothing else. The cache key is the method, the path,
+the `Authorization` header, and the body, so one caller's bearer never answers
+another's request; concurrent misses for one key coalesce onto one upstream
+call. The core stays a plain HTTP client with no rate limiter and no
+cross-process state, which is what keeps it testable and dependency-light; a
+caller that wants pacing or sharing points `PQB_ENDPOINT` at the proxy's URL.
+
+## The driver's scripts
+
+`pqbench-driver run` writes `{store}/walk.sh` and
+`{store}/process-partition.sh`, runs the walk, and runs the processor once per
+partition with `--jobs` at a time. There is no socket, map, state machine,
+retry, or checkpoint: a version's `_etag` and `_last_processed_time` are the
+state, and the script is the transition. The driver runs on one thread: it
+starts child processes, polls them, and sleeps briefly between polls.
 
 ```mermaid
-stateDiagram-v2
-    [*] --> Pending
-    Pending --> Pricing: price
-    Pricing --> Priced: priced
-    Priced --> Downloading: download sample
-    Downloading --> Downloaded
-    Downloaded --> Bytemassing
-    Bytemassing --> Bytemassed
-    Bytemassed --> Linting: list suggestions
-    Linting --> Listed
-    Listed --> Verifying: get suggestion
-    Verifying --> UpToDate: verified
-    Pricing --> UpToDate: archived
-    Pricing --> Pending: failed (backoff)
-    Downloading --> Pending: failed (backoff)
-    Bytemassing --> Pending: failed (backoff)
-    Linting --> Pending: failed (backoff)
-    Verifying --> Pending: failed (backoff)
-    Pending --> Failed: six failures (quarantined)
-    Pending --> [*]: purged
-    Failed --> [*]: a new etag is a new version
-    note right of Failed
-        Terminal: a quarantined version is never scheduled
-        again and a restart keeps it that way. The etag's
-        replacement is a new version, which starts at Pending.
-    end note
+flowchart TD
+    A[pqbench-driver run] --> B[store/walk.sh]
+    B --> C[partitions.ndjson.zst]
+    C --> D{_etag matches and<br/>_last_processed_time exists?}
+    D -- yes --> E[instant no-op]
+    D -- no --> F[store/process-partition.sh<br/>DIR PARTITION SAMPLE ETAG]
+    F --> G[DIR.stage.pid]
+    G --> H[get partition-price<br/>list suggestions<br/>download / bytemass / get suggestion]
+    H --> I[write _etag and _last_processed_time]
+    I --> J[atomic mv DIR.stage.pid to DIR]
+    J --> K[results/partition/etag]
+    F -- fails --> L[DIR.failed/partition.ndjson<br/>DIR.failed/sample.ndjson]
+    L --> M[bash -x process-partition.sh ...]
+    M --> F
 ```
+
+A walk that names an etag already done spawns nothing. A changed etag is a new
+directory, and the pruner removes the old one. A failed partition keeps its
+inputs in `{dir}.failed/` and names the exact `bash -x` command that fixes it;
+running that script by hand writes `{dir}` and removes `{dir}.failed/`, so the
+next driver run is a no-op. A step that outlives `step-timeout` kills the
+script's whole process group.
 
 ## Interfaces
 
@@ -125,6 +145,9 @@ stateDiagram-v2
 - One folder per third-party crate: `api.rs` is the isolated surface; `impl.rs`
   and its `impl/` submodules are the only code that names the crate. Feature
   flags live only under `impl`, enforced by `scripts/check_isolation.sh`.
+- Only `crates/pqbench` — the network half — has such folders. The local
+  Parquet crate depends on `parquet` and its codecs directly, with no feature
+  flag to isolate.
 - An adapter wraps a third-party crate and nothing else: no domain types, no
   other modules of the crate.
 - Protocol code we speak ourselves is not third-party code, even when it runs

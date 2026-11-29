@@ -20,7 +20,7 @@ this page makes, and the reason it exists.
 
 A resource is addressable: it has a `name`, one canonical parent, and
 `Get`/`List`. A value type has no identity and is carried inside a resource —
-`FileStats` in a `TableFile`, `LogAction` in a `Commit`, `DeclaredColumn` in a
+`FileStats` in a `TableFile`, `DeclaredColumn` in a
 `Table`. A document is neither: it is the body of a custom method's request or
 response, such as a `ReportRow` or a `ColumnMass`.
 
@@ -62,7 +62,6 @@ graph TD
     Schema --> Table
     Table --> TableFile
     Table --> Partition
-    Table --> Commit
     TableFile --> Blob
     Partition --> PartitionPrice
     Partition --> PartitionVersion
@@ -77,7 +76,7 @@ graph TD
 | `Catalog` | `Metastore` |
 | `Schema` | `Catalog` |
 | `Table` | `Schema` |
-| `TableFile`, `Partition`, `Commit` | `Table` |
+| `TableFile`, `Partition` | `Table` |
 | `PartitionPrice`, `PartitionVersion` | `Partition` |
 | `PartitionStats` | `Catalog`, `Schema` or `Table` (one pattern each, AIP-122) |
 | `Column` | `Blob` |
@@ -119,7 +118,7 @@ Two consequences:
   the unit the logs already store, so a record passes it through, rather than
   AIP-142's RFC-3339 string. A span is `_duration`. A half-open window is
   `[start_time, end_time)` (AIP-145).
-- A range is `first_values`/`last_values`, inclusive, never `min`/`max`
+- A range names its ends `first`/`last`, inclusive, never `min`/`max`
   (AIP-145). A footer that spells them `min`/`max` keeps that spelling, with an
   `aipnaming: allow(aip-145/ranges)` and the reason.
 - A field is a noun, not a verb (AIP-140), and a `bool` carries no verb prefix.
@@ -151,9 +150,9 @@ Two consequences:
   and there is no generator to read them. The AIP *shape* (names, patterns,
   field names) still applies.
 - Credentials are session state, never resource data. A reader resolves the
-  table's vended lease itself — through the daemon or directly from the
-  catalog — and holds it in memory; a `Table` or `TableFile` document carries
-  no keys.
+  table's vended lease itself — a direct catalog call, with no in-process
+  cache — and holds it in memory; a `Table` or `TableFile` document carries no
+  keys.
 - A table references a blob through the `TableFile` association, not as its
   parent (AIP-124).
 

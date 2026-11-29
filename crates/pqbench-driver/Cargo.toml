@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Partition-version state driver for pqbench."
+description = "A stateless, bounded-concurrency runner for pqbench partitions."
 
 [[bin]]
 name = "pqbench-driver"
@@ -16,18 +16,15 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
-# The wire types and the local Parquet work only: the driver runs the commands,
-# which reach storage themselves, so it never links deltalake, the AWS SDK, or
-# iceberg.
+# The wire types only: the runner writes two bash scripts and runs them, so it
+# never links storage, a catalog, or a compression codec.
 pqbench-model-v1 = { workspace = true }
-pqbench-parquet = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
 libc = "0.2"
 serde = { version = "1.0.229", features = ["derive"] }
-# `raw_value`: a version's stored results cross the socket as the bytes they
+# `raw_value`: a version's stored results cross to the CLI as the bytes they
 # were read from, not as a parsed tree.
 serde_json = { version = "1.0.151", features = ["raw_value"] }
-tokio = { version = "1", features = ["rt", "macros", "io-util", "net", "process", "signal", "sync", "time"] }
 
 [dev-dependencies]
 tempfile = "3"

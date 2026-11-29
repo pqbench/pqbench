@@ -6,8 +6,10 @@
 //! client secret nor the token ever reaches the output.
 
 use std::io::{Read, Write};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex};
+
+use crate::common::pqbench;
 
 /// One request the fake endpoint answered: its path, and the bearer it carried.
 #[derive(Clone)]
@@ -85,19 +87,11 @@ fn workspace(answer: Answer) -> (String, Arc<Mutex<Vec<Received>>>) {
     (address, reads)
 }
 
-/// `pqbench` with no profile and no config file, so only the test's own
-/// variables resolve it.
-fn pqbench() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_pqbench"));
-    command.env_remove("PQB_PROFILE");
-    command.env("PQB_CONFIG_FILE", "/dev/null");
-    command
-}
-
 /// Run one command with the test's environment and no stdin.
 fn run(args: &[&str], env: &[(&str, &str)]) -> Output {
     pqbench()
         .args(args)
+        .env("PQB_CONFIG_FILE", "/dev/null")
         .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

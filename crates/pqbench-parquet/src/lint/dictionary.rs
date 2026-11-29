@@ -16,7 +16,7 @@ use crate::v1;
 use super::control::{self, Arm, Measurement};
 use super::price::Values;
 use super::writer::Writer;
-use super::{ColumnSample, Error, Finding, RemedyAdvice};
+use super::{remedy_table, ColumnSample, Error, Finding, RemedyAdvice};
 
 /// The rule id a suggestion carries.
 pub const DICTIONARY_UNIQUE_RULE: &str = "dictionary-unique";
@@ -161,51 +161,54 @@ fn sheet<'a>(sample: &ColumnSample<'a>, dictionary: bool) -> Option<Arm<'a>> {
 
 /// The settings that disable one column's dictionary, one per engine.
 fn unique_remedies(leaf: &str) -> Vec<v1::Remedy> {
-    vec![
-        v1::Remedy::new(
+    remedy_table([
+        (
             "spark",
             format!("spark.hadoop.parquet.enable.dictionary#{leaf}=false"),
         ),
-        v1::Remedy::new(
+        (
             "pyarrow",
             format!(
                 "use_dictionary=[<other columns>] (leave {} out)",
                 super::py_string(leaf)
             ),
         ),
-        v1::Remedy::new(
+        (
             "parquet-rs",
             format!("set_column_dictionary_enabled({leaf:?}, false)"),
         ),
-        v1::Remedy::new("iceberg", "write.parquet.dict-size-bytes=8192"),
-        v1::Remedy::new(
+        ("iceberg", "write.parquet.dict-size-bytes=8192".to_string()),
+        (
             "duckdb",
-            "no per-column switch: DuckDB enables the dictionary itself when it pays",
+            "no per-column switch: DuckDB enables the dictionary itself when it pays".to_string(),
         ),
-    ]
+    ])
 }
 
 /// The settings that enable one column's dictionary, one per engine.
 fn missing_remedies(leaf: &str) -> Vec<v1::Remedy> {
-    vec![
-        v1::Remedy::new(
+    remedy_table([
+        (
             "spark",
             format!("spark.hadoop.parquet.enable.dictionary#{leaf}=true"),
         ),
-        v1::Remedy::new(
+        (
             "pyarrow",
             format!("use_dictionary=[{}]", super::py_string(leaf)),
         ),
-        v1::Remedy::new(
+        (
             "parquet-rs",
             format!("set_column_dictionary_enabled({leaf:?}, true)"),
         ),
-        v1::Remedy::new("iceberg", "write.parquet.dict-size-bytes=2097152"),
-        v1::Remedy::new(
-            "duckdb",
-            "no per-column switch: DuckDB enables the dictionary itself when it pays",
+        (
+            "iceberg",
+            "write.parquet.dict-size-bytes=2097152".to_string(),
         ),
-    ]
+        (
+            "duckdb",
+            "no per-column switch: DuckDB enables the dictionary itself when it pays".to_string(),
+        ),
+    ])
 }
 
 #[cfg(test)]

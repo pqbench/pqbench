@@ -86,7 +86,6 @@ Both passes must fold to the same rows, and the script fails when the two
 summaries differ.
 
 ```console no-run
-$ pqb daemon start
 $ pqb list catalogs \
 >   | pqb list schemas \
 >   | pqb list tables \
