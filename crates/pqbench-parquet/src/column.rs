@@ -1,9 +1,8 @@
-//! The scalar column-reader loop shared by `profile` and `lint`.
+//! The scalar column-reader loop used by `lint`.
 //!
 //! A leaf's values are read in batches through a `ColumnReaderImpl`, with one
 //! definition level per value and, for a repeated leaf, one repetition level
-//! per record. Both readers need the same loop; only what they do with each
-//! cell differs.
+//! per record. The decoder walks each cell through this one loop.
 
 use parquet::column::reader::ColumnReaderImpl;
 use parquet::data_type::DataType;

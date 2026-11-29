@@ -110,18 +110,6 @@ fn bytemass_table_format_lists_columns() {
 }
 
 #[test]
-fn profile_table_format_lists_columns() {
-    let stdout = table(&["profile", parquet_fixture(), "--rows", "first:64"]);
-    assert!(stdout.contains("column"), "{stdout}");
-    assert!(stdout.contains("ndv"), "{stdout}");
-    assert!(stdout.contains("url_encoded"), "{stdout}");
-    assert!(
-        !stdout.contains("{\"kind\""),
-        "table must not carry NDJSON: {stdout}"
-    );
-}
-
-#[test]
 fn mass_rows_render_as_a_column_mass_table() {
     let document = concat!(
         r#"{"table":"catalogs/shop/schemas/sales/tables/orders","column":"id","compressed_bytes":8,"value_count":10,"bytes_per_value":0.8,"file_count":1,"storage_classes":["STANDARD"],"storage_costs":[{"storage_class":"STANDARD","dollars_per_gibibyte_per_month":0.023,"cost_per_month":0.0045}]}"#,

@@ -591,38 +591,6 @@ impl Row for ColumnSweepRow {
     }
 }
 
-/// One column-profile row (`profile`).
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct ProfileRow {
-    pub name: String,
-    pub id: String,
-    #[serde(flatten)]
-    pub profile: pqbench::profile::ColumnProfile,
-}
-
-impl Row for ProfileRow {
-    const HEADER: &'static [&'static str] = &["id", "column", "kind", "values", "nulls", "ndv"];
-    const ALIGN: &[Align] = &[
-        Align::Left,
-        Align::Left,
-        Align::Left,
-        Align::Right,
-        Align::Right,
-        Align::Right,
-    ];
-
-    fn cells(&self) -> Vec<String> {
-        vec![
-            self.id.clone(),
-            self.profile.column.clone(),
-            self.profile.physical_kind.clone(),
-            self.profile.num_values.to_string(),
-            self.profile.null_count.to_string(),
-            self.profile.ndv.to_string(),
-        ]
-    }
-}
-
 impl Row for pqbench::diff::ColumnDelta {
     const HEADER: &'static [&'static str] = &[
         "column",

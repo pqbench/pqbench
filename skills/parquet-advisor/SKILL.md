@@ -2,7 +2,7 @@
 name: parquet-advisor
 description: >-
   Turns pqbench facts into write-path, table DDL, and compression-level
-  recipes (with pros and cons). Use after bytemass or profile when suggesting
+  recipes (with pros and cons). Use after bytemass or a measured suggestion when suggesting
   Parquet layout, sort keys, Iceberg/Delta DDL, ingest settings, codecs, or
   bytes-per-value improvements.
 ---
@@ -30,7 +30,6 @@ $ pqb skill parquet-advisor recipes | head -1
 | --- | --- | --- | --- |
 | L0 footer | `pqb table-file FILE | pqb bytemass` | per column: compressed/uncompressed bytes, codec, data encoding, dictionary bytes, value count, null fraction, first/last value, bytes per value, bytes per row, compression ratio | cheap (footer only) |
 | Table files | `cat TABLE.ndjson \| pqb ls files` | the table's active files (path, blob, size) | cheap (log only) |
-| L1 columns | `pqb profile FILE --rows first:8192` | physical kind, nulls, NDV, entropy, top values, min/max, string lengths, runs, monotonicity | decode |
 | L1 suggestions | `pqb list suggestions FILE \| pqb get suggestion FILE` | per column: rule, message, remedy, verified, savings_bytes — a potential rewrite, then its controlled estimate (a dictionary, a Delta encoding, zstd, a narrower type) on one representative row group | decode |
 
 Not in the CLI (do not invent measurements): ALP encoding, page/min/max
@@ -45,19 +44,17 @@ unverified).
 
 1. **Where are the bytes?** `pqb table-file FILE | pqb bytemass`. Rank columns by
    `compressed_bytes`. Do not tune a 0.2% column before the 70% column.
-2. **Column facts.** `pqb profile data.parquet --rows first:8192`.
-   Pass the same local file, or a file `list files` named from a table.
-3. **Measured suggestions.** `pqb list suggestions data.parquet | pqb get
+2. **Measured suggestions.** `pqb list suggestions data.parquet | pqb get
    suggestion data.parquet` detects rewrites on that sample (binary
    UUIDs, dictionary off) and measures each against a control written by the
    same writer at the same codec and level; `verified` says whether the
    control confirms, and only then is `savings_bytes` present.
-4. **Hypotheses** from the facts (see the table below).
-5. **Recipes** from the hypotheses: write/ingest settings, table DDL,
+3. **Hypotheses** from the facts (see the table below).
+4. **Recipes** from the hypotheses: write/ingest settings, table DDL,
    compression level. See [recipes.md](recipes.md) (`pqb skill
    parquet-advisor recipes`).
 
-Bound the search: `--rows first:8192`, at most four sort columns.
+Bound the search: at most four sort columns.
 
 ## Fact → hypothesis → recipe
 
@@ -65,16 +62,9 @@ Prioritize `optimization_value ~= byte_mass * expected_improvement`.
 
 | Finding | Hypothesis | Change to try |
 | --- | --- | --- |
-| `physical_kind` string, but `top_values` all look numeric | wrong physical type | cast the column to int64/double at ingest |
 | `get suggestion` `rule=uuid-text` verified | 36-byte UUID text | binary 16 / UUID logical type at ingest; the estimate is measured |
 | `get suggestion` `rule=dictionary-unique` verified | a dictionary page on nearly-unique values | disable the dictionary for that column; the suggestion's `remedy` names the setting for the file's `writer` (Photon forwarding is unverified); the estimate is measured |
-| `ndv <= 32` or low `ndv_ratio` with non-trivial mass | dictionary + low-cardinality sort key | enable the dictionary; sort by the column |
-| `dictionary: false` on a low-NDV column in bytemass | dictionary was off at write | enable the dictionary |
-| `monotonic` increasing, `physical_kind` integer | delta encoding / keep time order | delta encoding; keep time order |
-| high `adjacent_equal_fraction` / long `run_length_*` | already clustered; don't shuffle | codec/dict only, not a new sort |
-| `ndv_ratio ~ 1` unique id, low mass | skip; not a sort key | — |
-| high mass + high `entropy`, no structure | inherently random; codec/type only | `zstd@3` vs `snappy` |
-| huge `length_max` / `length_p90` | data-model: extract fields at ingest | representation change, not a codec fix |
+| `dictionary: false` on a low-cardinality column in bytemass | dictionary was off at write | enable the dictionary |
 | two numeric filter columns | Z-order / Hilbert | Z-order / Hilbert sort keys |
 | `compression_ratio` near 1 in bytemass | codec or representation is ineffective | cast, dict, or `zstd@3` |
 | payload dominates byte mass | do not sort by a tiny enum first | sort keys that prefix the heavy column's locality |
@@ -118,7 +108,7 @@ payload. Fix representation and order first; then pick a level.
 ## What not to do
 
 - Recommend a layout from a single number.
-- Pairwise-scan every column (`O(columns²)`); profile has no pairs.
+- Pairwise-scan every column (`O(columns²)`); the CLI has no pairwise measurement.
 - Treat sample facts as file-wide without saying `source: sample`.
 - Promise production bytes-per-value from an 8k-row sample. The sample ranks
   ideas; the production write confirms them.

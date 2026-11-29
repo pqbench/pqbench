@@ -90,7 +90,6 @@ plugins:
   - redirects:
       redirect_maps:
         "cli.md": "reference/cli.md"
-        "profile.md": "reference/profile.md"
         "diff.md": "reference/diff.md"
         "viz.md": "reference/format.md"
         "reference/viz.md": "reference/format.md"
@@ -153,7 +152,6 @@ nav:
       - reference/index.md
       - CLI: reference/cli.md
       - Documents: reference/documents.md
-      - Profile: reference/profile.md
       - Diff: reference/diff.md
       - Format: reference/format.md
       - Agent skills: reference/skill.md

@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use parquet::basic::{Compression, GzipLevel, ZstdLevel};
-use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
+use parquet::data_type::{ByteArray, ByteArrayType};
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::Type;
@@ -15,14 +15,12 @@ use parquet::schema::types::Type;
 /// The physical kind of a fixture column.
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
-    Integer,
     Bytes,
 }
 
 /// One typed fixture cell.
 pub(crate) enum Value {
     Null,
-    Integer(i64),
     Bytes(Vec<u8>),
 }
 
@@ -119,7 +117,6 @@ fn fixture_schema(columns: &[TypedColumn]) -> Arc<Type> {
         .iter()
         .map(|column| {
             let physical = match column.kind {
-                Kind::Integer => parquet::basic::Type::INT64,
                 Kind::Bytes => parquet::basic::Type::BYTE_ARRAY,
             };
             Type::primitive_type_builder(&column.name, physical)
@@ -163,19 +160,6 @@ fn write_column(
         .map(|value| i16::from(!matches!(value, Value::Null)))
         .collect();
     match kind {
-        Kind::Integer => {
-            let data: Vec<i64> = values
-                .iter()
-                .filter_map(|value| match value {
-                    Value::Integer(number) => Some(*number),
-                    _ => None,
-                })
-                .collect();
-            writer
-                .typed::<Int64Type>()
-                .write_batch(&data, Some(&def_levels), None)
-                .expect("write integers");
-        }
         Kind::Bytes => {
             let data: Vec<ByteArray> = values
                 .iter()

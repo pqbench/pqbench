@@ -8,8 +8,8 @@ pub const ROOT_ABOUT: &str =
 /// Full summary for `pqbench --help`.
 pub const ROOT_LONG_ABOUT: &str = "\
 pqbench measures how Parquet files spend bytes (bytemass), how well codecs
-compress them (lz, compression), what a Delta or Iceberg table's files hold
-(list files), and what a decoded row sample holds (profile).
+compress them (lz, compression), and what a Delta or Iceberg table's files
+hold (list files).
 Commands compose on pipes: each writes a resource the next command reads.
 
   get           → Metastore / Catalog / Schema / Table / PartitionPrice
@@ -43,7 +43,6 @@ Examples:
   pqbench list tables | pqbench get table
   pqbench lz file.bin -c zstd@3 --samples 10
   pqbench compression data.parquet --per-column
-  pqbench profile data.parquet --columns 'text' --top 5
   pqbench list suggestions data.parquet | pqbench get suggestion data.parquet
   pqbench skill parquet-advisor
   pqbench list catalogs | pqbench format
@@ -62,7 +61,6 @@ Documents:
   Blob                   one file's storage facts (list columns)
   Column                 one file column and its byte mass (list columns)
   ColumnMass             one table column's estimated mass (summarize columns)
-  ColumnProfile          one column's profile (profile | format)
   Suggestion             one storage suggestion (list suggestions / list partition-suggestions / get suggestion)
   pqbench.skill          name + description (pqbench skill with no args)
 
@@ -456,35 +454,6 @@ See also:
   pqbench --help
   docs/reference/cli.md";
 
-pub const PROFILE_ABOUT: &str =
-    "Per-column facts from a decoded row sample (nulls, NDV, entropy, runs)";
-
-pub const PROFILE_LONG_ABOUT: &str = "\
-Read up to --rows leading rows and decode every value, then report one
-column's nulls, distinct values, entropy, top values, min/max, string
-lengths, runs, and monotonicity. Unlike bytemass (footer only), this
-decodes data and reads row values; integer and number columns compare
-numerically.
-
---columns GLOB is repeatable and matches whole column names; the default
-keeps every column, and a glob matching nothing is an error. --rows is
-`all` or `first:N` (default first:8192). --top bounds top_values per
-column (default 8).
-
-One record per column, as NDJSON.";
-
-pub const PROFILE_AFTER: &str = "\
-Examples:
-  pqbench profile data.parquet
-  pqbench profile data.parquet --columns 'text' --top 5
-  pqbench profile data.parquet --rows all | pqbench format
-
-See also:
-  pqbench bytemass --help  footer byte masses without decoding rows
-  pqbench compression --help  codec sweep over encoded pages
-  pqbench --help
-  docs/reference/profile.md  docs/reference/cli.md";
-
 pub const SKILL_ABOUT: &str = "Print a bundled agent skill (write / DDL / compression recipes)";
 
 pub const SKILL_LONG_ABOUT: &str = "\
@@ -496,7 +465,7 @@ document, like `--help`.
   pqbench skill parquet-advisor recipes
                                       write-path, table DDL, codec levels
 
-The advisor turns bytemass / profile facts into recipes
+The advisor turns bytemass facts into recipes
 (ingest settings, Iceberg/Delta/Spark/DuckDB DDL, compression level
 with pros and cons). It does not measure files.";
 
@@ -507,10 +476,8 @@ Examples:
   pqbench list catalogs | pqbench format
   pqbench skill parquet-advisor recipes
   pqbench table-file data.parquet | pqbench bytemass
-  pqbench profile data.parquet --rows first:8192
 
 See also:
-  pqbench profile --help     cheap column facts
   pqbench --help             documents
   docs/reference/skill.md  docs/reference/cli.md";
 

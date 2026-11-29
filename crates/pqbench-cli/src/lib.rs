@@ -24,10 +24,8 @@ mod list;
 mod lz;
 mod metastore;
 mod partition;
-mod profile;
 mod proxy;
 mod render;
-mod rows;
 mod sample;
 mod schema;
 mod setup;
@@ -123,13 +121,6 @@ enum Command {
     )]
     Sample(sample::SampleArgs),
     #[command(
-        about = help::PROFILE_ABOUT,
-        long_about = help::PROFILE_LONG_ABOUT,
-        after_help = help::PROFILE_AFTER,
-        after_long_help = help::PROFILE_AFTER
-    )]
-    Profile(profile::ProfileArgs),
-    #[command(
         about = help::SUMMARIZE_ABOUT,
         long_about = help::SUMMARIZE_LONG_ABOUT,
         after_help = help::SUMMARIZE_AFTER,
@@ -222,7 +213,6 @@ impl Command {
             Command::Compression(args) => compression::run(&args),
             Command::TableFile(args) => table_file::run(&args),
             Command::Sample(args) => sample::run(&args),
-            Command::Profile(args) => profile::run(&args),
             Command::Skill(args) => skill::run(&args),
             Command::Summarize(args) => summarize::run(&args),
             Command::Format(args) => run_future(format::run(&args)),
@@ -273,7 +263,6 @@ impl Command {
             Command::Format(_) => "format",
             Command::TableFile(_) => "table-file",
             Command::Download(_) => "download",
-            Command::Profile(_) => "profile",
             Command::Skill(_) => "skill",
             Command::Setup(_) => "setup",
             Command::Proxy(_) => "proxy",

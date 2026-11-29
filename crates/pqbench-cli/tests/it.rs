@@ -59,9 +59,6 @@ mod partition_price;
 #[path = "piping.rs"]
 mod piping;
 
-#[path = "profile.rs"]
-mod profile;
-
 #[path = "sample.rs"]
 mod sample;
 

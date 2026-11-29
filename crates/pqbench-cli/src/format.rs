@@ -44,7 +44,6 @@ enum Class {
     Column,
     Sweep,
     CompressionColumn,
-    Profile,
     Suggestion,
     /// A summarized table column: no name, recognized by its shape.
     Mass,
@@ -151,8 +150,6 @@ fn classify(record: &Value) -> Option<Class> {
         Class::Column
     } else if name.contains("/codecs/") {
         Class::Sweep
-    } else if name.ends_with("/profile") {
-        Class::Profile
     } else if name.contains("/compression/") && name.contains("/columns/") {
         Class::CompressionColumn
     } else if name.contains("/compression/") {
@@ -227,7 +224,6 @@ impl Section {
             Class::Column => Self::curated::<v1::Column>(),
             Class::Sweep => Self::curated::<render::SweepRow>(),
             Class::CompressionColumn => Self::curated::<render::ColumnSweepRow>(),
-            Class::Profile => Self::curated::<render::ProfileRow>(),
             Class::Suggestion => Self::curated::<v1::Suggestion>(),
             Class::Mass => Self::curated::<mass::ColumnMass>(),
             Class::Delta => Self::curated::<diff::ColumnDelta>(),

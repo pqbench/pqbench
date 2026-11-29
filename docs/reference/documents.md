@@ -22,11 +22,9 @@ schema.
 | `PartitionStats` | `{catalog, schema or table}/partitionStats` | [`summarize partition-versions`](cli.md#pqbench-summarize-partition-versions) (`pqbench-driver`) | humans / scripts |
 | `Blob` | `blobs/{service}/{locator}` | [`bytemass`](cli.md#pqbench-bytemass) | `diff` |
 | `Column` | `blobs/{service}/{locator}/columns/{column}` | [`bytemass`](cli.md#pqbench-bytemass) | `summarize columns`, `diff` |
-| `ColumnProfile` | `blobs/{service}/{locator}/columns/{column}/profile` | [`profile`](profile.md) | humans / scripts |
 | `Suggestion` | `blobs/{service}/{locator}/columns/{column}/suggestions/{rule}` | [`list suggestions`](cli.md#pqbench-list-suggestions), [`list partition-suggestions`](cli.md#pqbench-list-partition-suggestions), [`get suggestion`](cli.md#pqbench-get-suggestion) | `get suggestion`, humans / scripts |
 
-`profile` adds the CLI's `id` (the input path) to each `ColumnProfile` row;
-see [Profile](profile.md). The `Bytemass` value is nested in `Column.mass`; it
+The `Bytemass` value is nested in `Column.mass`; it
 has no resource name of its own. Besides the column chunk's own bytes, it
 carries the file's metadata accounting, which costs no extra read:
 `footer_bytes` (the serialized footer plus its eight-byte trailer, from the
