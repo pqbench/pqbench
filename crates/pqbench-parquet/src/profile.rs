@@ -13,7 +13,9 @@ use std::path::Path;
 use glob::Pattern;
 use parquet::basic::Type as PhysicalType;
 use parquet::column::reader::ColumnReader;
+use parquet::file::metadata::ParquetMetaData;
 use parquet::file::reader::{FileReader, RowGroupReader, SerializedFileReader};
+use parquet::schema::types::SchemaDescriptor;
 use serde::Serialize;
 
 use crate::column::visit_cells;
@@ -149,41 +151,80 @@ pub fn profile_file(
     let file = std::fs::File::open(path).map_err(ParquetError::Io)?;
     let reader = SerializedFileReader::new(file)?;
     let metadata = reader.metadata();
-    let total_rows: usize = metadata
-        .row_groups()
-        .iter()
-        .map(|group| usize::try_from(group.num_rows()).unwrap_or(0))
-        .sum();
-    if total_rows == 0 || max_rows == Some(0) {
+    if count_rows(metadata) == 0 || max_rows == Some(0) {
         return Err(Error::Empty);
     }
 
     let schema = metadata.file_metadata().schema_descr();
-    let selected: Vec<(usize, String, PhysicalType, i16, i16)> = schema
-        .columns()
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, descr)| {
-            let name = descr.path().string();
-            let matches = patterns.is_empty() || patterns.iter().any(|p| p.matches(&name));
-            matches.then_some((
-                idx,
-                name,
-                descr.physical_type(),
-                descr.max_def_level(),
-                descr.max_rep_level(),
-            ))
-        })
-        .collect();
+    let selected = selected_columns(schema, &patterns);
     if !patterns.is_empty() && selected.is_empty() {
         return Err(Error::NoMatch(request.columns.join(", ")));
     }
 
     let mut accumulators: Vec<ColumnAcc> = selected
         .iter()
-        .map(|(_, name, physical, _, _)| ColumnAcc::new(name.clone(), physical_kind(*physical)))
+        .map(|column| ColumnAcc::new(column.name.clone(), physical_kind(column.physical_type)))
         .collect();
 
+    let rows_read = read_rows(&reader, metadata, &selected, max_rows, &mut accumulators)?;
+
+    let columns = accumulators
+        .into_iter()
+        .map(|acc| acc.finish(request.top))
+        .collect();
+    Ok(Profile {
+        row_count: rows_read as u64,
+        columns,
+    })
+}
+
+/// The file's row count, from its footer.
+fn count_rows(metadata: &ParquetMetaData) -> usize {
+    metadata
+        .row_groups()
+        .iter()
+        .map(|group| usize::try_from(group.num_rows()).unwrap_or(0))
+        .sum()
+}
+
+/// One column the request selects, with the levels its reader needs.
+struct SelectedColumn {
+    column_index: usize,
+    name: String,
+    physical_type: PhysicalType,
+    max_definition_level: i16,
+    max_repetition_level: i16,
+}
+
+/// The columns the request globs select; every column when no glob is given.
+fn selected_columns(schema: &SchemaDescriptor, patterns: &[Pattern]) -> Vec<SelectedColumn> {
+    schema
+        .columns()
+        .iter()
+        .enumerate()
+        .filter_map(|(column_index, descr)| {
+            let name = descr.path().string();
+            let matches = patterns.is_empty() || patterns.iter().any(|p| p.matches(&name));
+            matches.then_some(SelectedColumn {
+                column_index,
+                name,
+                physical_type: descr.physical_type(),
+                max_definition_level: descr.max_def_level(),
+                max_repetition_level: descr.max_rep_level(),
+            })
+        })
+        .collect()
+}
+
+/// Decode up to `max_rows` leading rows into the accumulators, and return how
+/// many were read.
+fn read_rows(
+    reader: &SerializedFileReader<std::fs::File>,
+    metadata: &ParquetMetaData,
+    selected: &[SelectedColumn],
+    max_rows: Option<usize>,
+    accumulators: &mut [ColumnAcc],
+) -> Result<usize, Error> {
     let mut rows_read = 0usize;
     for rg in 0..metadata.num_row_groups() {
         let group = reader.get_row_group(rg)?;
@@ -195,12 +236,12 @@ pub fn profile_file(
         if take == 0 {
             break;
         }
-        for (slot, &(col_idx, _, _, max_def, max_rep)) in selected.iter().enumerate() {
+        for (slot, column) in selected.iter().enumerate() {
             stream_column(
                 group.as_ref(),
-                col_idx,
-                max_def,
-                max_rep,
+                column.column_index,
+                column.max_definition_level,
+                column.max_repetition_level,
                 take,
                 &mut accumulators[slot],
             )?;
@@ -210,15 +251,7 @@ pub fn profile_file(
             break;
         }
     }
-
-    let columns = accumulators
-        .into_iter()
-        .map(|acc| acc.finish(request.top))
-        .collect();
-    Ok(Profile {
-        row_count: rows_read as u64,
-        columns,
-    })
+    Ok(rows_read)
 }
 
 /// Parse the request globs, preserving order and rejecting bad patterns.
