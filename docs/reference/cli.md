@@ -35,7 +35,6 @@ This document contains the help content for the `pqbench` command-line program.
 * [`pqbench summarize columns`↴](#pqbench-summarize-columns)
 * [`pqbench summarize partition-versions`↴](#pqbench-summarize-partition-versions)
 * [`pqbench skill`↴](#pqbench-skill)
-* [`pqbench setup`↴](#pqbench-setup)
 * [`pqbench proxy`↴](#pqbench-proxy)
 
 ## `pqbench`
@@ -170,7 +169,6 @@ Format skills (read these when the input is Parquet or a table):
 * `sample` — Keep a rate of a table's files, by size
 * `summarize` — Fold a stream into totals: column masses, or partition stats
 * `skill` — Print a bundled agent skill (write / DDL / compression recipes)
-* `setup` — Print the walk's environment as shell exports to eval
 * `proxy` — Serve a catalog through a local cache and pacer
 
 ###### **Options:**
@@ -436,7 +434,7 @@ Read one table's record (`CATALOG.SCHEMA.TABLE`)
 
 ###### **Options:**
 
-* `--fan-out <FAN_OUT>` — tables in flight at once (default: 8) [env: PQB_TABLE_FAN_OUT]
+* `--fan-out <FAN_OUT>` — tables in flight at once (default: 8)
 
   Default value: `8`
 
@@ -948,60 +946,6 @@ See also:
 
 
 
-## `pqbench setup`
-
-Print the environment the metadata walk needs, as shell `export` lines, for
-the caller to evaluate:
-
-```text
-  eval "$(pqbench setup)"
-```
-
-The endpoint and token resolve the way the Databricks SDKs do: the flag, then
-PQB_ENDPOINT / PQB_TOKEN, then DATABRICKS_HOST / DATABRICKS_TOKEN. A workspace
-with a service principal's client id and secret and no token exports a bearer
-minted for this run; the secret itself is never printed, so a later command
-reads the credentials from the configuration and mints its own bearer. A notebook
-kernel's dbutils context is not visible to a subprocess, so a notebook sets
-DATABRICKS_* from it first. AWS_REGION comes from the flag or AWS_REGION (a
-vended lease carries no region); AWS_EC2_METADATA_DISABLED=true keeps the AWS
-SDK from probing EC2 metadata, which hangs where that endpoint is blackholed.
-
-```text
-  endpoint  --endpoint | PQB_ENDPOINT | DATABRICKS_HOST
-  token     --token    | PQB_TOKEN    | DATABRICKS_TOKEN
-  client    --client-id / --client-secret | PQB_CLIENT_ID / PQB_CLIENT_SECRET
-  format    --table-format | PQB_TABLE_FORMAT (unity default)
-  region    --region   | AWS_REGION
-```
-
-With --check, setup prints no exports: it reports the resolved configuration,
-the credential (minting a service principal's token), and the endpoint's answer
-to the walk's first listing level, one line each, and exits non-zero when any
-check failed.
-
-**Usage:** `pqbench setup [OPTIONS]`
-
-```console no-run
-Examples:
-  eval "$(pqbench setup --endpoint https://… --token dapi-… --region us-east-1)"
-  DATABRICKS_HOST=https://… DATABRICKS_TOKEN=dapi-… eval "$(pqbench setup)"
-  pqbench setup --check
-  pqbench setup --table-format iceberg --region us-west-2
-
-See also:
-  pqbench get --help          read a listed table's record
-  pqbench --help              auth, PQB_* config
-  docs/reference/cli.md
-```
-
-###### **Options:**
-
-* `--region <REGION>` — bucket region [env: AWS_REGION]
-* `--check` — check the configuration, the credentials, and the endpoint instead of printing exports
-
-
-
 ## `pqbench proxy`
 
 Serve the configured endpoint through a local HTTP cache and pacer, and print
@@ -1045,7 +989,6 @@ Examples:
   pqbench proxy --ttl 0                  # cache tokens and credentials only
 
 See also:
-  pqbench setup --help        the endpoint and token the proxy forwards to
   pqbench --help              auth, PQB_* config
   docs/reference/configuration.md  docs/reference/authentication.md
 ```
@@ -1055,7 +998,7 @@ See also:
 * `--bind <ADDR>` — Local address to listen on (port 0 chooses an ephemeral port)
 
   Default value: `127.0.0.1:0`
-* `--rps <RPS>` — Upstream catalog requests per second; 0 is unpaced (default: 15 under unity, unpaced under iceberg) [env: PQB_PROXY_RPS]
+* `--rps <RPS>` — Upstream catalog requests per second; 0 is unpaced (default: 15 under unity, unpaced under iceberg)
 * `--ttl <SECS>` — Cache TTL in seconds for read-only catalog GET responses; 0 disables GET caching while keeping OAuth and credential caches active
 
   Default value: `60`

@@ -35,10 +35,16 @@ pqbench's whole job is one walk: descend a catalog, narrow to a table's files,
 and measure the bytes each column costs. Every stage streams JSON to the next,
 so the walk is one bash pipeline.
 
+```ini
+# ~/.pqbenchrc
+[DEFAULT]
+endpoint     = https://<workspace>.cloud.databricks.com
+token        = dapi-…
+table_format = unity
+```
+
 ```console no-run
 $ set -euo pipefail
-$ export PQB_ENDPOINT=https://<workspace>.cloud.databricks.com PQB_TOKEN=dapi-…
-$ pqb setup --check
 $ pqb ls catalogs \
     | pqb ls schemas \
     | pqb ls tables \
@@ -51,18 +57,17 @@ $ pqb ls catalogs \
 
 Read it left to right:
 
+- `~/.pqbenchrc` names the endpoint, credential, and dialect; `--profile`
+  picks a profile and a flag overrides one run. See
+  [Configuration](https://pqbench.github.io/pqbench/reference/configuration/).
 - `list catalogs`, `list schemas`, `list tables`, and `get table` descend the
   catalog. A live endpoint rate-limits its REST calls, so point `PQB_ENDPOINT`
   at `pqbench proxy`: it caches the catalog's answers and paces every stage at
   15/s, the catalog's per-endpoint ceiling.
-- `setup --check` is the preflight: it reports the resolved configuration, the
-  credential, and the endpoint's answer to the walk's first level as three
-  `ok`/`fail` lines and exits non-zero on a failure, so a misconfigured run
-  fails before it starts.
-- With no static token, a Databricks service principal authenticates with
-  `PQB_CLIENT_ID` and `PQB_CLIENT_SECRET`: the process mints the OAuth M2M
-  bearer on its first catalog request and mints the next one five minutes
-  before it expires. Neither the secret nor the bearer is printed. See
+- With no static token, a Databricks service principal in the profile
+  authenticates with its `client-id` and `client-secret` (or `PQB_CLIENT_ID` and
+  `PQB_CLIENT_SECRET`): the process mints the OAuth M2M bearer on its first
+  catalog request and mints the next one five minutes before it expires. Neither the secret nor the bearer is printed. See
   [Authentication](https://pqbench.github.io/pqbench/reference/authentication/).
 - A storage-reading stage resolves the table's vended lease itself, once per
   table rather than once per file, and caches it for the command. The leases

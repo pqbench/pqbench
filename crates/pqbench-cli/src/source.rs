@@ -3,8 +3,7 @@
 //! Every level is a stateless filter: it reads only its parent's records
 //! (`list schemas` reads `Catalog` names, one per line) and writes its own. The
 //! endpoint, bearer, and dialect come from the resolved configuration —
-//! `~/.pqbenchrc`, the environment, then the flags (`pqbench setup` prints it
-//! for the shell to eval):
+//! `~/.pqbenchrc`, the environment, then the flags:
 //!
 //! ```text
 //! PQB_ENDPOINT=… PQB_TOKEN=… pqbench list catalogs | pqbench list schemas | …

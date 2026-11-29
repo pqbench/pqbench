@@ -27,7 +27,6 @@ mod proxy;
 mod render;
 mod sample;
 mod schema;
-mod setup;
 mod skill;
 mod source;
 mod stdin;
@@ -133,13 +132,6 @@ enum Command {
     )]
     Skill(skill::SkillArgs),
     #[command(
-        about = help::SETUP_ABOUT,
-        long_about = help::SETUP_LONG_ABOUT,
-        after_help = help::SETUP_AFTER,
-        after_long_help = help::SETUP_AFTER
-    )]
-    Setup(setup::SetupArgs),
-    #[command(
         about = help::PROXY_ABOUT,
         long_about = help::PROXY_LONG_ABOUT,
         after_help = help::PROXY_AFTER,
@@ -222,9 +214,6 @@ impl Command {
             Command::Download(args) => run_remote(config, |workspace, lake| async move {
                 file::download::run(&lake, &workspace, &args).await
             }),
-            Command::Setup(args) => run_remote(config, |workspace, _| async move {
-                setup::run(&workspace, &args).await
-            }),
             Command::Proxy(args) => run_remote(config, |workspace, _| async move {
                 proxy::run(&workspace, &args).await
             }),
@@ -255,7 +244,6 @@ impl Command {
             Command::TableFile(_) => "table-file",
             Command::Download(_) => "download",
             Command::Skill(_) => "skill",
-            Command::Setup(_) => "setup",
             Command::Proxy(_) => "proxy",
             _ => unreachable!("the resource verbs name themselves"),
         }

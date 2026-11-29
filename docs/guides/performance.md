@@ -35,12 +35,9 @@ never forwards the same request twice.
 
 ## Point it at a target
 
-`pqb setup` prints the walk's environment for the shell to evaluate
-(`PQB_ENDPOINT` / `PQB_TOKEN`, and `AWS_REGION` for external storage):
-
-```console no-run
-$ eval "$(pqb setup --endpoint <url> --token <token> --region us-east-2)"
-```
+The walk reads its catalog context from `~/.pqbenchrc` (or `PQB_ENDPOINT` /
+`PQB_TOKEN` in the environment), and external storage from `AWS_REGION` and the
+ambient AWS credentials. See [Configuration](../reference/configuration.md).
 
 `make dbx-walk` drives the live Databricks workspace and its external
 fixture: `pqbench_ext`, whose external Delta tables on customer S3 are the

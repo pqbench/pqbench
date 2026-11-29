@@ -77,8 +77,7 @@ pub(crate) async fn get_json<T: DeserializeOwned>(
     document(&response)
 }
 
-/// One GET's HTTP status, the reachability probe `pqbench setup --check`
-/// reports.
+/// One GET's HTTP status.
 ///
 /// # Errors
 /// Fails when the bearer cannot be minted or the request cannot be sent.

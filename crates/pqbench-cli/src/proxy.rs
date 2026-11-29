@@ -55,8 +55,8 @@ pub(crate) struct ProxyArgs {
     pub(crate) bind: String,
 
     /// Upstream catalog requests per second; 0 is unpaced (default: 15 under
-    /// unity, unpaced under iceberg) [env: PQB_PROXY_RPS]
-    #[arg(long, value_name = "RPS", env = "PQB_PROXY_RPS")]
+    /// unity, unpaced under iceberg)
+    #[arg(long, value_name = "RPS")]
     pub(crate) rps: Option<u32>,
 
     /// Cache TTL in seconds for read-only catalog GET responses; 0 disables

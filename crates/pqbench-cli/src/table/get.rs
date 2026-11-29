@@ -13,8 +13,8 @@ const DEFAULT_FAN_OUT: usize = 8;
 /// flags.
 #[derive(Args)]
 pub(crate) struct GetArgs {
-    /// tables in flight at once (default: 8) [env: PQB_TABLE_FAN_OUT]
-    #[arg(long, default_value_t = DEFAULT_FAN_OUT, env = "PQB_TABLE_FAN_OUT")]
+    /// tables in flight at once (default: 8)
+    #[arg(long, default_value_t = DEFAULT_FAN_OUT)]
     fan_out: usize,
 }
 

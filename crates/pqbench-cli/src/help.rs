@@ -481,47 +481,6 @@ See also:
   pqbench --help             documents
   docs/reference/skill.md  docs/reference/cli.md";
 
-pub const SETUP_ABOUT: &str = "Print the walk's environment as shell exports to eval";
-
-pub const SETUP_LONG_ABOUT: &str = "\
-Print the environment the metadata walk needs, as shell `export` lines, for
-the caller to evaluate:
-
-  eval \"$(pqbench setup)\"
-
-The endpoint and token resolve the way the Databricks SDKs do: the flag, then
-PQB_ENDPOINT / PQB_TOKEN, then DATABRICKS_HOST / DATABRICKS_TOKEN. A workspace
-with a service principal's client id and secret and no token exports a bearer
-minted for this run; the secret itself is never printed, so a later command
-reads the credentials from the configuration and mints its own bearer. A notebook
-kernel's dbutils context is not visible to a subprocess, so a notebook sets
-DATABRICKS_* from it first. AWS_REGION comes from the flag or AWS_REGION (a
-vended lease carries no region); AWS_EC2_METADATA_DISABLED=true keeps the AWS
-SDK from probing EC2 metadata, which hangs where that endpoint is blackholed.
-
-  endpoint  --endpoint | PQB_ENDPOINT | DATABRICKS_HOST
-  token     --token    | PQB_TOKEN    | DATABRICKS_TOKEN
-  client    --client-id / --client-secret | PQB_CLIENT_ID / PQB_CLIENT_SECRET
-  format    --table-format | PQB_TABLE_FORMAT (unity default)
-  region    --region   | AWS_REGION
-
-With --check, setup prints no exports: it reports the resolved configuration,
-the credential (minting a service principal's token), and the endpoint's answer
-to the walk's first listing level, one line each, and exits non-zero when any
-check failed.";
-
-pub const SETUP_AFTER: &str = "\
-Examples:
-  eval \"$(pqbench setup --endpoint https://… --token dapi-… --region us-east-1)\"
-  DATABRICKS_HOST=https://… DATABRICKS_TOKEN=dapi-… eval \"$(pqbench setup)\"
-  pqbench setup --check
-  pqbench setup --table-format iceberg --region us-west-2
-
-See also:
-  pqbench get --help          read a listed table's record
-  pqbench --help              auth, PQB_* config
-  docs/reference/cli.md";
-
 pub const PROXY_ABOUT: &str = "Serve a catalog through a local cache and pacer";
 
 pub const PROXY_LONG_ABOUT: &str = "\
@@ -560,6 +519,5 @@ Examples:
   pqbench proxy --ttl 0                  # cache tokens and credentials only
 
 See also:
-  pqbench setup --help        the endpoint and token the proxy forwards to
   pqbench --help              auth, PQB_* config
   docs/reference/configuration.md  docs/reference/authentication.md";
