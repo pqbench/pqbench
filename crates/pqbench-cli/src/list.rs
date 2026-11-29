@@ -39,7 +39,7 @@ pub(crate) async fn run(
     args: &ListArgs,
 ) -> Result<(), CliError> {
     match &args.collection {
-        ListCollection::Catalogs(args) => crate::catalog::list::run(workspace, args).await,
+        ListCollection::Catalogs(_) => crate::catalog::list::run(workspace).await,
         ListCollection::Schemas(args) => crate::schema::list::run(workspace, args).await,
         ListCollection::Tables(args) => crate::table::list::run(workspace, args).await,
         ListCollection::Files(args) => crate::file::list::run(lake, workspace, args).await,

@@ -15,7 +15,7 @@ pub(crate) struct ListArgs {}
 /// The metastore is a singleton, so there is no stream to shape this: it reads
 /// nothing and writes the catalogs the endpoint serves. The workspace's own
 /// pacer spaces the request, like every other catalog request in the command.
-pub(crate) async fn run(workspace: &pqbench::Workspace, _args: &ListArgs) -> Result<(), CliError> {
+pub(crate) async fn run(workspace: &pqbench::Workspace) -> Result<(), CliError> {
     let catalogs = pqbench::catalog::list::list(workspace)
         .err_into::<CliError>()
         .boxed_local();
