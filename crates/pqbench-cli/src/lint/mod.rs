@@ -139,45 +139,8 @@ fn path_record(path: &Path) -> Result<v1::TableFile, CliError> {
 pub(crate) async fn verify(args: &VerifyArgs) -> Result<(), CliError> {
     let parents = suggestion_inputs().await?;
     let local = args.local.clone();
-    let pending: Option<Result<v1::Suggestion, CliError>> = None;
-    let batches = stream::try_unfold((parents, pending), move |(mut parents, mut pending)| {
-        let local = local.clone();
-        async move {
-            let first: v1::Suggestion = match pending.take() {
-                Some(record) => record,
-                None => match parents.next().await {
-                    Some(record) => record,
-                    None => return Ok::<_, CliError>(None),
-                },
-            }?;
-            let path = candidate_path(&first, local.as_deref())?;
-            let mut batch = vec![first];
-            loop {
-                let next = match parents.next().await {
-                    Some(record) => record,
-                    None => break,
-                };
-                let candidate = match next {
-                    Ok(candidate) => candidate,
-                    Err(error) => {
-                        pending = Some(Err(error));
-                        break;
-                    }
-                };
-                match candidate_path(&candidate, local.as_deref()) {
-                    Ok(next_path) if next_path == path => batch.push(candidate),
-                    Ok(_) => {
-                        pending = Some(Ok(candidate));
-                        break;
-                    }
-                    Err(error) => {
-                        pending = Some(Err(error));
-                        break;
-                    }
-                }
-            }
-            Ok::<_, CliError>(Some(((path, batch), (parents, pending))))
-        }
+    let batches = stream::try_unfold((parents, None), move |state| {
+        next_batch(state, local.clone())
     });
     let records = batches
         .map(
@@ -203,6 +166,85 @@ pub(crate) async fn verify(args: &VerifyArgs) -> Result<(), CliError> {
         .try_flatten()
         .boxed_local();
     drive(records).await
+}
+
+/// A record a batch held back: one whose path is the next batch's, or one that
+/// failed before a path was known.
+type Pending = Option<Result<v1::Suggestion, CliError>>;
+
+/// One batch's stream state: the parents still to read, and the record the
+/// previous batch held back.
+type BatchState = (Records<'static, v1::Suggestion>, Pending);
+
+/// The next batch: the path its candidates share, and the candidates.
+async fn next_batch(
+    (mut parents, mut pending): BatchState,
+    local: Option<PathBuf>,
+) -> Result<Option<((Option<PathBuf>, Vec<v1::Suggestion>), BatchState)>, CliError> {
+    let Some(first) = next_suggestion(&mut parents, &mut pending).await? else {
+        return Ok(None);
+    };
+    let path = candidate_path(&first, local.as_deref())?;
+    let rest = same_path_batch(
+        &mut parents,
+        path.as_deref(),
+        local.as_deref(),
+        &mut pending,
+    );
+    let mut batch = vec![first];
+    batch.extend(rest.await);
+    Ok(Some(((path, batch), (parents, pending))))
+}
+
+/// The next suggestion: the one the previous batch held back, else the next
+/// parent record.
+async fn next_suggestion(
+    parents: &mut Records<'static, v1::Suggestion>,
+    pending: &mut Pending,
+) -> Result<Option<v1::Suggestion>, CliError> {
+    match pending.take() {
+        Some(record) => record.map(Some),
+        None => match parents.next().await {
+            Some(record) => record.map(Some),
+            None => Ok(None),
+        },
+    }
+}
+
+/// Every later candidate that resolves to `path`. The first one that does not
+/// is held back for the next batch, so one bad candidate does not end the
+/// stream.
+async fn same_path_batch(
+    parents: &mut Records<'static, v1::Suggestion>,
+    path: Option<&Path>,
+    local: Option<&Path>,
+    pending: &mut Pending,
+) -> Vec<v1::Suggestion> {
+    let mut batch = Vec::new();
+    loop {
+        let next = match parents.next().await {
+            Some(record) => record,
+            None => return batch,
+        };
+        let candidate = match next {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                *pending = Some(Err(error));
+                return batch;
+            }
+        };
+        match candidate_path(&candidate, local) {
+            Ok(next_path) if next_path.as_deref() == path => batch.push(candidate),
+            Ok(_) => {
+                *pending = Some(Ok(candidate));
+                return batch;
+            }
+            Err(error) => {
+                *pending = Some(Err(error));
+                return batch;
+            }
+        }
+    }
 }
 
 /// The suggestions to verify: the records on standard input. A partition

@@ -51,10 +51,6 @@ pub(crate) struct ConfigArgs {
     /// catalog dialect: unity (the default) or iceberg [env: PQB_TABLE_FORMAT]
     #[arg(long, global = true, value_name = "FORMAT", env = "PQB_TABLE_FORMAT", value_parser = parse_dialect)]
     pub table_format: Option<Dialect>,
-    /// catalog requests a second the walk paces itself to; 0 is unpaced
-    /// (default: 15 under unity, unpaced under iceberg) [env: PQB_CATALOG_RPS]
-    #[arg(long, global = true, value_name = "RPS", env = "PQB_CATALOG_RPS")]
-    pub catalog_rps: Option<u32>,
 }
 
 /// How long one request may take. The library leaves the bound to its caller;
@@ -131,10 +127,9 @@ fn config_path() -> Option<PathBuf> {
 }
 
 /// One `[profile]` table per profile, each with `endpoint`, `token`,
-/// `table_format`, `catalog-rps`, and the service principal's
-/// `client-id`/`client-secret` keys, with `#` comments (INI). A key's hyphen
-/// and underscore spellings are the same key, as they are in the driver's
-/// run-control reader.
+/// `table_format`, and the service principal's `client-id`/`client-secret`
+/// keys, with `#` comments (INI). A key's hyphen and underscore spellings are
+/// the same key, as they are in the driver's run-control reader.
 fn parse_profiles(text: &str) -> Result<BTreeMap<String, Layer>, CliError> {
     let mut profiles: BTreeMap<String, Layer> = BTreeMap::new();
     let mut profile: Option<String> = None;
@@ -170,12 +165,6 @@ fn parse_profiles(text: &str) -> Result<BTreeMap<String, Layer>, CliError> {
                 layer.dialect =
                     Some(parse_dialect(&value).map_err(|error| format!("~/.pqbenchrc: {error}"))?);
             }
-            "catalog-rps" => {
-                layer.catalog_rps =
-                    Some(value.parse().map_err(|_| {
-                        format!("~/.pqbenchrc: catalog-rps is not a number: {value}")
-                    })?);
-            }
             _ => {}
         }
     }
@@ -191,8 +180,6 @@ fn env_layer() -> Layer {
         dialect: None,
         client_id: env_var("DATABRICKS_CLIENT_ID"),
         client_secret: env_var("DATABRICKS_CLIENT_SECRET").map(Secret::new),
-        // `PQB_CATALOG_RPS` is clap's, merged into the flag layer above.
-        catalog_rps: None,
     }
 }
 
@@ -205,7 +192,6 @@ fn flag_layer(args: &ConfigArgs) -> Layer {
         dialect: args.table_format,
         client_id: non_empty(args.client_id.clone()),
         client_secret: non_empty(args.client_secret.clone()).map(Secret::new),
-        catalog_rps: args.catalog_rps,
     }
 }
 
@@ -265,8 +251,7 @@ mod tests {
              [principal]\n\
              endpoint = https://example.cloud.databricks.com\n\
              client_id = 0123-4567\n\
-             client-secret = oauth-secret\n\
-             catalog-rps = 8\n",
+             client-secret = oauth-secret\n",
         )
         .unwrap();
         assert_eq!(
@@ -288,8 +273,6 @@ mod tests {
                 .map(Secret::expose),
             Some("oauth-secret")
         );
-        assert_eq!(profiles["principal"].catalog_rps, Some(8));
-        assert_eq!(profiles["DEFAULT"].catalog_rps, None);
     }
 
     #[test]

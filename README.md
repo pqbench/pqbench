@@ -52,8 +52,9 @@ $ pqb ls catalogs \
 Read it left to right:
 
 - `list catalogs`, `list schemas`, `list tables`, and `get table` descend the
-  catalog. A live endpoint rate-limits its REST calls, so each stage paces its
-  own at 15/s (`--catalog-rps`), the catalog's per-endpoint ceiling.
+  catalog. A live endpoint rate-limits its REST calls, so point `PQB_ENDPOINT`
+  at `pqbench proxy`: it caches the catalog's answers and paces every stage at
+  15/s, the catalog's per-endpoint ceiling.
 - `setup --check` is the preflight: it reports the resolved configuration, the
   credential, and the endpoint's answer to the walk's first level as three
   `ok`/`fail` lines and exits non-zero on a failure, so a misconfigured run

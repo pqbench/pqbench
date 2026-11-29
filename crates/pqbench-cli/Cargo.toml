@@ -40,7 +40,7 @@ serde_json = "1.0.151"
 chrono = { workspace = true }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 lz4 = "1"
-tokio = { version = "1", features = ["rt", "macros", "io-std", "io-util", "fs", "sync", "time"] }
+tokio = { version = "1", features = ["rt", "macros", "io-std", "io-util", "fs", "net", "signal", "sync", "time"] }
 url = "2"
 
 [dev-dependencies]

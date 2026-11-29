@@ -202,9 +202,18 @@ subprocess.run(["bash", "-o", "pipefail", "-c", script], check=True)
 ```
 
 Each stage makes its own catalog requests for `list schemas`, `list tables`,
-and `get table`, and paces them at 15/s (`--catalog-rps`): the catalog
-endpoints allow about 15 requests per second, and every record at these levels
-is one request. The storage-reading stages resolve the table's vended lease
+and `get table`, and one `pqbench proxy` in front of the endpoint paces them at
+15/s: the catalog endpoints allow about 15 requests per second, and every
+record at these levels is one request. Start the proxy and export the URL it
+prints as `PQB_ENDPOINT` before the pipeline runs — every stage then shares its
+pacer and its cache, so a catalog page two stages ask for costs one upstream
+call:
+
+```console no-run
+$ export PQB_ENDPOINT="$(pqbench proxy --endpoint "$UNITY_ENDPOINT")"
+```
+
+The storage-reading stages resolve the table's vended lease
 themselves — a direct catalog call, cached in the process for the command — and
 the lease never rides a document. The hidden temp name plus `mv` keeps a reader
 from seeing a partial file; it is required only when something reads the

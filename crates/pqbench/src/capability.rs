@@ -7,21 +7,18 @@
 //! module — and each command takes only the capability it uses, so no command
 //! depends on another's needs and no library code reaches for a process global.
 //!
-//! A workspace also owns the two pieces of catalog state a process needs: the
-//! bearer, static or minted once from a service principal's client credentials
-//! and reused until it is nearly expired ([`Workspace::bearer`]), and the
-//! proactive pacer that spaces its catalog requests at the configured rate
-//! (`catalog_rps`, [`Workspace::pace`]). Both live in this process and are
-//! shared by every clone of the workspace — no socket, no daemon, no file.
+//! A workspace holds the catalog identity, pooled HTTP client, and bearer
+//! resolution (static token, or minted once from service-principal client
+//! credentials and reused until near expiry). Rate limiting and cross-process
+//! caching belong to `pqbench proxy`, not the core library.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::config::Config;
 use crate::oauth::Token;
-use crate::rate::CatalogRate;
 use crate::third_party::object_store::r#impl::Stores;
 use crate::third_party::reqwest::r#impl::Http;
 
@@ -33,14 +30,12 @@ struct Minted {
 }
 
 /// The metadata capability: the catalog identity and the one pooled client.
-/// Cloning is cheap — the client, the bearer cache, and the pacer are `Arc`s
-/// inside, so a clone keeps pacing and token refreshes continuous.
+/// Cloning is cheap — the client and bearer cache are `Arc`s inside.
 #[derive(Clone)]
 pub struct Workspace {
     config: Config,
     http: Http,
     bearer: Arc<AsyncMutex<Option<Minted>>>,
-    rate: Option<Arc<CatalogRate>>,
 }
 
 impl Workspace {
@@ -50,14 +45,10 @@ impl Workspace {
     /// Fails when the operating system's TLS trust store cannot be read.
     pub fn new(config: Config) -> Result<Self, crate::third_party::reqwest::Error> {
         let http = Http::new(config.request_timeout)?;
-        let rate = config
-            .catalog_rps
-            .map(|requests_per_second| Arc::new(CatalogRate::new(requests_per_second)));
         Ok(Self {
             config,
             http,
             bearer: Arc::new(AsyncMutex::new(None)),
-            rate,
         })
     }
 
@@ -67,8 +58,8 @@ impl Workspace {
     }
 
     /// This workspace with `token` as its bearer, for a caller that minted one:
-    /// the same client, the same pool, and the same pacer, a configuration that
-    /// carries the token every catalog request reads.
+    /// the same client and pool, with a configuration that carries the token
+    /// every catalog request reads.
     // aipnaming: allow(aip-136/method-prepositions)
     #[must_use]
     pub fn with_token(&self, token: impl Into<String>) -> Self {
@@ -111,22 +102,6 @@ impl Workspace {
         let access_token = token.access_token().to_string();
         *cached = Some(Minted { minted: now, token });
         Ok(Some(access_token))
-    }
-
-    /// Wait for this workspace's catalog slot; an unpaced workspace returns at
-    /// once.
-    pub(crate) async fn pace(&self) {
-        if let Some(rate) = &self.rate {
-            rate.wait().await;
-        }
-    }
-
-    /// Hold the workspace's catalog slot after an HTTP `429`: the catalog's
-    /// `Retry-After`, or a default backoff when it named none.
-    pub(crate) async fn backoff(&self, retry_delay: Option<Duration>) {
-        if let Some(rate) = &self.rate {
-            rate.backoff(retry_delay).await;
-        }
     }
 }
 
@@ -234,23 +209,14 @@ mod tests {
         assert!(anonymous.bearer().await.expect("no bearer").is_none());
     }
 
-    /// A token handed to `with_token` shadows the configuration's own, while
-    /// the pacer and the pooled client stay the same.
+    /// A token handed to `with_token` shadows the configuration's own.
     #[tokio::test]
-    async fn with_token_keeps_the_shared_pacer() {
-        let workspace = Workspace::new(Config {
-            catalog_rps: Some(15),
-            ..Config::default()
-        })
-        .expect("a workspace");
+    async fn with_token_overrides_bearer() {
+        let workspace = Workspace::new(Config::default()).expect("a workspace");
         let scoped = workspace.with_token("minted");
         assert_eq!(
             scoped.bearer().await.expect("a token").as_deref(),
             Some("minted")
         );
-        assert!(Arc::ptr_eq(
-            workspace.rate.as_ref().expect("a pacer"),
-            scoped.rate.as_ref().expect("a pacer")
-        ));
     }
 }

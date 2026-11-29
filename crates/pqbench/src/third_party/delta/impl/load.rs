@@ -218,25 +218,35 @@ fn build_snapshot(
 /// them.
 ///
 /// The stream owns the snapshot and the store it reads from, so one blocking
-/// task reads the log and hands each file over a bounded channel: at most one
-/// batch of actions and one file ahead of the caller.
+/// task reads the log and hands bounded batches over the channel instead of
+/// waking the receiver once per file.
 pub(super) async fn stream_snapshot_files(
     lake: &Lake,
     request: &LoadRequest,
     include_removed: bool,
 ) -> Result<SnapshotStream<'static>, Error> {
+    const BATCH_SIZE: usize = 1024;
     let log = Log::open(lake, request)?;
     let version = request.snapshot_version;
     let engine: Arc<dyn Engine> = Arc::new(log.engine());
     let root = log.root;
-    let (sender, receiver) = tokio::sync::mpsc::channel(2);
+    let (sender, receiver) = tokio::sync::mpsc::channel(4);
     tokio::task::spawn_blocking(move || {
+        let mut batch = Vec::with_capacity(BATCH_SIZE);
         let read = || -> Result<(), Error> {
             let snapshot = build_snapshot(engine.as_ref(), &root, version)?;
             snapshot_files(&engine, &snapshot, &root, include_removed, |file| {
-                let sent = sender.blocking_send(Ok(std::iter::once(Ok(file))));
-                Ok(sent.is_ok())
-            })
+                batch.push(Ok(file));
+                if batch.len() < BATCH_SIZE {
+                    return Ok(true);
+                }
+                let full = std::mem::replace(&mut batch, Vec::with_capacity(BATCH_SIZE));
+                Ok(sender.blocking_send(Ok(full)).is_ok())
+            })?;
+            if !batch.is_empty() {
+                let _ = sender.blocking_send(Ok(batch));
+            }
+            Ok(())
         };
         if let Err(error) = read() {
             let _ = sender.blocking_send(Err(error));
@@ -387,13 +397,9 @@ fn removed_files(
     snapshot: &SnapshotRef,
     visit: &mut dyn FnMut(SnapshotFile) -> Result<bool, Error>,
 ) -> Result<bool, Error> {
-    let range = match commit_range(snapshot, 0, engine.as_ref()) {
-        Ok(range) => range,
-        Err(KernelError::StartVersionNotFound { earliest, .. }) => {
-            commit_range(snapshot, earliest, engine.as_ref()).map_err(kernel_error)?
-        }
-        Err(KernelError::EmptyLog) => return Ok(true),
-        Err(error) => return Err(kernel_error(error)),
+    let range = match tombstone_range(engine, snapshot)? {
+        Some(range) => range,
+        None => return Ok(true),
     };
     let partition_columns = snapshot
         .table_configuration()
@@ -406,6 +412,38 @@ fn removed_files(
         stopped: false,
         error: None,
     };
+    visit_removes(engine, &range, &mut visitor)?;
+    match visitor.error {
+        Some(error) => Err(error),
+        None => Ok(!visitor.stopped),
+    }
+}
+
+/// The log range whose commits still hold a `remove` action, or `None` when
+/// every commit is checkpointed away.
+fn tombstone_range(
+    engine: &Arc<dyn Engine>,
+    snapshot: &SnapshotRef,
+) -> Result<Option<CommitRange>, Error> {
+    match commit_range(snapshot, 0, engine.as_ref()) {
+        Ok(range) => Ok(Some(range)),
+        Err(KernelError::StartVersionNotFound { earliest, .. }) => {
+            commit_range(snapshot, earliest, engine.as_ref())
+                .map(Some)
+                .map_err(kernel_error)
+        }
+        Err(KernelError::EmptyLog) => Ok(None),
+        Err(error) => Err(kernel_error(error)),
+    }
+}
+
+/// Read every `remove` action of the range's commits, stopping when the
+/// visitor does.
+fn visit_removes(
+    engine: &Arc<dyn Engine>,
+    range: &CommitRange,
+    visitor: &mut RemovedVisitor<'_>,
+) -> Result<(), Error> {
     let commits = range
         .commits(Arc::clone(engine), None, &[DeltaAction::Remove])
         .map_err(kernel_error)?;
@@ -424,10 +462,7 @@ fn removed_files(
             break;
         }
     }
-    match visitor.error {
-        Some(error) => Err(error),
-        None => Ok(!visitor.stopped),
-    }
+    Ok(())
 }
 
 /// The log range ending at `snapshot`'s version, newest commit first.

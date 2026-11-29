@@ -14,9 +14,14 @@
 //! Everything here is single-threaded: a child's standard error goes straight to
 //! a file the driver owns, and the driver polls the child with `try_wait`. No
 //! waiter thread, no channel, no shared state.
+//!
+//! A run that reaches a catalog also starts one `pqbench proxy` from the same
+//! pinned image and points the scripts at it, so every `pqbench` the run starts
+//! shares that proxy's one cache and one pacer. It dies with the driver like any
+//! other child.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
@@ -74,27 +79,7 @@ impl Runner {
             .stderr(Stdio::from(stderr));
         #[cfg(unix)]
         command.process_group(0);
-        #[cfg(target_os = "linux")]
-        {
-            let descriptor = self.binary.raw_descriptor();
-            let parent = std::process::id() as libc::pid_t;
-            // SAFETY: `fcntl`, `prctl`, `getppid`, and `_exit` are
-            // async-signal-safe, so they may run between fork and exec.
-            unsafe {
-                command.pre_exec(move || {
-                    if libc::fcntl(descriptor, libc::F_SETFD, 0) == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::getppid() != parent {
-                        libc::_exit(1);
-                    }
-                    Ok(())
-                });
-            }
-        }
+        self.binary.pin(&mut command);
         let child = command
             .spawn()
             .map_err(|error| format!("cannot start {name}: {error}"))?;
@@ -235,6 +220,95 @@ impl PinnedBinary {
     #[cfg(target_os = "linux")]
     fn raw_descriptor(&self) -> i32 {
         self.file.as_raw_fd()
+    }
+
+    /// A command running this image.
+    fn command(&self) -> Command {
+        let mut command = Command::new(self.program());
+        self.pin(&mut command);
+        command
+    }
+
+    /// Pin `command`'s child to this image and to the driver's lifetime: it
+    /// inherits the image's descriptor (Linux clears its close-on-exec bit) and
+    /// is killed when the driver goes away.
+    fn pin(&self, command: &mut Command) {
+        #[cfg(target_os = "linux")]
+        {
+            let descriptor = self.raw_descriptor();
+            let parent = std::process::id() as libc::pid_t;
+            // SAFETY: `fcntl`, `prctl`, `getppid`, and `_exit` are
+            // async-signal-safe, so they may run between fork and exec.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::fcntl(descriptor, libc::F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = command;
+    }
+}
+
+/// A `pqbench proxy` the run's scripts point their catalog requests at: the
+/// bound address it advertised, and the child that serves it.
+pub(crate) struct Proxy {
+    child: Child,
+    endpoint: String,
+}
+
+impl Proxy {
+    /// Start `pqbench proxy` from `binary` on an ephemeral port and read the
+    /// endpoint it prints, which is the one line it writes when ready.
+    pub(crate) fn start(binary: &PinnedBinary) -> Result<Self, String> {
+        let mut command = binary.command();
+        command
+            .args(["proxy", "--bind", "127.0.0.1:0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("cannot start pqbench proxy: {error}"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "pqbench proxy has no standard output".to_string())?;
+        let mut proxy = Proxy {
+            child,
+            endpoint: String::new(),
+        };
+        for line in BufReader::new(stdout).lines() {
+            let line =
+                line.map_err(|error| format!("cannot read the pqbench proxy's output: {error}"))?;
+            let endpoint = line.trim();
+            if !endpoint.is_empty() {
+                proxy.endpoint = endpoint.to_string();
+                return Ok(proxy);
+            }
+        }
+        Err("pqbench proxy exited before printing its endpoint".to_string())
+    }
+
+    /// The URL the scripts name as `PQB_ENDPOINT`.
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 

@@ -122,10 +122,12 @@ fault — is dropped by the level: it names the ref and the cause on standard
 error, finishes the stream, and exits non-zero with the count, so one bad ref
 does not truncate a walk. The drop is only the read: a ref that does not name a
 resource, a record whose fields are wrong, or an output failure still fails the
-level. Each level paces its own catalog requests — `--catalog-rps`, 15/s under
-Unity by default — so the levels do not answer 429 in the first place; a 429
-that does arrive holds the pacer for its `Retry-After`. A transient failure can
-still make a level fail, and the shell can retry the pipeline as it is.
+level. A level's requests are not paced: pacing is one process's job — point
+`PQB_ENDPOINT` at `pqbench proxy` and every level of the pipeline shares its
+cache and its one pacer, so the levels do not answer 429 in the first place; a
+429 that does arrive holds the proxy's pacer for its `Retry-After`. A transient
+failure can still make a level fail, and the shell can retry the pipeline as it
+is.
 
 `list catalogs | list schemas` lists every schema at the endpoint; `list
 catalogs | get catalog` enriches each catalog instead. `get` emits the same
@@ -205,7 +207,7 @@ is one page of the endpoint's first listing level under that credential: the
 Unity catalogs, or the Iceberg REST base's namespaces. A failed check does not
 stop the next one, so one run reports every problem.
 
-## Lease cache and pacing
+## Lease cache, pacing, and the proxy
 
 Each stage of a pipeline is its own process, so the lease cache is
 process-local: a stage resolves a table's lease once and keeps it for the
@@ -220,14 +222,31 @@ call for thirty seconds, so a file walk does not retry the same answer once per
 file. A `catalogs/local/…` table is a path, not a catalog: it is read with the
 process's own `AWS_*` and never vends.
 
-The same workspace holds the pacer. `--catalog-rps` (or `PQB_CATALOG_RPS`, or
-`catalog-rps` in a profile) sets how many catalog requests a second a command
+The pacer lives in `pqbench proxy`, not in the library. A `pqbench` command is
+a plain HTTP client: it sends no more than its caller asks for, and a catalog
+that answers 429 is what a walk sees. Pacing and cross-process sharing are the
+proxy's job because they are not per-call policy:
+
+```console no-run
+$ pqbench proxy --endpoint https://dbc-….cloud.databricks.com/api/2.1/unity-catalog
+http://127.0.0.1:41021/api/2.1/unity-catalog
+$ PQB_ENDPOINT=http://127.0.0.1:41021/api/2.1/unity-catalog pqbench list catalogs
+```
+
+`--rps` (or `PQB_PROXY_RPS`) sets how many upstream requests a second the proxy
 makes; the default is 15 under the Unity dialect, the catalog's per-endpoint
 ceiling, and unpaced under Iceberg REST. `0` turns pacing off. The pacer is a
-strict interval — one request per `1 / rps` seconds, no burst — so a wide
-`--fan-out` queues its requests instead of tripping the rate limit, and a `429`
-holds the queue for its `Retry-After` (one second when the answer names none,
-capped at a minute).
+strict interval — one request per `1 / rps` seconds, no burst — shared by every
+process behind the proxy, and a `429` holds the slot for its `Retry-After` (one
+second when the answer names none, capped at a minute).
+
+Its cache is the other half: a `200` for an OAuth token, a vended credential,
+or a read-only catalog GET is held until just before the lifetime the upstream
+reported, keyed by method, path, the `Authorization` header, and the body. Two
+separate `pqbench` processes behind one proxy therefore read the catalog once,
+and a request carrying another bearer — or none — is never answered from a
+first caller's entry. `--ttl 0` keeps the token and credential caches and turns
+the GET cache off.
 
 Service-principal tokens are cached the same way: one minted bearer per
 workspace, reused until it is nearly expired.

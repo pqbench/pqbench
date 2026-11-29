@@ -696,72 +696,94 @@ fn is_null(value: &Avro) -> bool {
 }
 
 fn partition_text(transform: &str, source_type: Option<&str>, value: &Avro) -> String {
-    let iso = |time: DateTime<Utc>| time.to_rfc3339_opts(SecondsFormat::AutoSi, true);
     let value = strip_union(value);
-    // A logical type renders as itself: the manifest stored the date or
-    // timestamp the table's type means, not a bare count.
-    let logical = match value {
-        Avro::Date(days) => Some(civil_date(i64::from(*days)).unwrap_or_else(|| days.to_string())),
-        Avro::TimestampMillis(millis) | Avro::LocalTimestampMillis(millis) => {
-            Some(DateTime::from_timestamp_millis(*millis).map_or_else(|| millis.to_string(), iso))
-        }
-        Avro::TimestampMicros(micros) | Avro::LocalTimestampMicros(micros) => {
-            Some(DateTime::from_timestamp_micros(*micros).map_or_else(|| micros.to_string(), iso))
-        }
-        Avro::TimestampNanos(nanos) | Avro::LocalTimestampNanos(nanos) => {
-            Some(iso(DateTime::from_timestamp_nanos(*nanos)))
-        }
-        _ => None,
-    };
-    if let Some(text) = logical {
+    if let Some(text) = logical_text(value) {
         return text;
     }
     let transform = transform.split('[').next().unwrap_or(transform);
     if let Some(number) = whole(value) {
-        if transform == "year" {
-            return format!("{:04}", 1970 + number);
-        }
-        if transform == "month" {
-            return format!(
-                "{:04}-{:02}",
-                1970 + number.div_euclid(12),
-                number.rem_euclid(12) + 1
-            );
-        }
-        if transform == "day" {
-            return civil_date(number).unwrap_or_else(|| number.to_string());
-        }
-        if transform == "hour" {
-            return number
-                .checked_mul(3_600)
-                .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
-                .map_or_else(
-                    || number.to_string(),
-                    |time| time.format("%Y-%m-%d-%H").to_string(),
-                );
-        }
-        if transform.is_empty() || transform == "identity" {
-            match source_type {
-                Some("date") => return civil_date(number).unwrap_or_else(|| number.to_string()),
-                Some("timestamp" | "timestamptz") => {
-                    return DateTime::from_timestamp_micros(number)
-                        .map_or_else(|| number.to_string(), iso)
-                }
-                Some("timestamp_ms") => {
-                    return DateTime::from_timestamp_millis(number)
-                        .map_or_else(|| number.to_string(), iso)
-                }
-                Some("timestamp_ns" | "timestamptz_ns") => {
-                    return iso(DateTime::from_timestamp_nanos(number))
-                }
-                _ => {}
-            }
-        }
-        return number.to_string();
+        return whole_text(transform, source_type, number);
     }
     if let Some(bytes) = byte_value(value) {
         return bytes_text(transform, source_type, &bytes);
     }
+    plain_text(value)
+}
+
+fn iso_text(time: DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(SecondsFormat::AutoSi, true)
+}
+
+/// A logical type renders as itself: the manifest stored the date or
+/// timestamp the table's type means, not a bare count.
+fn logical_text(value: &Avro) -> Option<String> {
+    match value {
+        Avro::Date(days) => Some(civil_date(i64::from(*days)).unwrap_or_else(|| days.to_string())),
+        Avro::TimestampMillis(millis) | Avro::LocalTimestampMillis(millis) => Some(
+            DateTime::from_timestamp_millis(*millis).map_or_else(|| millis.to_string(), iso_text),
+        ),
+        Avro::TimestampMicros(micros) | Avro::LocalTimestampMicros(micros) => Some(
+            DateTime::from_timestamp_micros(*micros).map_or_else(|| micros.to_string(), iso_text),
+        ),
+        Avro::TimestampNanos(nanos) | Avro::LocalTimestampNanos(nanos) => {
+            Some(iso_text(DateTime::from_timestamp_nanos(*nanos)))
+        }
+        _ => None,
+    }
+}
+
+/// An integer partition value as the text its transform names.
+fn whole_text(transform: &str, source_type: Option<&str>, number: i64) -> String {
+    if transform == "year" {
+        return format!("{:04}", 1970 + number);
+    }
+    if transform == "month" {
+        return format!(
+            "{:04}-{:02}",
+            1970 + number.div_euclid(12),
+            number.rem_euclid(12) + 1
+        );
+    }
+    if transform == "day" {
+        return civil_date(number).unwrap_or_else(|| number.to_string());
+    }
+    if transform == "hour" {
+        return number
+            .checked_mul(3_600)
+            .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
+            .map_or_else(
+                || number.to_string(),
+                |time| time.format("%Y-%m-%d-%H").to_string(),
+            );
+    }
+    let identity = transform.is_empty() || transform == "identity";
+    if identity {
+        if let Some(text) = identity_text(source_type, number) {
+            return text;
+        }
+    }
+    number.to_string()
+}
+
+/// An untransformed integer as the text its source column's type means.
+fn identity_text(source_type: Option<&str>, number: i64) -> Option<String> {
+    match source_type {
+        Some("date") => Some(civil_date(number).unwrap_or_else(|| number.to_string())),
+        Some("timestamp" | "timestamptz") => Some(
+            DateTime::from_timestamp_micros(number).map_or_else(|| number.to_string(), iso_text),
+        ),
+        Some("timestamp_ms") => Some(
+            DateTime::from_timestamp_millis(number).map_or_else(|| number.to_string(), iso_text),
+        ),
+        Some("timestamp_ns" | "timestamptz_ns") => {
+            Some(iso_text(DateTime::from_timestamp_nanos(number)))
+        }
+        _ => None,
+    }
+}
+
+/// A value with no logical type and no transform: its own text.
+fn plain_text(value: &Avro) -> String {
     match value {
         Avro::Boolean(flag) => flag.to_string(),
         Avro::Float(number) => number.to_string(),
@@ -890,65 +912,87 @@ fn table_root(location: &str) -> Result<TableRoot, Error> {
 }
 
 fn data_file_parts(root: &TableRoot, location: &str) -> Result<(String, String), Error> {
-    let outside = || {
-        Error::Invalid(format!(
-            "active data file is outside the Iceberg table location: {location}"
-        ))
-    };
     match root {
-        TableRoot::Local(root) => {
-            let candidate = if location.contains("://") {
-                let url = Url::parse(location).map_err(Error::Uri)?;
-                if url.scheme() != "file" {
-                    return Err(Error::Invalid(format!(
-                        "active data file is not local: {location}"
-                    )));
-                }
-                url.to_file_path().map_err(|()| {
-                    Error::Invalid(format!(
-                        "cannot convert active data file to a path: {location}"
-                    ))
-                })?
-            } else {
-                relative_data_path(location)?.to_path_buf()
-            };
-            let full = if candidate.is_absolute() {
-                candidate
-            } else {
-                root.join(candidate)
-            };
-            let relative = full.strip_prefix(root).map_err(|_| outside())?;
-            if !is_normal_relative(relative) {
-                return Err(outside());
-            }
-            let slash = relative
-                .components()
-                .filter_map(|c| match c {
-                    Component::Normal(part) => Some(part.to_string_lossy()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("/");
-            Ok((full.to_string_lossy().into_owned(), slash))
-        }
-        TableRoot::Object(base) => {
-            let url = if location.contains("://") {
-                Url::parse(location).map_err(Error::Uri)?
-            } else {
-                relative_data_path(location)?;
-                base.join(location).map_err(Error::Uri)?
-            };
-            if url.scheme() != base.scheme() || url.host_str() != base.host_str() {
-                return Err(outside());
-            }
-            let relative =
-                crate::v1::name::decode(url.path().strip_prefix(base.path()).ok_or_else(outside)?);
-            if !is_normal_relative(Path::new(&relative)) {
-                return Err(outside());
-            }
-            Ok((url.into(), relative))
-        }
+        TableRoot::Local(root) => local_data_file_parts(root, location),
+        TableRoot::Object(base) => object_data_file_parts(base, location),
     }
+}
+
+fn data_file_location_error(location: &str) -> Error {
+    Error::Invalid(format!(
+        "active data file is outside the Iceberg table location: {location}"
+    ))
+}
+
+fn local_data_file_parts(root: &Path, location: &str) -> Result<(String, String), Error> {
+    let candidate = local_candidate(location)?;
+    let full = if candidate.is_absolute() {
+        candidate
+    } else {
+        root.join(candidate)
+    };
+    let relative = full
+        .strip_prefix(root)
+        .map_err(|_| data_file_location_error(location))?;
+    if !is_normal_relative(relative) {
+        return Err(data_file_location_error(location));
+    }
+    Ok((full.to_string_lossy().into_owned(), slash_path(relative)))
+}
+
+/// The path an active data file's location names, on a local table.
+fn local_candidate(location: &str) -> Result<PathBuf, Error> {
+    if !location.contains("://") {
+        return relative_data_path(location).map(Path::to_path_buf);
+    }
+    let url = Url::parse(location).map_err(Error::Uri)?;
+    if url.scheme() != "file" {
+        return Err(Error::Invalid(format!(
+            "active data file is not local: {location}"
+        )));
+    }
+    url.to_file_path().map_err(|()| {
+        Error::Invalid(format!(
+            "cannot convert active data file to a path: {location}"
+        ))
+    })
+}
+
+/// A relative path as its slash-separated text.
+fn slash_path(relative: &Path) -> String {
+    relative
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => Some(part.to_string_lossy()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn object_data_file_parts(base: &Url, location: &str) -> Result<(String, String), Error> {
+    let url = data_file_url(base, location)?;
+    if url.scheme() != base.scheme() || url.host_str() != base.host_str() {
+        return Err(data_file_location_error(location));
+    }
+    let relative = crate::v1::name::decode(
+        url.path()
+            .strip_prefix(base.path())
+            .ok_or_else(|| data_file_location_error(location))?,
+    );
+    if !is_normal_relative(Path::new(&relative)) {
+        return Err(data_file_location_error(location));
+    }
+    Ok((url.into(), relative))
+}
+
+/// The URL an active data file's location names, on an object-store table.
+fn data_file_url(base: &Url, location: &str) -> Result<Url, Error> {
+    if location.contains("://") {
+        return Url::parse(location).map_err(Error::Uri);
+    }
+    relative_data_path(location)?;
+    base.join(location).map_err(Error::Uri)
 }
 
 fn is_normal_relative(path: &Path) -> bool {

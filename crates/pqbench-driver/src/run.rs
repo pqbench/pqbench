@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use pqbench_model_v1::Partition;
 use serde::Serialize;
 
-use crate::process::{Runner, Spawned};
+use crate::process::{PinnedBinary, Proxy, Runner, Spawned};
 use crate::run_control;
 use crate::scripts::{self, Scripts};
 use crate::store;
@@ -68,9 +68,13 @@ pub(crate) fn run(args: &RunArgs) -> Result<(), String> {
     let scripts = scripts::materialize(&store)?;
     let run_control = run_control::read()?;
     let binary = crate::process::PinnedBinary::open(args.pqbench.as_deref())?;
+
+    // One proxy for the whole run: every `pqbench` the two scripts start shares
+    // its cache and its pacer. It dies with this function.
+    let proxy = start_proxy(args, &binary)?;
     let runner = Runner::new(binary, run_control.step_timeout);
 
-    let environment = base_environment(args);
+    let environment = base_environment(args, proxy.as_ref());
     walk(args, &store, &scripts, &runner, &environment)?;
 
     let partitions = store::read_walk(&store)?;
@@ -99,11 +103,15 @@ pub(crate) fn run(args: &RunArgs) -> Result<(), String> {
     );
     let _ = fs::remove_dir_all(&jobs_directory);
     store::prune(&store, &expected)?;
+    report_failures(&failures)
+}
 
+/// Print every failed partition and fail the run when there was one.
+fn report_failures(failures: &[String]) -> Result<(), String> {
     if failures.is_empty() {
         return Ok(());
     }
-    for failure in &failures {
+    for failure in failures {
         eprintln!("pqbench-driver: {failure}");
     }
     Err(format!(
@@ -276,11 +284,31 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
         .map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
-fn base_environment(args: &RunArgs) -> Vec<(String, String)> {
-    vec![(
+fn base_environment(args: &RunArgs, proxy: Option<&Proxy>) -> Vec<(String, String)> {
+    let mut environment = vec![(
         "PQB_LOW_NETWORK".to_string(),
         if args.low_network { "1" } else { "0" }.to_string(),
-    )]
+    )];
+    if let Some(proxy) = proxy {
+        environment.push(("PQB_ENDPOINT".to_string(), proxy.endpoint().to_string()));
+    }
+    environment
+}
+
+/// Start the run's proxy when the run reaches a catalog: a `--walk-tables` run
+/// with no endpoint configured reads local tables only, and starts none.
+fn start_proxy(args: &RunArgs, binary: &PinnedBinary) -> Result<Option<Proxy>, String> {
+    if args.walk_tables.is_some() && !endpoint_configured() {
+        return Ok(None);
+    }
+    Proxy::start(binary).map(Some)
+}
+
+/// Whether the environment names the catalog endpoint the scripts would use.
+fn endpoint_configured() -> bool {
+    ["PQB_ENDPOINT", "DATABRICKS_HOST"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
 fn now_ms() -> u64 {

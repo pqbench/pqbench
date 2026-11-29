@@ -1,8 +1,11 @@
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::Stdio;
 
 use serde_json::json;
 
-use crate::common::{format_table, ndjson, parent, pipe, pipe_env, routes, server, source};
+use crate::common::{
+    format_table, ndjson, parent, pipe, pipe_env, pqbench, routes, server, source,
+};
 
 /// One endpoint that answers one page per request, in order.
 fn server_pages(bodies: &'static [&'static str]) -> String {
@@ -280,6 +283,150 @@ fn catalog_ls_and_get_name_the_iceberg_rest_catalog() {
     assert_eq!(ndjson(&got.stdout), [json!({"name": "catalogs/demo"})]);
 }
 
+/// A `pqbench proxy` in front of one upstream, killed when the test ends.
+struct Proxy {
+    child: std::process::Child,
+    endpoint: String,
+}
+
+impl Proxy {
+    /// Start a proxy and read the endpoint it prints when it is ready.
+    fn start(upstream: &str, args: &[&str]) -> Self {
+        let mut child = pqbench()
+            .args(["proxy", "--endpoint", upstream])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("pqbench proxy");
+        let mut endpoint = String::new();
+        BufReader::new(child.stdout.take().expect("proxy stdout"))
+            .read_line(&mut endpoint)
+            .expect("the proxy's endpoint line");
+        let proxy = Self {
+            child,
+            endpoint: endpoint.trim().to_string(),
+        };
+        assert!(!proxy.endpoint.is_empty(), "the proxy printed no endpoint");
+        proxy
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let mut report = String::new();
+        if let Some(mut stderr) = self.child.stderr.take() {
+            let _ = stderr.read_to_string(&mut report);
+        }
+        let _ = self.child.wait();
+        if !report.trim().is_empty() {
+            eprintln!("pqbench proxy: {report}");
+        }
+    }
+}
+
+/// One plain `GET` through the proxy, read to the end; the status it answered.
+fn proxy_get(endpoint: &str, path: &str) -> u16 {
+    let address = endpoint.trim_start_matches("http://");
+    let mut stream = std::net::TcpStream::connect(address).expect("proxy connection");
+    let request = format!("GET {path} HTTP/1.1\r\nHost: proxy\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).expect("proxy request");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).expect("proxy response");
+    String::from_utf8_lossy(&response)
+        .split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .expect("a status line")
+}
+
+/// Unity's ceiling is a proactive pace, not a discovery: two distinct catalog
+/// requests through one proxy reach the endpoint at the rate `--rps` names.
+#[test]
+fn proxy_spaces_requests_at_the_configured_rate() {
+    let (upstream, hits) = workspace_routes();
+    let proxy = Proxy::start(&upstream, &["--rps", "2"]);
+
+    for catalog in ["one", "two"] {
+        let path = format!("/api/2.1/unity-catalog/schemas?catalog_name={catalog}");
+        assert_eq!(proxy_get(&proxy.endpoint, &path), 200);
+    }
+
+    let hits = hits.lock().unwrap().clone();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    let gap = hits[1].request_time - hits[0].request_time;
+    assert!(
+        gap >= std::time::Duration::from_millis(400),
+        "two requests at 2/s were {gap:?} apart"
+    );
+}
+
+/// The cache lives in the proxy, not in the client: two separate `pqbench list
+/// schemas` processes behind one proxy read the catalog once. A request with
+/// another bearer, or with none, is not answered from that entry — one
+/// caller's token never answers another's request.
+#[test]
+fn proxy_caches_a_catalog_read_across_processes() {
+    let (upstream, hits) = workspace_routes();
+    let proxy = Proxy::start(&upstream, &["--rps", "0"]);
+    let request = parent("catalogs/dbx_samples");
+
+    for token in ["dapi-shared", "dapi-shared"] {
+        let output = pipe_env(
+            &["list", "schemas"],
+            &request,
+            &[
+                ("PQB_ENDPOINT", proxy.endpoint.as_str()),
+                ("PQB_TOKEN", token),
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(ndjson(&output.stdout).len(), 1);
+    }
+    let listings = || -> Vec<Option<String>> {
+        hits.lock()
+            .unwrap()
+            .iter()
+            .filter(|hit| !hit.path.ends_with("/oidc/v1/token"))
+            .map(|hit| hit.authorization.clone())
+            .collect()
+    };
+    assert_eq!(
+        listings(),
+        [Some("Bearer dapi-shared".to_string())],
+        "the second process read the proxy's cache"
+    );
+
+    // Another bearer, and no bearer at all, miss the entry the first token made.
+    for token in [Some("dapi-other"), None] {
+        let mut environment = vec![("PQB_ENDPOINT", proxy.endpoint.as_str())];
+        if let Some(token) = token {
+            environment.push(("PQB_TOKEN", token));
+        }
+        let output = pipe_env(&["list", "schemas"], &request, &environment);
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(
+        listings(),
+        [
+            Some("Bearer dapi-shared".to_string()),
+            Some("Bearer dapi-other".to_string()),
+            None,
+        ],
+        "a different bearer must not read the cached entry"
+    );
+}
+
 /// One request a fake workspace answered: its path, the bearer it carried, and
 /// when it arrived.
 #[derive(Clone, Debug)]
@@ -340,31 +487,6 @@ fn workspace_routes() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Hit>>>) {
         }
     });
     (address, hits)
-}
-
-/// Unity's ceiling is a proactive pace, not a discovery: a walk asks for two
-/// schemas at two requests a second and the endpoint sees them that far apart.
-#[test]
-fn catalog_requests_are_paced_at_the_configured_rate() {
-    let (address, hits) = workspace_routes();
-    let output = pipe_env(
-        &["list", "schemas", "--catalog-rps", "2"],
-        CATALOG_REFS.as_bytes(),
-        &source(&address),
-    );
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(ndjson(&output.stdout).len(), 2);
-    let hits = hits.lock().unwrap().clone();
-    assert_eq!(hits.len(), 2, "{hits:?}");
-    let gap = hits[1].request_time - hits[0].request_time;
-    assert!(
-        gap >= std::time::Duration::from_millis(400),
-        "two requests at 2/s were {gap:?} apart"
-    );
 }
 
 /// A service principal needs no daemon: the command mints its own bearer with

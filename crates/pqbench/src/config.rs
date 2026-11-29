@@ -9,12 +9,6 @@
 //! The bearer is either static (`token`) or minted from a service principal's
 //! `client_id`/`client_secret`; a static token wins, so a workspace with both
 //! configured uses the one an operator handed it.
-//!
-//! `catalog_rps` is the proactive pacing rate: the workspace spaces its catalog
-//! requests at that many a second instead of discovering the catalog's ceiling
-//! with a `429`. It defaults to Unity's ceiling (fifteen a second) under the
-//! Unity dialect and to none under Iceberg REST; `Some(0)` resolves to `None`,
-//! so an operator can turn pacing off.
 
 use std::fmt;
 use std::time::Duration;
@@ -97,9 +91,6 @@ pub struct Config {
     pub client_id: Option<String>,
     /// The service principal's client secret.
     pub client_secret: Option<Secret>,
-    /// How many catalog requests a second the workspace paces itself to;
-    /// `None` is unpaced.
-    pub catalog_rps: Option<u32>,
 }
 
 impl Default for Config {
@@ -113,7 +104,6 @@ impl Default for Config {
             request_timeout: None,
             client_id: None,
             client_secret: None,
-            catalog_rps: Some(15),
         }
     }
 }
@@ -132,9 +122,6 @@ pub struct Layer {
     pub client_id: Option<String>,
     /// The service principal's client secret, when this layer carries one.
     pub client_secret: Option<Secret>,
-    /// How many catalog requests a second the workspace paces itself to, when
-    /// this layer names one; `Some(0)` turns pacing off.
-    pub catalog_rps: Option<u32>,
 }
 
 /// A setting several layers each contribute. `self.combine(higher)` overlays a
@@ -158,23 +145,16 @@ impl Combine for Layer {
             dialect: self.dialect.combine(higher.dialect),
             client_id: self.client_id.combine(higher.client_id),
             client_secret: self.client_secret.combine(higher.client_secret),
-            catalog_rps: self.catalog_rps.combine(higher.catalog_rps),
         }
     }
 }
 
 impl Layer {
     /// Apply the defaults, yielding the run's [`Config`]: the dialect defaults
-    /// to Unity, a missing endpoint stays empty — a command that reads only
-    /// storage needs none — and the pacing rate follows the dialect unless the
-    /// layers named one (`Some(0)` is unpaced).
+    /// to Unity and a missing endpoint stays empty — a command that reads only
+    /// storage needs none.
     pub fn resolve(self) -> Config {
         let dialect = self.dialect.unwrap_or(Dialect::Unity);
-        let catalog_rps = match self.catalog_rps {
-            Some(0) => None,
-            Some(requests_per_second) => Some(requests_per_second),
-            None => (dialect == Dialect::Unity).then_some(15),
-        };
         Config {
             endpoint: self.endpoint.unwrap_or_default(),
             token: self.token,
@@ -182,7 +162,6 @@ impl Layer {
             request_timeout: None,
             client_id: self.client_id,
             client_secret: self.client_secret,
-            catalog_rps,
         }
     }
 }
@@ -225,41 +204,6 @@ mod tests {
         assert_eq!(config.token.as_deref(), Some("flag"));
         assert_eq!(config.client_id.as_deref(), Some("flag-id"));
         assert_eq!(config.dialect, Dialect::Iceberg);
-    }
-
-    /// The pacing rate follows the dialect by default, and a layer's own rate
-    /// wins — with `Some(0)` meaning unpaced.
-    #[test]
-    fn the_pacing_rate_follows_the_dialect_unless_a_layer_names_one() {
-        assert_eq!(Layer::default().resolve().catalog_rps, Some(15));
-        let iceberg = Layer {
-            dialect: Some(Dialect::Iceberg),
-            ..Layer::default()
-        };
-        assert_eq!(iceberg.clone().resolve().catalog_rps, None);
-        assert_eq!(
-            Layer {
-                catalog_rps: Some(60),
-                ..iceberg.clone()
-            }
-            .resolve()
-            .catalog_rps,
-            Some(60)
-        );
-        assert_eq!(
-            Layer {
-                catalog_rps: Some(0),
-                ..Layer::default()
-            }
-            .resolve()
-            .catalog_rps,
-            None
-        );
-        assert_eq!(
-            Config::default().catalog_rps,
-            Some(15),
-            "the default matches the Unity dialect"
-        );
     }
 
     #[test]

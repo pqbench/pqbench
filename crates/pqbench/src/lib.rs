@@ -35,7 +35,6 @@ pub mod http;
 pub mod metastore;
 pub mod oauth;
 pub mod partition;
-mod rate;
 pub mod schema;
 pub mod skill;
 pub mod table;

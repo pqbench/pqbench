@@ -26,6 +26,7 @@ mod metastore;
 mod parse;
 mod partition;
 mod profile;
+mod proxy;
 mod render;
 mod rows;
 mod sample;
@@ -150,6 +151,13 @@ enum Command {
         after_long_help = help::SETUP_AFTER
     )]
     Setup(setup::SetupArgs),
+    #[command(
+        about = help::PROXY_ABOUT,
+        long_about = help::PROXY_LONG_ABOUT,
+        after_help = help::PROXY_AFTER,
+        after_long_help = help::PROXY_AFTER
+    )]
+    Proxy(proxy::ProxyArgs),
 }
 
 /// Parse the command line, resolve the shared configuration, and run one
@@ -179,45 +187,82 @@ async fn dispatch(cli: Cli) -> Result<(), CliError> {
     )?;
     let workspace = pqbench::Workspace::new(config)?;
     let lake = pqbench::Lake::new(&workspace);
-    // The lease cache shares the workspace: one catalog identity, one pacer,
-    // one minted bearer. Catalog levels take the workspace itself.
+    // The lease cache shares the workspace: one catalog identity, one minted
+    // bearer. Catalog levels take the workspace itself.
     let leases = leases::Leases::new(workspace.clone());
-    match cli.command {
-        Command::Diff(args) => diff::run(&lake, &args).await,
-        Command::Lz(args) => lz::run(&args).await,
-        Command::Compression(args) => compression::run(&args).await,
-        Command::Bytemass(args) => bytemass::run(&lake, &leases, &args).await,
-        Command::Get(args) => get::run(&workspace, &lake, &leases, &args).await,
-        Command::Format(args) => format::run(&args).await,
-        Command::TableFile(args) => table_file::run(&args).await,
-        Command::Download(args) => file::download::run(&lake, &leases, &args).await,
-        Command::List(args) => list::run(&workspace, &lake, &leases, &args).await,
-        Command::Sample(args) => sample::run(&args).await,
-        Command::Profile(args) => profile::run(&args).await,
-        Command::Summarize(args) => summarize::run(&args).await,
-        Command::Skill(args) => skill::run(&args),
-        Command::Setup(args) => setup::run(&workspace, &args).await,
+    run_command(&cli.command, &workspace, &lake, &leases).await
+}
+
+/// Run one command: the levels that read only local bytes or standard input
+/// need no workspace, so they are their own group.
+async fn run_command(
+    command: &Command,
+    workspace: &pqbench::Workspace,
+    lake: &pqbench::Lake,
+    leases: &leases::Leases,
+) -> Result<(), CliError> {
+    match command {
+        Command::Diff(args) => diff::run(lake, args).await,
+        Command::Lz(args) => lz::run(args).await,
+        Command::Compression(args) => compression::run(args).await,
+        Command::Bytemass(args) => bytemass::run(lake, leases, args).await,
+        Command::Format(args) => format::run(args).await,
+        Command::TableFile(args) => table_file::run(args).await,
+        Command::Sample(args) => sample::run(args).await,
+        Command::Profile(args) => profile::run(args).await,
+        Command::Summarize(args) => summarize::run(args).await,
+        Command::Skill(args) => skill::run(args),
+        catalog => run_catalog(catalog, workspace, lake, leases).await,
+    }
+}
+
+/// Run a command that reads the catalog or the endpoint.
+async fn run_catalog(
+    command: &Command,
+    workspace: &pqbench::Workspace,
+    lake: &pqbench::Lake,
+    leases: &leases::Leases,
+) -> Result<(), CliError> {
+    match command {
+        Command::Get(args) => get::run(workspace, lake, leases, args).await,
+        Command::Download(args) => file::download::run(lake, leases, args).await,
+        Command::List(args) => list::run(workspace, lake, leases, args).await,
+        Command::Setup(args) => setup::run(workspace, args).await,
+        Command::Proxy(args) => proxy::run(workspace, args).await,
+        local => unreachable!("{} reads no catalog", local.name()),
     }
 }
 
 impl Command {
-    /// The command's name, used in configuration errors.
+    /// The command's name, used in configuration errors. The four resource
+    /// verbs name the resource they read (`get table`), so they answer for
+    /// themselves; every other subcommand's name is fixed.
     fn name(&self) -> &'static str {
+        match self {
+            Command::Get(args) => args.name(),
+            Command::List(args) => args.name(),
+            Command::Sample(args) => args.name(),
+            Command::Summarize(args) => args.name(),
+            fixed => fixed.fixed_name(),
+        }
+    }
+
+    /// The name of a subcommand whose name does not follow its arguments; the
+    /// resource verbs above never reach it.
+    fn fixed_name(&self) -> &'static str {
         match self {
             Command::Diff(_) => "diff",
             Command::Lz(_) => "lz",
             Command::Compression(_) => "compression",
             Command::Bytemass(_) => "bytemass",
-            Command::Get(args) => args.name(),
             Command::Format(_) => "format",
             Command::TableFile(_) => "table-file",
             Command::Download(_) => "download",
-            Command::List(args) => args.name(),
-            Command::Sample(args) => args.name(),
             Command::Profile(_) => "profile",
-            Command::Summarize(args) => args.name(),
             Command::Skill(_) => "skill",
             Command::Setup(_) => "setup",
+            Command::Proxy(_) => "proxy",
+            _ => unreachable!("the resource verbs name themselves"),
         }
     }
 
@@ -227,6 +272,8 @@ impl Command {
         match self {
             Command::Get(args) => args.requires_endpoint(),
             Command::List(args) => args.requires_endpoint(),
+            // The proxy forwards to the endpoint the configuration names.
+            Command::Proxy(_) => true,
             _ => false,
         }
     }

@@ -28,9 +28,10 @@ that level exits non-zero; `scripts/dbx-walk.sh` filters the listing to
 catalog with many tables, not one big table — the design target is "jobs are
 limited not by big tables, but by the number of tables in a catalog".
 
-Each stage caches the leases it resolves and pages its catalog requests at
-15/s (`--catalog-rps`), so a wide fan-out queues instead of tripping the
-endpoint's rate limit; a stage never asks the catalog for the same table twice.
+Each stage caches the leases it resolves, and one `pqbench proxy` in front of
+the endpoint paces them together at 15/s (`--rps`), so a wide fan-out queues
+instead of tripping the endpoint's rate limit; a stage never asks the catalog
+for the same table twice, and the proxy never forwards the same request twice.
 
 ## Point it at a target
 
@@ -55,8 +56,9 @@ The walk's catalog levels span the whole Unity Catalog; the table levels
 descend the one catalog this principal may read outside compute
 (`PQB_WALK_CATALOG`, default `pqbench_ext`). Unity refuses
 `EXTERNAL USE SCHEMA` on the sample and managed-default catalogs, and a live run
-shares the endpoint and is rate-limited, so every catalog level paces its own
-requests at 15/s and the script retries the walk on a transient failure.
+shares the endpoint and is rate-limited, so the walk reads through one
+`pqbench proxy` paced at 15/s and the script retries the walk on a transient
+failure.
 
 ## Run perf
 
@@ -90,21 +92,26 @@ time and bytes read as well.
 - Flag obvious latency (retries, serial round trips beyond one per command,
   whole-object reads) and fix the obvious cause. No micro-optimization.
 
-## Lease cache and pacing
+## Lease cache, proxy, and pacing
 
 Every process resolves the leases it reads under and keeps them for the
 command: a stage asks the catalog once per table, not once per file, and
 refreshes a lease five minutes before its expiry. The cache is bounded and
 remembers a failure briefly, so one broken table's thousand files cost one
-call rather than a thousand. There is no cross-process cache and no socket: a
-pipeline's stages each own what they ask for, which keeps every stage a plain
-process that can be run, timed, and profiled on its own.
+call rather than a thousand. It is process-local by design: a stage owns what
+it asks for, which keeps every stage a plain process that can be run, timed,
+and profiled on its own.
 
-Catalog requests are paced in the process, too: `--catalog-rps` (15/s by
-default under Unity, the catalog's per-endpoint ceiling) spaces them at a
-strict interval, so a wide `--fan-out` queues instead of answering `429`, and a
-`429` that arrives holds the queue for its `Retry-After`. A `catalogs/local/…`
+What a single process cannot do is share. Catalog requests are paced by
+`pqbench proxy` (`--rps`, 15/s by default under Unity, the catalog's
+per-endpoint ceiling), which every process the run starts points
+`PQB_ENDPOINT` at: one cache, one pacer, one strict interval, so a wide
+`--fan-out` queues instead of answering `429`, and a `429` that arrives holds
+the slot for its `Retry-After`. The proxy is also the cross-process cache — a
+second process's read of the same catalog page costs no upstream call — and it
+is opt-in: without it each command is a plain HTTP client. A `catalogs/local/…`
 read never vends and never asks the catalog.
 
-Measure the walk on your own catalog: the cache turns a per-file question into
-a per-table one, and the pacer turns a burst into a rate the endpoint allows.
+Measure the walk on your own catalog: the lease cache turns a per-file question
+into a per-table one, and the proxy turns a burst into a rate the endpoint
+allows.

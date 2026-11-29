@@ -21,6 +21,7 @@ Commands compose on pipes: each writes a resource the next command reads.
   summarize     → ColumnMass           estimate each column's mass (summarize columns)
   skill         → markdown             bundled agent recipes (write / DDL / codec)
   format        → tables / HTML        render a stream (--html for the treemap)
+  proxy         → URL                  cache and pace a catalog for many processes
 
 The walk reads with two verbs: `get` reads one resource, `list` lists a
 collection; `sample` and `summarize` reduce one.
@@ -39,7 +40,7 @@ Examples:
   pqbench list catalogs | pqbench list schemas | pqbench list tables
   pqbench list catalogs | pqbench list schemas | pqbench list tables \\
     | pqbench get table | pqbench list files | pqbench bytemass
-  pqbench list tables --catalog-rps 30 | pqbench get table
+  pqbench list tables | pqbench get table
   pqbench lz file.bin -c zstd@3 --samples 10
   pqbench compression data.parquet --per-column
   pqbench profile data.parquet --columns 'text' --top 5
@@ -90,9 +91,9 @@ Auth (how to reach data):
     for storage-lease vending; a PAT is not an S3 key.
 
     Service-principal OAuth (PQB_CLIENT_ID / PQB_CLIENT_SECRET) mints a
-    bearer in this process, reused until it is nearly expired. The walk paces
-    its catalog requests (--catalog-rps; 15/s under Unity, unpaced under
-    Iceberg), so the endpoint's ceiling is never reached.
+    bearer in this process, reused until it is nearly expired. A command does
+    not pace itself: `pqbench proxy` caches and paces a catalog for every
+    process in a walk (15/s under Unity, unpaced under Iceberg).
 
   Databricks-governed tables
     Each storage-reading stage resolves the table's vended lease itself — a
@@ -530,7 +531,6 @@ SDK from probing EC2 metadata, which hangs where that endpoint is blackholed.
   token     --token    | PQB_TOKEN    | DATABRICKS_TOKEN
   client    --client-id / --client-secret | PQB_CLIENT_ID / PQB_CLIENT_SECRET
   format    --table-format | PQB_TABLE_FORMAT (unity default)
-  pacing    --catalog-rps  | PQB_CATALOG_RPS (15 under unity, unpaced under iceberg)
   region    --region   | AWS_REGION
 
 With --check, setup prints no exports: it reports the resolved configuration,
@@ -549,3 +549,41 @@ See also:
   pqbench get --help          read a listed table's record
   pqbench --help              auth, PQB_* config
   docs/reference/cli.md";
+
+pub const PROXY_ABOUT: &str = "Serve a catalog through a local cache and pacer";
+
+pub const PROXY_LONG_ABOUT: &str = "\
+Serve the configured endpoint through a local HTTP cache and pacer, and print
+the proxy's URL as one line on standard output:
+
+  pqbench proxy                          # 127.0.0.1:port, cached, 15/s under unity
+  pqbench proxy --bind 127.0.0.1:8181    # a fixed address
+  pqbench proxy --rps 0                  # caching only, no pacing
+
+Point the processes that share the catalog at that URL:
+
+  PQB_ENDPOINT=\"$(pqbench proxy)\" pqbench-driver run --store DIR
+
+The proxy holds the one 200 answer for OAuth tokens (POST /oidc/v1/token),
+vended credentials, and read-only catalog GETs, keyed by method, path, the
+Authorization header, and the body, so one caller's bearer never answers
+another's request. Concurrent misses for one key coalesce onto one upstream
+call. Cached entries are refreshed before the lifetime the upstream reported.
+
+Updates pass through one pacer: --rps requests a second (default 15 under
+unity, unpaced under iceberg), and a 429 holds the next slot for its
+Retry-After (1s when it names none, at most 60s). Nothing is written to disk.
+
+The process runs single-threaded until SIGINT or SIGTERM.";
+
+pub const PROXY_AFTER: &str = "\
+Examples:
+  pqbench proxy --endpoint https://… --token dapi-…
+  PQB_ENDPOINT=\"$(pqbench proxy --rps 30)\" pqbench list catalogs
+  pqbench proxy --table-format iceberg --endpoint https://…/v1
+  pqbench proxy --ttl 0                  # cache tokens and credentials only
+
+See also:
+  pqbench setup --help        the endpoint and token the proxy forwards to
+  pqbench --help              auth, PQB_* config
+  docs/reference/configuration.md  docs/reference/authentication.md";

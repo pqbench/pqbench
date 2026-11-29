@@ -20,6 +20,11 @@ service principal's credentials come from ``DBX_SAMPLES_SP_CLIENT_ID`` /
 Without ``DBX_HOST`` or credentials every test skips, so a leg without secrets
 stays green.
 
+With ``DBX_HOST`` set, ``main`` starts one ``pqbench proxy`` in front of the
+Unity Catalog root and every Unity and Iceberg REST test reads through it, so
+the suite exercises the cache and the pacer the driver and the docs put in a
+walk's path. The proxy is terminated when the run ends, whatever the result.
+
 Run with ``make dbx-e2e``; ``-k`` filters to the tests whose name contains it.
 """
 
@@ -31,6 +36,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -121,7 +127,51 @@ def unity_endpoint(host: str) -> str:
 
 
 def iceberg_endpoint(host: str, catalog: str = "dbx_samples") -> str:
-    return f"{unity_endpoint(host)}/iceberg-rest/v1/catalogs/{catalog}"
+    return f"{catalog_endpoint(host)}/iceberg-rest/v1/catalogs/{catalog}"
+
+
+def catalog_endpoint(host: str) -> str:
+    """The endpoint the Unity dialect reads through.
+
+    One `pqbench proxy` serves the whole run, so every test shares its cache
+    and its one pacer; `main` names its URL in `PQB_E2E_PROXY`. Without a
+    proxy the tests read the workspace directly.
+    """
+    return environment("PQB_E2E_PROXY") or unity_endpoint(host)
+
+
+def start_proxy(host: str) -> tuple[subprocess.Popen, str]:
+    """Serve the live Unity endpoint through one `pqbench proxy`.
+
+    The process prints the proxy's URL as its one line on standard output when
+    it is ready. It runs under the tests' scrubbed environment, so no
+    developer's `PQB_*` or bearer reaches it; `main` terminates it.
+    """
+    process = subprocess.Popen(
+        [PQ_BENCH, "proxy", "--endpoint", unity_endpoint(host)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        env=local.env.getdict(),
+        text=True,
+    )
+    endpoint = process.stdout.readline().strip()
+    if not endpoint:
+        terminate_proxy(process)
+        raise SystemExit("pqbench proxy printed no endpoint")
+    print(f"proxy: {endpoint}")
+    return process, endpoint
+
+
+def terminate_proxy(process: subprocess.Popen) -> None:
+    """Stop the proxy on SIGTERM and reap it."""
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
 
 
 def scrub_environment() -> None:
@@ -278,7 +328,7 @@ def any_token(host: str) -> str | None:
 
 def source(host: str, token: str | None) -> dict[str, str]:
     """The walk's config: `PQB_ENDPOINT` / `PQB_TOKEN` for the live endpoint."""
-    env = {"PQB_ENDPOINT": unity_endpoint(host)}
+    env = {"PQB_ENDPOINT": catalog_endpoint(host)}
     if token:
         env["PQB_TOKEN"] = token
     return env
@@ -447,7 +497,7 @@ class LiveE2E(unittest.TestCase):
         host = self.require_host()
         token = self.require_token(host)
         for endpoint, iceberg in [
-            (unity_endpoint(host), False),
+            (catalog_endpoint(host), False),
             (iceberg_endpoint(host), True),
         ]:
             env = {"PQB_ENDPOINT": endpoint, "PQB_TOKEN": token}
@@ -776,20 +826,24 @@ class LiveE2E(unittest.TestCase):
             names.append(resource_id(record))
         self.assertEqual(names, DBX_SAMPLES_SCHEMAS)
 
-    # A missing bearer is rejected by Unity with 401.
+    # A missing bearer is rejected by Unity with 401, through the proxy: no
+    # cached entry answers a request that carries no other caller's token.
     def test_metastore_get_rejects_a_missing_token(self):
         host = self.require_host()
         stderr = self.assert_fails(
-            ["get", "metastore"], env={"PQB_ENDPOINT": unity_endpoint(host)}
+            ["get", "metastore"], env={"PQB_ENDPOINT": catalog_endpoint(host)}
         )
         self.assertIn("401", stderr)
 
-    # An invalid bearer is rejected by Unity with 401.
+    # An invalid bearer is rejected by Unity with 401, through the proxy.
     def test_metastore_get_rejects_an_invalid_token(self):
         host = self.require_host()
         stderr = self.assert_fails(
             ["get", "metastore"],
-            env={"PQB_ENDPOINT": unity_endpoint(host), "PQB_TOKEN": "not-a-real-token"},
+            env={
+                "PQB_ENDPOINT": catalog_endpoint(host),
+                "PQB_TOKEN": "not-a-real-token",
+            },
         )
         self.assertIn("401", stderr)
 
@@ -851,10 +905,17 @@ def main() -> int:
         print(f"no test matches {args.pattern!r}", file=sys.stderr)
         return 1
     host = environment("DBX_HOST")
-    if host:
-        # Mint once; the forked workers inherit the bearer.
-        any_token(host)
-    return 0 if run_parallel(names) else 1
+    if not host:
+        return 0 if run_parallel(names) else 1
+    # Mint once; the forked workers inherit the bearer.
+    any_token(host)
+    # One proxy for the whole run: the tests share its cache and its one pacer.
+    proxy, endpoint = start_proxy(host)
+    try:
+        os.environ["PQB_E2E_PROXY"] = endpoint
+        return 0 if run_parallel(names) else 1
+    finally:
+        terminate_proxy(proxy)
 
 
 if __name__ == "__main__":

@@ -64,7 +64,7 @@ The environment overrides the selected profile:
 | `PQB_TOKEN` | bearer PAT (`dapi-…`) or OAuth token; catalog reads and vending |
 | `PQB_CLIENT_ID` / `PQB_CLIENT_SECRET` | a service principal, minting the bearer when no token is set |
 | `PQB_TABLE_FORMAT` | `unity` (the default) or `iceberg` |
-| `PQB_CATALOG_RPS` | catalog requests a second (default: 15 under Unity, unpaced under Iceberg; `0` is unpaced) |
+| `PQB_PROXY_RPS` | `pqbench proxy`'s upstream requests a second (default: 15 under Unity, unpaced under Iceberg; `0` is unpaced) |
 | `PQB_TABLE_FAN_OUT` | tables in flight for `get table` (default: 8) |
 | `DATABRICKS_HOST` / `DATABRICKS_TOKEN` | a lower-priority fallback for the endpoint and bearer |
 | `DATABRICKS_CLIENT_ID` / `DATABRICKS_CLIENT_SECRET` | the same fallback for a service principal |
@@ -76,9 +76,10 @@ is never printed. `pqb setup --check` prints no exports: it reports the resolved
 configuration, the credential, and the endpoint's answer as three `ok`/`fail`
 lines, and exits non-zero when any check failed. A later layer wins, so the
 environment can override the profile. A command mints a service principal's
-bearer in the process and refreshes it before it expires; its lease cache asks
-the catalog once per table, and its pacer spaces the catalog requests at
-`catalog-rps` (15/s under Unity by default).
+bearer in the process and refreshes it before it expires, and its lease cache
+asks the catalog once per table. A command does not pace itself: when many
+processes share one catalog, `pqbench proxy` is the one that caches and paces
+(see [The proxy](#the-proxy)).
 
 ```console run
 $ PQB_CONFIG_FILE=examples/pqbenchrc pqb setup --profile iceberg
@@ -108,6 +109,28 @@ Everything else is a per-invocation switch on its own command — `--last`,
 `--partition`, `--fan-out`, `--rate`, `--depth`, `--samples`, `--rows`,
 `--top`, `--per-column`, `--output` — and is not read from the run-control
 file. See the [CLI reference](cli.md) for each command's flags.
+
+## The proxy
+
+`pqbench proxy` serves the configured endpoint through one local cache and one
+pacer, and prints the URL to point `PQB_ENDPOINT` at:
+
+```console no-run
+$ pqbench proxy --endpoint https://dbc-abc123.cloud.databricks.com/api/2.1/unity-catalog
+http://127.0.0.1:41021/api/2.1/unity-catalog
+$ PQB_ENDPOINT=http://127.0.0.1:41021/api/2.1/unity-catalog pqbench list catalogs
+```
+
+| Flag | Role | Default |
+| --- | --- | --- |
+| `--bind ADDR` | local address to listen on | `127.0.0.1:0` (an ephemeral port) |
+| `--rps RPS` | upstream requests a second; `0` is unpaced | `PQB_PROXY_RPS`, else 15 under Unity and unpaced under Iceberg |
+| `--ttl SECS` | how long a cached catalog GET stays fresh; `0` caches only tokens and credentials | `60` |
+
+It takes the endpoint, token, and dialect from the same three layers as every
+other command, and it is what makes a walk's many processes one client: the
+cache and the pacer are the proxy's, not each process's. `pqbench-driver run`
+starts it itself for a run that reaches a catalog.
 
 ## Driver settings
 

@@ -18,12 +18,15 @@ tidyings; this page covers structure.
   read object storage, Delta, Iceberg, or Unity, their domain types, and the
   network third-party adapters.
 - `crates/pqbench-cli` — a thin wrapper: argument parsing, the JSON documents,
-  and output formatting. No command logic.
+  and output formatting. No command logic. `pqbench proxy` is the one command
+  that serves instead of walking: a local caching, pacing reverse proxy in
+  front of the configured endpoint.
 - `crates/pqbench-driver` — a stateless runner (`pqbench-driver`) that writes
   two plain bash scripts into a store and runs them with bounded concurrency:
   `walk.sh` lists partitions, and `process-partition.sh` processes one. The
   result directories are the state; the CLI reads them through
-  `PQB_DRIVER_STORE`.
+  `PQB_DRIVER_STORE`. A run that reaches a catalog starts one `pqbench proxy`
+  from the same pinned image and points both scripts at it.
 
 ## Commands
 
@@ -34,10 +37,11 @@ a walk stage. The measurement commands (`bytemass`, `compression`, `lz`) keep an
 `api.rs` and split the implementation across named modules; `profile`, `diff`,
 and `skill` are single modules, and `summarize` is a small folder;
 the library's `viz` renders the HTML page. The shared support (`report`, `mass`, `stats`, `time`, `config`,
-`dialect`, `http`, `capability`, `rate`, `codecs`) sits at the crate root. The
-CLI adds the lease cache (`leases.rs`); the library opens no socket and starts
-no thread — a `Workspace` holds its own pacer and its minted-bearer cache, and
-the CLI resolves a table's vended lease once and keeps it for the command.
+`dialect`, `http`, `capability`, `codecs`) sits at the crate root. The
+CLI adds the lease cache (`leases.rs`) and the proxy (`proxy.rs`); the library
+opens no socket and starts no thread — a `Workspace` is a plain HTTP client
+with a minted-bearer cache, and the CLI resolves a table's vended lease once
+and keeps it for the command.
 
 ```text
 crates/pqbench/src/
@@ -75,6 +79,21 @@ Commands mirror the resource hierarchy of the data model — metastore, catalog,
 schema, table, file. Each level's `list` module lists that level's resources
 (the parent rides the argument, or parent refs on standard input); `get` reads
 one resource.
+
+## The proxy
+
+One process's rate limit is not a catalog's: Unity caps REST calls per
+endpoint, and a pipeline of stages — or a fan-out of `pqbench-driver`
+workers — is many processes. `pqbench proxy` is the one place that turns those
+processes into one client: it serves the configured endpoint on a local port,
+caches the `200` answers it may cache, and spaces the rest through one pacer.
+
+It is a reverse proxy and nothing else. The cache key is the method, the path,
+the `Authorization` header, and the body, so one caller's bearer never answers
+another's request; concurrent misses for one key coalesce onto one upstream
+call. The core stays a plain HTTP client with no rate limiter and no
+cross-process state, which is what keeps it testable and dependency-light; a
+caller that wants pacing or sharing points `PQB_ENDPOINT` at the proxy's URL.
 
 ## The driver's scripts
 

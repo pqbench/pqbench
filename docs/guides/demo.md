@@ -93,10 +93,10 @@ label   BYTE_ARRAY  SNAPPY  dict         72          43      24.00       3
 
 The catalog comes from the environment (`PQB_ENDPOINT`, `PQB_TOKEN`). The
 dialect is declared, not probed: `PQB_TABLE_FORMAT` is `unity` (the default) or
-`iceberg`. Each command caches the leases it resolves and paces its own
-catalog requests (`--catalog-rps`, 15/s under Unity), then the walk descends
-`list catalogs` → `list schemas` → `list tables`, enriches each table, and
-lists its files:
+`iceberg`. Each command caches the leases it resolves; pacing and sharing are
+`pqbench proxy`'s job (15/s under Unity), so a walk through many stages points
+`PQB_ENDPOINT` at one proxy. Then the walk descends `list catalogs` →
+`list schemas` → `list tables`, enriches each table, and lists its files:
 
 ```console no-run
 $ export PQB_ENDPOINT=… PQB_TOKEN=…

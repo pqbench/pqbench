@@ -3,19 +3,19 @@
 //! listed through.
 //!
 //! The transport is [`crate::third_party::reqwest`]; this module owns the
-//! response policy (a 200 status and a JSON body), the bearer the workspace
-//! resolves, and the pacing that keeps the catalog under its ceiling, so each
-//! command's `impl` names neither the status nor the JSON error type.
+//! response policy (a 200 status and a JSON body) and the bearer the workspace
+//! resolves, so each command's `impl` names neither the status nor the JSON
+//! error type.
 
 use std::fmt;
 use std::future::Future;
-use std::time::Duration;
 
 use futures_util::stream::{self, Stream};
 use futures_util::TryStreamExt;
 use serde::de::DeserializeOwned;
 
-use crate::third_party::reqwest::{Error as TransportError, Request, Response};
+use crate::third_party::reqwest::Error as TransportError;
+pub use crate::third_party::reqwest::{Method, Request, Response};
 use crate::Workspace;
 
 /// Errors from an endpoint request.
@@ -61,8 +61,8 @@ impl std::error::Error for Error {
     }
 }
 
-/// One GET returning a parsed JSON document: paced, under the workspace's
-/// bearer, through the pooled transport.
+/// One GET returning a parsed JSON document, under the workspace's bearer,
+/// through the pooled transport.
 ///
 /// # Errors
 /// Fails when the bearer cannot be minted, the request cannot be sent, the
@@ -73,46 +73,30 @@ pub(crate) async fn get_json<T: DeserializeOwned>(
     url: &str,
 ) -> Result<T, Error> {
     let token = workspace.bearer().await.map_err(Error::Oauth)?;
-    let response = get(workspace, url, token).await?;
+    let response = forward(workspace, Request::get(url, token)).await?;
     document(&response)
 }
 
 /// One GET's HTTP status, the reachability probe `pqbench setup --check`
-/// reports. Paced and sent under the workspace's bearer, like every other
-/// catalog request.
+/// reports.
 ///
 /// # Errors
 /// Fails when the bearer cannot be minted or the request cannot be sent.
 pub async fn probe(workspace: &Workspace, url: &str) -> Result<u16, Error> {
     let token = workspace.bearer().await.map_err(Error::Oauth)?;
-    Ok(get(workspace, url, token).await?.status)
+    Ok(forward(workspace, Request::get(url, token)).await?.status)
 }
 
-/// Send one GET after the workspace's pacing turn, and hold the pacer when the
-/// answer was throttled.
-pub(crate) async fn get(
-    workspace: &Workspace,
-    url: &str,
-    token: Option<String>,
-) -> Result<Response, Error> {
-    workspace.pace().await;
-    let response = workspace
+/// Send one raw HTTP request through the workspace's pooled transport.
+///
+/// # Errors
+/// Fails when the request cannot be sent or the response body cannot be read.
+pub async fn forward(workspace: &Workspace, request: Request) -> Result<Response, Error> {
+    workspace
         .http()
-        .request(Request::get(url, token))
+        .request(request)
         .await
-        .map_err(Error::Transport)?;
-    throttled(workspace, &response).await;
-    Ok(response)
-}
-
-/// Hold the workspace's pacing after the catalog answered HTTP `429`: its
-/// `Retry-After`, or a default backoff when it named none.
-pub(crate) async fn throttled(workspace: &Workspace, response: &Response) {
-    if response.status == 429 {
-        workspace
-            .backoff(parse_retry_delay(&response.headers))
-            .await;
-    }
+        .map_err(Error::Transport)
 }
 
 /// The parsed JSON document a 200 answer carries.
@@ -124,15 +108,6 @@ fn document<T: DeserializeOwned>(response: &Response) -> Result<T, Error> {
         });
     }
     serde_json::from_slice(&response.bytes).map_err(Error::Body)
-}
-
-/// The hold a `Retry-After` header names, in its delta-seconds form.
-fn parse_retry_delay(headers: &[(String, String)]) -> Option<Duration> {
-    headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
-        .and_then(|(_, value)| value.trim().parse::<u64>().ok())
-        .map(Duration::from_secs)
 }
 
 /// The rows one page of a paginated listing reports, and the token that names
@@ -175,29 +150,4 @@ where
     )
     .map_ok(|rows| stream::iter(rows.map(Ok)))
     .try_flatten()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A throttled answer's `Retry-After` header is read case-insensitively,
-    /// and its HTTP-date form is ignored rather than guessed at.
-    #[test]
-    fn a_retry_header_is_delta_seconds() {
-        let headers = |name: &str, value: &str| vec![(name.to_string(), value.to_string())];
-        assert_eq!(
-            parse_retry_delay(&headers("Retry-After", " 12 ")),
-            Some(Duration::from_secs(12))
-        );
-        assert_eq!(
-            parse_retry_delay(&headers("retry-after", "0")),
-            Some(Duration::ZERO)
-        );
-        assert_eq!(parse_retry_delay(&headers("Retry-After", "soon")), None);
-        assert_eq!(
-            parse_retry_delay(&headers("Retry-After", "Wed, 21 Oct 2015 07:28:00 GMT")),
-            None
-        );
-    }
 }

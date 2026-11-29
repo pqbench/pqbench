@@ -55,21 +55,15 @@ impl TableRecord {
     }
 }
 
-/// One catalog request under the workspace's bearer: paced, and holding the
-/// pacer when the catalog answers `429`.
+/// One catalog request under the workspace's bearer.
 async fn send(workspace: &Workspace, mut request: Request) -> Result<Response, Error> {
     request.bearer = workspace
         .bearer()
         .await
         .map_err(|error| Error::Http(crate::http::Error::Oauth(error)))?;
-    workspace.pace().await;
-    let response = workspace
-        .http()
-        .request(request)
+    crate::http::forward(workspace, request)
         .await
-        .map_err(|error| Error::Http(crate::http::Error::Transport(error)))?;
-    crate::http::throttled(workspace, &response).await;
-    Ok(response)
+        .map_err(Error::Http)
 }
 
 /// The table's Unity record: the table id and the securable kind.
