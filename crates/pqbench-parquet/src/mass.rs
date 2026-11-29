@@ -11,6 +11,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use futures_util::stream::Stream;
+use futures_util::TryStreamExt;
 use serde::Deserialize;
 
 use crate::price::{object_storage, storage_prices, GIBIBYTE};
@@ -150,10 +152,10 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Fold an iterator of measured columns into one row per table column, sorted
-/// by table and then by column.
+/// Fold a stream of measured columns into one row per table column, sorted by
+/// table and then by column.
 ///
-/// The columns are folded as they arrive: the accumulator keeps one entry per
+/// The stream is folded as it arrives: the accumulator keeps one entry per
 /// table column, never the records themselves. Each column must carry its
 /// `table`, and the size and storage class of the file it was measured in
 /// (`list columns` through `bytemass` sets them), so the fold prices storage
@@ -163,17 +165,19 @@ impl std::error::Error for Error {}
 /// Fails when the stream yields an error, when a column carries a `sample_rate`
 /// outside `(0, 1]`, when it names a table that is not canonical, or when a
 /// weighted total does not fit in `u64`.
-pub fn summarize_columns<S, E>(columns: S) -> Result<Vec<ColumnMass>, SummarizeError<E>>
+pub async fn summarize_columns<S, E>(columns: S) -> Result<Vec<ColumnMass>, SummarizeError<E>>
 where
-    S: IntoIterator<Item = Result<v1::Column, E>>,
+    S: Stream<Item = Result<v1::Column, E>>,
 {
-    let mut summary = ColumnSummary::new();
-    for column in columns {
-        let column = column.map_err(SummarizeError::Stream)?;
-        summary
-            .add_column(&column)
-            .map_err(SummarizeError::Summary)?;
-    }
+    let summary = columns
+        .map_err(SummarizeError::Stream)
+        .try_fold(ColumnSummary::new(), |mut summary, column| async move {
+            summary
+                .add_column(&column)
+                .map_err(SummarizeError::Summary)?;
+            Ok(summary)
+        })
+        .await?;
     summary.into_rows().map_err(SummarizeError::Summary)
 }
 
@@ -205,52 +209,6 @@ impl<E: std::error::Error + 'static> std::error::Error for SummarizeError<E> {
     }
 }
 
-/// One measured column's facts, weighted by the inverse of its sample rate.
-struct ColumnMeasurements {
-    compressed_bytes: f64,
-    uncompressed_bytes: Option<f64>,
-    footer_bytes: Option<f64>,
-    unaccounted_bytes: Option<f64>,
-    value_count: f64,
-}
-
-/// Weight each measurement a column reports; a fact it does not report stays
-/// absent, so a partial fold can tell the difference from a zero.
-fn weight_measurements(
-    mass: Option<&v1::Bytemass>,
-    weight: f64,
-) -> Result<ColumnMeasurements, Error> {
-    let compressed_bytes = weighted(
-        mass.and_then(|mass| mass.compressed_bytes).unwrap_or(0),
-        weight,
-        "compressed_bytes",
-    )?;
-    let uncompressed_bytes = match mass.and_then(|mass| mass.uncompressed_bytes) {
-        Some(bytes) => Some(weighted(bytes, weight, "uncompressed_bytes")?),
-        None => None,
-    };
-    let footer_bytes = match mass.map(|mass| mass.footer_bytes) {
-        Some(bytes) if bytes > 0 => Some(weighted(bytes, weight, "footer_bytes")?),
-        _ => None,
-    };
-    let unaccounted_bytes = match mass.map(|mass| mass.unaccounted_bytes) {
-        Some(bytes) if bytes > 0 => Some(weighted(bytes, weight, "unaccounted_bytes")?),
-        _ => None,
-    };
-    let value_count = weighted(
-        mass.and_then(|mass| mass.value_count).unwrap_or(0),
-        weight,
-        "value_count",
-    )?;
-    Ok(ColumnMeasurements {
-        compressed_bytes,
-        uncompressed_bytes,
-        footer_bytes,
-        unaccounted_bytes,
-        value_count,
-    })
-}
-
 /// A summary being folded, one column at a time.
 ///
 /// The fold keeps one accumulator per table column, never the input records, so
@@ -280,8 +238,30 @@ impl ColumnSummary {
         let Some(table) = resolve_table(column, &blob)? else {
             return Ok(());
         };
+        let mass = column.mass.as_ref();
         let weight = sample_weight(column.sample_rate)?;
-        let measured = weight_measurements(column.mass.as_ref(), weight)?;
+        let bytes = weighted(
+            mass.and_then(|mass| mass.compressed_bytes).unwrap_or(0),
+            weight,
+            "compressed_bytes",
+        )?;
+        let uncompressed = match mass.and_then(|mass| mass.uncompressed_bytes) {
+            Some(bytes) => Some(weighted(bytes, weight, "uncompressed_bytes")?),
+            None => None,
+        };
+        let footer = match mass.map(|mass| mass.footer_bytes) {
+            Some(bytes) if bytes > 0 => Some(weighted(bytes, weight, "footer_bytes")?),
+            _ => None,
+        };
+        let unaccounted = match mass.map(|mass| mass.unaccounted_bytes) {
+            Some(bytes) if bytes > 0 => Some(weighted(bytes, weight, "unaccounted_bytes")?),
+            _ => None,
+        };
+        let values = weighted(
+            mass.and_then(|mass| mass.value_count).unwrap_or(0),
+            weight,
+            "value_count",
+        )?;
         let class = column_class(column, &blob);
         let table = self.tables.entry(table).or_default();
         table.blobs.entry(blob.clone()).or_insert(FileFacts {
@@ -296,12 +276,11 @@ impl ColumnSummary {
                 blob,
             });
         }
-        let bytes = measured.compressed_bytes;
         total.compressed_bytes += bytes;
-        total.uncompressed.add(measured.uncompressed_bytes);
-        total.footer.add(measured.footer_bytes);
-        total.unaccounted.add(measured.unaccounted_bytes);
-        total.value_count += measured.value_count;
+        total.uncompressed.add(uncompressed);
+        total.footer.add(footer);
+        total.unaccounted.add(unaccounted);
+        total.value_count += values;
         let file = total.blobs.entry(blob).or_default();
         file.bytes += bytes;
         file.weight = weight;

@@ -22,9 +22,7 @@ mod help;
 mod lint;
 mod list;
 mod lz;
-mod measure;
 mod metastore;
-mod parse;
 mod partition;
 mod profile;
 mod proxy;
@@ -179,59 +177,78 @@ pub fn run() -> ExitCode {
     }
 }
 
-/// Resolve the shared configuration once, then run the command on the runtime
-/// it needs: a local filter runs directly, a command that reads a catalog or an
-/// object store runs on a new current-thread runtime.
+/// Resolve the shared configuration once, then dispatch the command to what it
+/// needs: a local filter runs directly, a command that reads a catalog or an
+/// object store gets a new current-thread runtime.
 fn dispatch(cli: Cli) -> Result<(), CliError> {
     let config = config::resolve(
         cli.command.name(),
         &cli.config,
         cli.command.requires_endpoint(),
     )?;
-    if cli.command.local() {
-        return run_local(&cli.command);
-    }
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    cli.command.run(config)
+}
+
+/// Run a command that reads a catalog or an object store: one new
+/// current-thread runtime, one workspace and lake, then `task`.
+pub(crate) fn run_remote<F, Fut>(config: pqbench::Config, task: F) -> Result<(), CliError>
+where
+    F: FnOnce(pqbench::Workspace, pqbench::Lake) -> Fut,
+    Fut: std::future::Future<Output = Result<(), CliError>>,
+{
+    run_future(async move {
+        let workspace = pqbench::Workspace::new(config)?;
+        let lake = pqbench::Lake::new(&workspace);
+        task(workspace, lake).await
+    })
+}
+
+/// Run one command future on a new current-thread runtime.
+pub(crate) fn run_future<F: std::future::Future<Output = Result<(), CliError>>>(
+    future: F,
+) -> Result<(), CliError> {
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?;
-    runtime.block_on(run_remote(&cli.command, config))
-}
-
-/// Run a command that reads only local bytes or standard input: no runtime, no
-/// workspace, no lake.
-fn run_local(command: &Command) -> Result<(), CliError> {
-    match command {
-        Command::Lz(args) => lz::run(args),
-        Command::Compression(args) => compression::run(args),
-        Command::TableFile(args) => table_file::run(args),
-        Command::Sample(args) => sample::run(args),
-        Command::Profile(args) => profile::run(args),
-        Command::Summarize(args) => summarize::run(args),
-        Command::Format(args) => format::run(args),
-        Command::Skill(args) => skill::run(args),
-        Command::List(args) => list::run_local(args),
-        Command::Get(args) => get::run_local(args),
-        remote => unreachable!("{} reads a catalog or an object store", remote.name()),
-    }
-}
-
-/// Run a command that reads a catalog or an object store.
-async fn run_remote(command: &Command, config: pqbench::Config) -> Result<(), CliError> {
-    let workspace = pqbench::Workspace::new(config)?;
-    let lake = pqbench::Lake::new(&workspace);
-    match command {
-        Command::Diff(args) => diff::run(&lake, args).await,
-        Command::Bytemass(args) => bytemass::run(&lake, &workspace, args).await,
-        Command::Get(args) => get::run(&workspace, &lake, args).await,
-        Command::Download(args) => file::download::run(&lake, &workspace, args).await,
-        Command::List(args) => list::run(&workspace, &lake, args).await,
-        Command::Setup(args) => setup::run(&workspace, args).await,
-        Command::Proxy(args) => proxy::run(&workspace, args).await,
-        local => unreachable!("{} reads no catalog", local.name()),
-    }
+        .build()?
+        .block_on(future)
 }
 
 impl Command {
+    /// Run the command: a local filter runs directly, a remote command gets a
+    /// current-thread runtime and a workspace.
+    fn run(self, config: pqbench::Config) -> Result<(), CliError> {
+        match self {
+            Command::Lz(args) => lz::run(&args),
+            Command::Compression(args) => compression::run(&args),
+            Command::TableFile(args) => table_file::run(&args),
+            Command::Sample(args) => sample::run(&args),
+            Command::Profile(args) => profile::run(&args),
+            Command::Skill(args) => skill::run(&args),
+            Command::Summarize(args) => summarize::run(&args),
+            Command::Format(args) => run_future(format::run(&args)),
+            Command::List(args) => list::run(config, &args),
+            Command::Get(args) => get::run(config, &args),
+            Command::Diff(args) => {
+                run_remote(
+                    config,
+                    |_, lake| async move { diff::run(&lake, &args).await },
+                )
+            }
+            Command::Bytemass(args) => run_remote(config, |workspace, lake| async move {
+                bytemass::run(&lake, &workspace, &args).await
+            }),
+            Command::Download(args) => run_remote(config, |workspace, lake| async move {
+                file::download::run(&lake, &workspace, &args).await
+            }),
+            Command::Setup(args) => run_remote(config, |workspace, _| async move {
+                setup::run(&workspace, &args).await
+            }),
+            Command::Proxy(args) => run_remote(config, |workspace, _| async move {
+                proxy::run(&workspace, &args).await
+            }),
+        }
+    }
+
     /// The command's name, used in configuration errors. The four resource
     /// verbs name the resource they read (`get table`), so they answer for
     /// themselves; every other subcommand's name is fixed.
@@ -261,24 +278,6 @@ impl Command {
             Command::Setup(_) => "setup",
             Command::Proxy(_) => "proxy",
             _ => unreachable!("the resource verbs name themselves"),
-        }
-    }
-
-    /// Whether the command reads only local bytes or standard input, so it
-    /// needs neither a Tokio runtime nor a workspace.
-    fn local(&self) -> bool {
-        match self {
-            Command::Lz(_)
-            | Command::Compression(_)
-            | Command::TableFile(_)
-            | Command::Sample(_)
-            | Command::Profile(_)
-            | Command::Summarize(_)
-            | Command::Format(_)
-            | Command::Skill(_) => true,
-            Command::List(args) => args.local(),
-            Command::Get(args) => args.local(),
-            _ => false,
         }
     }
 

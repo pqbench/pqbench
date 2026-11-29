@@ -35,31 +35,33 @@ enum ListCollection {
 }
 
 /// List a collection: the walk's list verb.
-pub(crate) async fn run(
-    workspace: &pqbench::Workspace,
-    lake: &pqbench::Lake,
-    args: &ListArgs,
-) -> Result<(), CliError> {
-    match &args.collection {
-        ListCollection::Catalogs(_) => crate::catalog::list::run(workspace).await,
-        ListCollection::Schemas(args) => crate::schema::list::run(workspace, args).await,
-        ListCollection::Tables(args) => crate::table::list::run(workspace, args).await,
-        ListCollection::Files(args) => crate::file::list::run(lake, workspace, args).await,
-        ListCollection::Partitions(args) => {
-            crate::partition::list::run(lake, workspace, args).await
-        }
-        ListCollection::PartitionVersions(args) => crate::partition::version::run(args).await,
-        ListCollection::Columns(args) => crate::bytemass::run(lake, workspace, args).await,
-        local => unreachable!("{} is a local filter", local.name()),
-    }
-}
-
-/// List a collection that reads only local bytes or standard input.
-pub(crate) fn run_local(args: &ListArgs) -> Result<(), CliError> {
+pub(crate) fn run(config: pqbench::Config, args: &ListArgs) -> Result<(), CliError> {
     match &args.collection {
         ListCollection::Suggestions(args) => crate::lint::run(args),
         ListCollection::PartitionSuggestions => crate::lint::partition_suggestions(),
-        remote => unreachable!("{} reads a catalog or an object store", remote.name()),
+        ListCollection::Catalogs(args) => crate::run_remote(config, |workspace, _| async move {
+            crate::catalog::list::run(&workspace, args).await
+        }),
+        ListCollection::Schemas(args) => crate::run_remote(config, |workspace, _| async move {
+            crate::schema::list::run(&workspace, args).await
+        }),
+        ListCollection::Tables(args) => crate::run_remote(config, |workspace, _| async move {
+            crate::table::list::run(&workspace, args).await
+        }),
+        ListCollection::Files(args) => crate::run_remote(config, |workspace, lake| async move {
+            crate::file::list::run(&lake, &workspace, args).await
+        }),
+        ListCollection::Partitions(args) => {
+            crate::run_remote(config, |workspace, lake| async move {
+                crate::partition::list::run(&lake, &workspace, args).await
+            })
+        }
+        ListCollection::PartitionVersions(args) => crate::run_remote(config, |_, _| async move {
+            crate::partition::version::run(args).await
+        }),
+        ListCollection::Columns(args) => crate::run_remote(config, |workspace, lake| async move {
+            crate::bytemass::run(&lake, &workspace, args).await
+        }),
     }
 }
 
@@ -84,14 +86,6 @@ impl ListArgs {
     /// The command's name, used in configuration errors.
     pub(crate) fn name(&self) -> &'static str {
         self.collection.name()
-    }
-
-    /// Whether the collection reads only local bytes or standard input.
-    pub(crate) fn local(&self) -> bool {
-        matches!(
-            self.collection,
-            ListCollection::Suggestions(_) | ListCollection::PartitionSuggestions
-        )
     }
 
     /// Whether the collection reads a catalog: the storage-only level

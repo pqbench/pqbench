@@ -47,22 +47,7 @@ fn temporary(name: &str) -> PathBuf {
     directory
 }
 
-/// The writer settings a fixture is written with: zstd at the common default,
-/// with the dictionary and statistics settings a test needs.
-fn options(dictionary: bool) -> WriteOptions {
-    WriteOptions {
-        dictionary,
-        ..WriteOptions::default()
-    }
-}
-
-/// Write one `id` column of `rows` and return the file's path.
-fn write_column(path: &Path, column: TypedColumn, rows: &[Vec<Value>], options: WriteOptions) {
-    let bytes = write_parquet(&[column], rows, &options);
-    std::fs::write(path, bytes).expect("write fixture file");
-}
-
-/// Write a one-column text file, compressed with zstd.
+/// Write a one-column `id` text file with these writer settings.
 fn write_values(path: &Path, values: &[String], dictionary: bool, row_group_size: usize) {
     let rows: Vec<Vec<Value>> = values
         .iter()
@@ -73,14 +58,16 @@ fn write_values(path: &Path, values: &[String], dictionary: bool, row_group_size
         kind: Kind::Bytes,
     };
     let options = WriteOptions {
+        dictionary,
         row_group_size,
-        ..options(dictionary)
+        ..WriteOptions::default()
     };
-    write_column(path, column, &rows, options);
+    std::fs::write(path, write_parquet(&[column], &rows, &options)).expect("write fixture file");
 }
 
-/// Run a command with an NDJSON standard input and return its NDJSON output.
-fn run(args: &[&str], input: &str) -> Vec<Json> {
+/// Run a command with an NDJSON standard input, failing the test when it
+/// fails.
+fn pqbench(args: &[&str], input: &str) -> std::process::Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_pqbench"))
         .args(args)
         .stdin(Stdio::piped())
@@ -88,12 +75,11 @@ fn run(args: &[&str], input: &str) -> Vec<Json> {
         .stderr(Stdio::piped())
         .spawn()
         .expect("run pqbench");
-    child
+    let _ = child
         .stdin
         .take()
         .expect("stdin")
-        .write_all(input.as_bytes())
-        .expect("write input");
+        .write_all(input.as_bytes());
     let output = child.wait_with_output().expect("wait for pqbench");
     assert!(
         output.status.success(),
@@ -102,6 +88,11 @@ fn run(args: &[&str], input: &str) -> Vec<Json> {
         String::from_utf8_lossy(&output.stderr)
     );
     output
+}
+
+/// Run a command and return its NDJSON output.
+fn run(args: &[&str], input: &str) -> Vec<Json> {
+    pqbench(args, input)
         .stdout
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
@@ -119,27 +110,7 @@ fn suggestions(path: &Path) -> Vec<Json> {
 
 /// Run a command and return its standard output as text, for the human table.
 fn run_text(args: &[&str], input: &str) -> String {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pqbench"))
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("run pqbench");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(input.as_bytes())
-        .expect("write input");
-    let output = child.wait_with_output().expect("wait for pqbench");
-    assert!(
-        output.status.success(),
-        "{} failed: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).into_owned()
+    String::from_utf8_lossy(&pqbench(args, input).stdout).into_owned()
 }
 
 /// Verify candidates against `path`, as `list suggestions | get suggestion` does.
@@ -201,15 +172,12 @@ fn a_missing_path_is_reported_and_fails_the_run() {
     let directory = temporary("missing");
     let missing = directory.join("absent.parquet");
 
-    let child = Command::new(env!("CARGO_BIN_EXE_pqbench"))
+    let output = Command::new(env!("CARGO_BIN_EXE_pqbench"))
         .args(["list", "suggestions"])
         .arg(&missing)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .output()
         .expect("run pqbench");
-    let output = child.wait_with_output().expect("wait for pqbench");
     assert!(!output.status.success(), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("absent.parquet"), "{stderr}");

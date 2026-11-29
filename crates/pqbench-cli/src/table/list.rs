@@ -3,8 +3,7 @@
 use clap::Args;
 use pqbench::v1;
 
-use crate::parse;
-use crate::source::{drive, flat_map};
+use crate::source::{drive, flat_map, parents};
 use crate::CliError;
 
 /// Arguments for `list tables`.
@@ -16,7 +15,7 @@ pub(crate) struct ListArgs {
 }
 
 pub(crate) async fn run(workspace: &pqbench::Workspace, args: &ListArgs) -> Result<(), CliError> {
-    let parents = parse::parents::<v1::Schema>("list tables").await?;
+    let parents = parents::<v1::Schema>("list tables")?;
     drive(flat_map(
         parents,
         args.fan_out,

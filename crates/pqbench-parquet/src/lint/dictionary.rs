@@ -132,7 +132,7 @@ fn measure_missing(sample: &ColumnSample<'_>) -> Result<Option<Measurement>, Err
 /// parquet-rs mirrors parquet-mr in having no `FIXED_LEN_BYTE_ARRAY` dictionary
 /// under the 1.0 version, so a v1 pair would silently compare PLAIN against
 /// PLAIN.
-fn sheet<'a>(sample: &ColumnSample<'a>, dictionary: bool) -> Option<Arm<'a>> {
+fn sheet<'a>(sample: &'a ColumnSample<'_>, dictionary: bool) -> Option<Arm<'a>> {
     let values = sample.values()?;
     let version = match values {
         Values::FixedLen(..) => WriterVersion::PARQUET_2_0,

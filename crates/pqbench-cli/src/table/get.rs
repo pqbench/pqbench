@@ -3,8 +3,7 @@
 use clap::Args;
 use pqbench::v1;
 
-use crate::parse;
-use crate::source::{drive, map};
+use crate::source::{drive, map, parents};
 use crate::CliError;
 
 /// The default tables in flight for `get table`.
@@ -24,7 +23,7 @@ pub(crate) async fn run(
     lake: &pqbench::Lake,
     args: &GetArgs,
 ) -> Result<(), CliError> {
-    let parents = parse::parents::<v1::Table>("get table").await?;
+    let parents = parents::<v1::Table>("get table")?;
     let workspace = workspace.clone();
     let lake = lake.clone();
     drive(map(parents, args.fan_out, move |table: v1::Table| {

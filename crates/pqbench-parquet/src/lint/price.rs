@@ -141,28 +141,6 @@ pub(super) fn price(
             .with_fields(vec![values.field()?])
             .build()?,
     );
-    let properties = Arc::new(writer_properties(compression, &settings));
-
-    let mut out = Vec::new();
-    let mut writer = SerializedFileWriter::new(&mut out, schema, properties)?;
-    let mut group = writer.next_row_group()?;
-    let mut column = group
-        .next_column()?
-        .ok_or_else(|| ParquetError::Invalid("writer ran out of columns".into()))?;
-    write_values(&mut column, values, &levels)?;
-    column.close()?;
-    group.close()?;
-    let meta = writer.close()?;
-    let bytes = meta
-        .row_groups()
-        .iter()
-        .map(|group| u64::try_from(group.column(0).compressed_size()).unwrap_or(0))
-        .sum();
-    Ok(bytes)
-}
-
-/// The writer settings of one arm.
-fn writer_properties(compression: Compression, settings: &Settings) -> WriterProperties {
     let mut builder = WriterProperties::builder()
         .set_compression(compression)
         .set_writer_version(settings.version)
@@ -176,19 +154,18 @@ fn writer_properties(compression: Compression, settings: &Settings) -> WriterPro
     if let Some(encoding) = settings.encoding {
         builder = builder.set_column_encoding(ColumnPath::from("value"), encoding);
     }
-    builder.build()
-}
+    let properties = Arc::new(builder.build());
 
-/// Write `values` into `column` as one batch beside their definition levels.
-fn write_values(
-    column: &mut SerializedColumnWriter<'_>,
-    values: Values<'_>,
-    levels: &[i16],
-) -> Result<(), ParquetError> {
+    let mut out = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut out, schema, properties)?;
+    let mut group = writer.next_row_group()?;
+    let mut column = group
+        .next_column()?
+        .ok_or_else(|| ParquetError::Invalid("writer ran out of columns".into()))?;
     match values {
         Values::Bytes(cells) => {
             let present: Vec<ByteArray> = cells.iter().flatten().cloned().collect();
-            write_batch::<ByteArrayType>(column, &present, levels)?;
+            write_batch::<ByteArrayType>(&mut column, &present, &levels)?;
         }
         Values::FixedLen(_, cells) => {
             let present: Vec<FixedLenByteArray> = cells
@@ -196,26 +173,34 @@ fn write_values(
                 .flatten()
                 .map(|bytes| FixedLenByteArray::from(bytes.clone()))
                 .collect();
-            write_batch::<FixedLenByteArrayType>(column, &present, levels)?;
+            write_batch::<FixedLenByteArrayType>(&mut column, &present, &levels)?;
         }
         Values::Int32(cells) => {
             let present: Vec<i32> = cells.iter().flatten().copied().collect();
-            write_batch::<Int32Type>(column, &present, levels)?;
+            write_batch::<Int32Type>(&mut column, &present, &levels)?;
         }
         Values::Int64(cells) => {
             let present: Vec<i64> = cells.iter().flatten().copied().collect();
-            write_batch::<Int64Type>(column, &present, levels)?;
+            write_batch::<Int64Type>(&mut column, &present, &levels)?;
         }
         Values::Float(cells) => {
             let present: Vec<f32> = cells.iter().flatten().copied().collect();
-            write_batch::<FloatType>(column, &present, levels)?;
+            write_batch::<FloatType>(&mut column, &present, &levels)?;
         }
         Values::Double(cells) => {
             let present: Vec<f64> = cells.iter().flatten().copied().collect();
-            write_batch::<DoubleType>(column, &present, levels)?;
+            write_batch::<DoubleType>(&mut column, &present, &levels)?;
         }
     }
-    Ok(())
+    column.close()?;
+    group.close()?;
+    let meta = writer.close()?;
+    let bytes = meta
+        .row_groups()
+        .iter()
+        .map(|group| u64::try_from(group.column(0).compressed_size()).unwrap_or(0))
+        .sum();
+    Ok(bytes)
 }
 
 /// Write one batch of a column's values beside their definition levels.

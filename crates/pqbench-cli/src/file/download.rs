@@ -7,7 +7,7 @@ use futures_util::TryStreamExt;
 
 use pqbench::v1;
 
-use crate::parse;
+use crate::source::parents;
 use crate::CliError;
 
 /// Arguments for `download`.
@@ -25,11 +25,11 @@ pub(crate) async fn run(
     workspace: &pqbench::Workspace,
     args: &DownloadArgs,
 ) -> Result<(), CliError> {
-    let mut parents = parse::parents::<v1::TableFile>("download").await?;
-    let Some(file) = parents.try_next().await? else {
+    let mut records = parents::<v1::TableFile>("download")?;
+    let Some(file) = records.try_next().await? else {
         return Err("download reads one table-file record on standard input".into());
     };
-    if parents.try_next().await?.is_some() {
+    if records.try_next().await?.is_some() {
         return Err("download writes one file: give it one table-file record".into());
     }
     let name = file

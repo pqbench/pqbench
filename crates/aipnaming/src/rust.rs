@@ -55,20 +55,10 @@ struct Extract<'a> {
 
 impl Extract<'_> {
     fn walk(&mut self, node: Node, owner: Option<&str>) {
-        if self.walk_scope(node, owner) {
-            return;
-        }
-        self.walk_declaration(node, owner);
-        self.walk_children(node, owner);
-    }
-
-    /// Record a scope node's declaration and walk its children under the
-    /// scope's owner; a non-scope node is left to the caller.
-    fn walk_scope(&mut self, node: Node, owner: Option<&str>) -> bool {
         match node.kind() {
             "struct_item" | "union_item" | "enum_item" | "trait_item" => {
                 let Some(name) = node.child_by_field_name("name") else {
-                    return true;
+                    return;
                 };
                 let kind = match node.kind() {
                     "struct_item" => DeclKind::Struct,
@@ -79,80 +69,87 @@ impl Extract<'_> {
                 let name_text = self.text(name).to_owned();
                 self.record(name, kind, owner, None, node);
                 self.walk_children(node, Some(&name_text));
-                true
+                return;
             }
             "impl_item" => {
                 let impl_owner = node
                     .child_by_field_name("type")
                     .map(|ty| self.text(ty).to_owned());
                 self.walk_children(node, impl_owner.as_deref().or(owner));
-                true
+                return;
             }
             "mod_item" => {
                 if let Some(name) = node.child_by_field_name("name") {
                     self.record(name, DeclKind::Module, owner, None, node);
                 }
                 self.walk_children(node, None);
-                true
+                return;
             }
-            "function_item" | "function_signature_item" => {
-                self.record_function(node, owner);
-                // A body's own items are locals: they belong to no type.
-                self.walk_children(node, None);
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// Record a declaration item's own name; its children are walked by
-    /// [`Self::walk`].
-    fn walk_declaration(&mut self, node: Node, owner: Option<&str>) {
-        match node.kind() {
-            "type_item" | "associated_type" => {
-                self.record_typed_item(node, owner, DeclKind::Alias);
-            }
-            "const_item" => self.record_typed_item(node, owner, DeclKind::Constant),
-            "static_item" => self.record_typed_item(node, owner, DeclKind::Static),
-            "field_declaration" => self.record_typed_item(node, owner, DeclKind::Field),
-            "enum_variant" => self.record_bare_item(node, owner, DeclKind::Variant),
-            "macro_definition" => self.record_bare_item(node, owner, DeclKind::Macro),
             _ => {}
         }
-    }
 
-    /// Record an item that declares a type: a field, an alias, or a constant.
-    fn record_typed_item(&mut self, node: Node, owner: Option<&str>, kind: DeclKind) {
-        if let Some(name) = node.child_by_field_name("name") {
-            let ty = node
-                .child_by_field_name("type")
-                .map(|t| self.text(t).to_owned());
-            self.record(name, kind, owner, ty, node);
+        match node.kind() {
+            "type_item" | "associated_type" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    let ty = node
+                        .child_by_field_name("type")
+                        .map(|t| self.text(t).to_owned());
+                    self.record(name, DeclKind::Alias, owner, ty, node);
+                }
+            }
+            "function_item" | "function_signature_item" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    let receiver = self.has_receiver(node);
+                    let kind = match (owner, receiver) {
+                        (_, true) => DeclKind::Method,
+                        (Some(_), false) => DeclKind::AssociatedFunction,
+                        (None, false) => DeclKind::Function,
+                    };
+                    let ty = node
+                        .child_by_field_name("return_type")
+                        .map(|t| self.text(t).to_owned());
+                    self.record(name, kind, owner, ty, node);
+                }
+                self.walk_children(node, None);
+                return;
+            }
+            "field_declaration" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    let ty = node
+                        .child_by_field_name("type")
+                        .map(|t| self.text(t).to_owned());
+                    self.record(name, DeclKind::Field, owner, ty, node);
+                }
+            }
+            "enum_variant" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    self.record(name, DeclKind::Variant, owner, None, node);
+                }
+            }
+            "const_item" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    let ty = node
+                        .child_by_field_name("type")
+                        .map(|t| self.text(t).to_owned());
+                    self.record(name, DeclKind::Constant, owner, ty, node);
+                }
+            }
+            "static_item" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    let ty = node
+                        .child_by_field_name("type")
+                        .map(|t| self.text(t).to_owned());
+                    self.record(name, DeclKind::Static, owner, ty, node);
+                }
+            }
+            "macro_definition" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    self.record(name, DeclKind::Macro, owner, None, node);
+                }
+            }
+            _ => {}
         }
-    }
-
-    /// Record an item that declares no type: a variant or a macro.
-    fn record_bare_item(&mut self, node: Node, owner: Option<&str>, kind: DeclKind) {
-        if let Some(name) = node.child_by_field_name("name") {
-            self.record(name, kind, owner, None, node);
-        }
-    }
-
-    /// Record a function: a method when it takes a receiver, an associated
-    /// function inside an impl or trait, and a free function otherwise.
-    fn record_function(&mut self, node: Node, owner: Option<&str>) {
-        let Some(name) = node.child_by_field_name("name") else {
-            return;
-        };
-        let kind = match (owner, self.has_receiver(node)) {
-            (_, true) => DeclKind::Method,
-            (Some(_), false) => DeclKind::AssociatedFunction,
-            (None, false) => DeclKind::Function,
-        };
-        let ty = node
-            .child_by_field_name("return_type")
-            .map(|t| self.text(t).to_owned());
-        self.record(name, kind, owner, ty, node);
+        self.walk_children(node, owner);
     }
 
     fn has_receiver(&self, node: Node) -> bool {
@@ -252,10 +249,9 @@ impl Extract<'_> {
                 _ => break,
             }
         }
-        let lines = self.source[..item.start_byte()].split('\n').rev();
-        // The first line is the item's own, cut at its start: only whole lines
-        // above it can carry docs.
-        for line in lines.skip(1).take(64) {
+        let mut lines = self.source[..item.start_byte()].split('\n').rev();
+        let _same_line = lines.next();
+        for line in lines.take(64) {
             let line = line.trim();
             if line.is_empty() {
                 continue;

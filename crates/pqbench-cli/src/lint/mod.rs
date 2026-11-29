@@ -6,7 +6,7 @@ use clap::Args;
 use pqbench::lint::Linter;
 use pqbench::v1;
 
-use crate::filter::{drive, flat_map, map, parents};
+use crate::filter::{drive, map, parents};
 use crate::CliError;
 
 /// Arguments for `list suggestions`.
@@ -53,7 +53,13 @@ pub(crate) fn verify(args: &VerifyArgs) -> Result<(), CliError> {
 /// `delete-files`).
 pub(crate) fn partition_suggestions() -> Result<(), CliError> {
     let inputs = parents::<v1::Partition>("list partition-suggestions")?;
-    drive(flat_map(inputs, |partition| {
-        Ok::<_, CliError>(pqbench::lint::partition_suggestions(&partition))
+    drive(inputs.flat_map(|partition| {
+        match partition {
+            Ok(partition) => pqbench::lint::partition_suggestions(&partition)
+                .into_iter()
+                .map(Ok)
+                .collect::<Vec<_>>(),
+            Err(error) => vec![Err(error)],
+        }
     }))
 }

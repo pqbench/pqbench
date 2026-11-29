@@ -14,12 +14,12 @@
 //! back to a buffer that is reused across records. A record is then read from
 //! the parsed value (`T::deserialize(&value)`), not from a moved copy of it.
 
-use std::fs;
-use std::io::{BufRead, BufReader, Read, Stdin};
 use std::path::Path;
 
+use futures_util::stream::{self, BoxStream, Stream, StreamExt};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, Stdin};
 
 use pqbench::mass;
 use pqbench::v1;
@@ -52,9 +52,9 @@ pub(crate) enum Input<'a> {
 /// The records of a document, one at a time. Each value is classified as it
 /// arrives, so a command is a filter over the stream and never buffers its
 /// input.
-pub(crate) fn records(
+pub(crate) async fn records(
     input: Input<'_>,
-) -> Result<Box<dyn Iterator<Item = Result<Record, CliError>>>, CliError> {
+) -> Result<BoxStream<'static, Result<Record, CliError>>, CliError> {
     match input {
         Input::Stdin => {
             if !is_stream() {
@@ -62,87 +62,55 @@ pub(crate) fn records(
                     "standard input is not a stream; pass a file or pipe a document in".into(),
                 );
             }
-            Ok(Box::new(StdinRecords::open()))
+            Ok(stdin_records().boxed())
         }
         Input::File(path) => {
-            let bytes = fs::read(path)?;
+            let bytes = tokio::fs::read(path).await?;
             let bytes = if bytes.starts_with(&LZ4_MAGIC) {
                 decode_lz4(&bytes)?
             } else {
                 bytes
             };
-            Ok(Box::new(file_records(bytes).into_iter()))
+            Ok(stream::iter(file_records(bytes)).boxed())
         }
     }
 }
 
-/// Standard input's records, read one value at a time.
-struct StdinRecords {
-    input: BufReader<Stdin>,
-    /// Bytes read but not consumed yet: one value, or a prefix of one.
-    bytes: Vec<u8>,
-    /// Whether a record has been yielded.
-    any: bool,
-    /// Whether the stream has ended, by end of input or by a failure.
-    done: bool,
-}
-
-impl Iterator for StdinRecords {
-    type Item = Result<Record, CliError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
+/// Read standard input one value at a time.
+fn stdin_records() -> impl Stream<Item = Result<Record, CliError>> {
+    struct State {
+        input: BufReader<Stdin>,
+        /// Bytes read but not consumed yet: one value, or a prefix of one.
+        bytes: Vec<u8>,
+        /// Whether a record has been yielded.
+        any: bool,
+    }
+    let state = State {
+        input: BufReader::new(tokio::io::stdin()),
+        bytes: Vec::new(),
+        any: false,
+    };
+    stream::try_unfold(state, |mut state| async move {
         loop {
             // The buffer is tried before more is read: a value that arrived
             // whole is yielded without waiting for a line it does not need.
-            match next_value(&self.bytes) {
-                Ok(Some((value, used))) => {
-                    self.bytes.drain(..used);
-                    self.any = true;
-                    return Some(classify(&value));
+            if let Some((value, used)) = next_value(&state.bytes)? {
+                state.bytes.drain(..used);
+                state.any = true;
+                let record = classify(&value)?;
+                return Ok(Some((record, state)));
+            }
+            if state.input.read_until(b'\n', &mut state.bytes).await? == 0 {
+                if !state.bytes.iter().all(u8::is_ascii_whitespace) {
+                    return Err("incomplete document".into());
                 }
-                Ok(None) => {}
-                Err(error) => return Some(Err(self.fail(error))),
-            }
-            match self.input.read_until(b'\n', &mut self.bytes) {
-                Ok(0) => return self.end(),
-                Ok(_) => {}
-                Err(error) => return Some(Err(self.fail(error.into()))),
+                if !state.any {
+                    return Err("empty document".into());
+                }
+                return Ok(None);
             }
         }
-    }
-}
-
-impl StdinRecords {
-    fn open() -> Self {
-        Self {
-            input: BufReader::new(std::io::stdin()),
-            bytes: Vec::new(),
-            any: false,
-            done: false,
-        }
-    }
-
-    /// The end of the stream: an incomplete value or an empty document is a
-    /// failure, anything else ends it.
-    fn end(&mut self) -> Option<Result<Record, CliError>> {
-        self.done = true;
-        if !self.bytes.iter().all(u8::is_ascii_whitespace) {
-            return Some(Err("incomplete document".into()));
-        }
-        if !self.any {
-            return Some(Err("empty document".into()));
-        }
-        None
-    }
-
-    /// End the stream with a failure, which is yielded once.
-    fn fail(&mut self, error: CliError) -> CliError {
-        self.done = true;
-        error
-    }
+    })
 }
 
 /// The first value in `buffer` and the bytes it takes, when the buffer holds
@@ -223,12 +191,12 @@ fn decode_lz4(bytes: &[u8]) -> Result<Vec<u8>, CliError> {
 }
 
 /// Whether a path is JSON (`{`) or an lz4 frame.
-pub(crate) fn is_document(path: &Path) -> bool {
-    let Ok(mut file) = fs::File::open(path) else {
+pub(crate) async fn is_document(path: &Path) -> bool {
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
         return false;
     };
     let mut buf = [0u8; 64];
-    let Ok(n) = file.read(&mut buf) else {
+    let Ok(n) = file.read(&mut buf).await else {
         return false;
     };
     if n >= 4 && buf[..4] == LZ4_MAGIC {

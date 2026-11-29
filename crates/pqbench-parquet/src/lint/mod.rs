@@ -57,7 +57,7 @@ mod text_timestamp;
 mod uuid;
 mod writer;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::hash::Hash;
 use std::path::Path;
@@ -71,7 +71,7 @@ use crate::footer::Error as ParquetError;
 use crate::v1;
 
 use self::control::Measurement;
-use self::decode::{ChunkPage, Coverage, DecodedColumn, ParquetSample};
+use self::decode::{ChunkPage, Coverage, DecodedCells, DecodedColumn, ParquetSample};
 use self::price::{Settings, Values};
 use self::writer::Writer;
 
@@ -228,9 +228,9 @@ pub(crate) struct ColumnSample<'a> {
     column_index: usize,
     /// The representative row group's whole chunk, one cell per row, in the
     /// vector of the leaf's physical type; empty for a leaf no rule
-    /// re-encodes (`BOOLEAN`, `INT96`). The name follows its type.
+    /// re-encodes (`BOOLEAN`, `INT96`).
     // aipnaming: allow(aip-140/plural)
-    values: ColumnValues<'a>,
+    cells: DecodedCells,
     /// A `FIXED_LEN_BYTE_ARRAY` leaf's value width.
     fixed_len: Option<i32>,
     /// The sample chunk's real on-disk compressed bytes.
@@ -252,6 +252,35 @@ pub(crate) struct ColumnSample<'a> {
 }
 
 impl<'a> ColumnSample<'a> {
+    /// The sample `column` decodes to in `parquet`'s sample row group, with its
+    /// cells when `decode_cells` asks for them. `None` when the column has no
+    /// leaf in the file, its footer lacks the counts, or the sample has no
+    /// non-null value.
+    fn read(
+        parquet: &'a ParquetSample,
+        blob: &'a v1::Blob,
+        column: &'a v1::Column,
+        decode_cells: bool,
+    ) -> Result<Option<Self>, Error> {
+        let Some((_, _, name)) = v1::Column::parse_name(&column.name) else {
+            return Ok(None);
+        };
+        let Some(leaf) = parquet.leaf(&name) else {
+            return Ok(None);
+        };
+        let Some(decoded) = parquet.decode_column(leaf, decode_cells)? else {
+            return Ok(None);
+        };
+        Ok(Self::new(
+            parquet,
+            &blob.name,
+            leaf,
+            column,
+            decoded,
+            blob.writer.as_deref(),
+        ))
+    }
+
     /// The sample a rule reads, or `None` when the footer lacks the counts or
     /// the sample has no non-null value.
     fn new(
@@ -259,7 +288,7 @@ impl<'a> ColumnSample<'a> {
         blob: &'a str,
         leaf: &'a str,
         column: &'a v1::Column,
-        chunk: &'a DecodedColumn,
+        chunk: DecodedColumn,
         writer: Option<&'a str>,
     ) -> Option<Self> {
         let mass = column.mass.as_ref()?;
@@ -297,7 +326,7 @@ impl<'a> ColumnSample<'a> {
             mass,
             parquet: Some(parquet),
             column_index: chunk.column_index,
-            values: chunk.values(),
+            cells: chunk.cells,
             fixed_len: chunk.fixed_len,
             chunk_compressed_bytes,
             chunk_has_dictionary: chunk.dictionary.present,
@@ -329,8 +358,8 @@ impl<'a> ColumnSample<'a> {
 
     /// The values one arm writes, in the leaf's physical shape. `None` for a
     /// leaf no rule re-encodes, so a rule that needs values never prices one.
-    fn values(&self) -> Option<Values<'a>> {
-        match self.values {
+    fn values(&self) -> Option<Values<'_>> {
+        match self.cells.values() {
             ColumnValues::ByteArray(cells) if !cells.is_empty() => match self.physical() {
                 "BYTE_ARRAY" => Some(Values::Bytes(cells)),
                 "FIXED_LEN_BYTE_ARRAY" => {
@@ -348,28 +377,28 @@ impl<'a> ColumnSample<'a> {
 
     /// The decoded byte cells: a byte leaf's values, as the text rules read
     /// them.
-    fn cells(&self) -> &'a [Option<ByteArray>] {
-        match self.values {
-            ColumnValues::ByteArray(cells) => cells,
+    fn cells(&self) -> &[Option<ByteArray>] {
+        match &self.cells {
+            DecodedCells::Bytes(cells) => cells,
             _ => &[],
         }
     }
 
     /// The leaf's `INT64` values, as the narrowing and Delta rules read them.
-    fn int64s(&self) -> Option<&'a [Option<i64>]> {
-        match self.values {
-            ColumnValues::Int64(cells) => Some(cells),
+    fn int64s(&self) -> Option<&[Option<i64>]> {
+        match &self.cells {
+            DecodedCells::Int64(cells) => Some(cells),
             _ => None,
         }
     }
 
     /// The leaf's values as `i64`, for the integer rules: an `INT32` widens.
     fn integers(&self) -> Option<Vec<Option<i64>>> {
-        match self.values {
-            ColumnValues::Int32(cells) if !cells.is_empty() => {
+        match &self.cells {
+            DecodedCells::Int32(cells) if !cells.is_empty() => {
                 Some(cells.iter().map(|cell| cell.map(i64::from)).collect())
             }
-            ColumnValues::Int64(cells) if !cells.is_empty() => Some(cells.to_vec()),
+            DecodedCells::Int64(cells) if !cells.is_empty() => Some(cells.to_vec()),
             _ => None,
         }
     }
@@ -377,13 +406,13 @@ impl<'a> ColumnSample<'a> {
     /// The non-null values the sample decoded; 0 for a leaf no rule
     /// re-encodes.
     fn sampled_values(&self) -> usize {
-        self.values.non_null()
+        self.cells.values().non_null()
     }
 
     /// The fraction of sampled non-null values that are distinct within the
     /// chunk (Parquet builds one dictionary per row-group column chunk).
     fn distinct_fraction(&self) -> f64 {
-        self.values.distinct_fraction()
+        self.cells.values().distinct_fraction()
     }
 
     /// The sample chunk's pages, read from the in-memory Parquet buffer.
@@ -457,7 +486,7 @@ impl<'a> ColumnSample<'a> {
         chunk_has_dictionary: bool,
     ) -> Self {
         let mut sample = Self::build(column, values.len() as u64);
-        sample.values = values;
+        sample.cells = DecodedCells::from_values(values);
         sample.chunk_has_dictionary = chunk_has_dictionary;
         sample
     }
@@ -474,7 +503,7 @@ impl<'a> ColumnSample<'a> {
             mass,
             parquet: None,
             column_index: 0,
-            values: ColumnValues::None,
+            cells: DecodedCells::None,
             fixed_len: column
                 .physical_data_type
                 .as_deref()
@@ -840,7 +869,6 @@ fn rule(id: &str) -> Option<&'static Rule> {
 /// memory avoids reopening the file per column or per candidate.
 pub struct Linter {
     measured: crate::bytemass::MeasuredFile,
-    leaf_index: HashMap<String, usize>,
     parquet: ParquetSample,
 }
 
@@ -881,18 +909,29 @@ impl Linter {
             footer_bytes,
             parquet.metadata(),
         )?;
-        let mut leaf_index = HashMap::with_capacity(measured.columns.len());
-        for (at, column) in measured.columns.iter_mut().enumerate() {
+        for column in &mut measured.columns {
             column.size_bytes = measured.blob.size_bytes;
-            if let Some((_, _, leaf)) = v1::Column::parse_name(&column.name) {
-                leaf_index.insert(leaf, at);
-            }
         }
-        Ok(Self {
-            measured,
-            leaf_index,
-            parquet,
-        })
+        Ok(Self { measured, parquet })
+    }
+
+    /// The rule-facing sample of `column`, with its cells decoded when
+    /// `decode_cells` asks for them. `None` when the column has no leaf in the
+    /// file or the sample has no non-null value.
+    fn sample<'a>(
+        &'a self,
+        column: &'a v1::Column,
+        decode_cells: bool,
+    ) -> Result<Option<ColumnSample<'a>>, Error> {
+        ColumnSample::read(&self.parquet, &self.measured.blob, column, decode_cells)
+    }
+
+    /// The column a suggestion names, when the file has it.
+    fn column(&self, leaf: &str) -> Result<&v1::Column, Error> {
+        self.parquet
+            .column_index(leaf)
+            .and_then(|at| self.measured.columns.get(at))
+            .ok_or_else(|| Error::Invalid(format!("the file has no column `{leaf}`")))
     }
 
     /// List potential storage suggestions for the loaded Parquet file.
@@ -915,37 +954,20 @@ impl Linter {
             if large_file && !clears_noise_floor(column) {
                 continue;
             }
-            let Some((_, _, leaf)) = v1::Column::parse_name(&column.name) else {
-                continue;
-            };
             let scalar = column.max_repetition_level == Some(0);
-            let Some(decoded) = self.parquet.decode_column(&leaf, scalar)? else {
+            let Some(sample) = self.sample(column, decode_cells(column, true))? else {
                 continue;
             };
-            let Some(sample) = ColumnSample::new(
-                &self.parquet,
-                &blob.name,
-                &leaf,
-                column,
-                &decoded,
-                blob.writer.as_deref(),
-            ) else {
-                continue;
-            };
-            let compressed = column
-                .mass
-                .as_ref()
-                .and_then(|mass| mass.compressed_bytes)
-                .unwrap_or(0);
-            for rule in RULES {
+            let Some(suggestion) = RULES.iter().find_map(|rule| {
                 if rule.values && !scalar {
-                    continue;
+                    return None;
                 }
-                if let Some(finding) = (rule.detect)(&sample) {
-                    candidates.push((compressed, sample.candidate(rule.id, finding)));
-                    break;
-                }
-            }
+                let finding = (rule.detect)(&sample)?;
+                Some(sample.candidate(rule.id, finding))
+            }) else {
+                continue;
+            };
+            candidates.push((compressed_bytes(column), suggestion));
         }
 
         candidates.sort_by(|left, right| {
@@ -970,11 +992,7 @@ impl Linter {
         let (_, _, column_name, rule_id) = parse_suggestion_name(candidate)?;
         let blob = &self.measured.blob;
         let rule = rule(&rule_id).ok_or_else(|| Error::Rule(rule_id.clone()))?;
-        let column = self
-            .leaf_index
-            .get(&column_name)
-            .and_then(|&at| self.measured.columns.get(at))
-            .ok_or_else(|| Error::Invalid(format!("the file has no column `{column_name}`")))?;
+        let column = self.column(&column_name)?;
         let scalar = column.max_repetition_level == Some(0);
         if rule.values && !scalar {
             return Ok(reject(
@@ -986,27 +1004,8 @@ impl Linter {
                 "the column is repeated; this rule reads scalar values only",
             ));
         }
-        let exact_footer_non_null = column.max_definition_level == Some(0)
-            || column
-                .mass
-                .as_ref()
-                .and_then(|mass| mass.null_count)
-                .is_some();
-        let decode_cells = rule.values || (scalar && !exact_footer_non_null);
         let coverage = self.parquet.coverage();
-        let Some(decoded) = self.parquet.decode_column(&column_name, decode_cells)? else {
-            return Err(Error::Invalid(format!(
-                "the file has no column `{column_name}`"
-            )));
-        };
-        let Some(sample) = ColumnSample::new(
-            &self.parquet,
-            &blob.name,
-            &column_name,
-            column,
-            &decoded,
-            blob.writer.as_deref(),
-        ) else {
+        let Some(sample) = self.sample(column, decode_cells(column, rule.values))? else {
             return Ok(reject(
                 candidate,
                 &column_name,
@@ -1027,22 +1026,39 @@ impl Linter {
             ));
         };
         let measurement = (finding.measure)(&sample)?;
-        let compressed = column
-            .mass
-            .as_ref()
-            .and_then(|mass| mass.compressed_bytes)
-            .unwrap_or(0);
         Ok(enriched(
             candidate,
-            &column_name,
-            &rule_id,
+            (&column_name, &rule_id),
             blob,
             coverage,
             finding,
             measurement,
-            compressed,
+            compressed_bytes(column),
         ))
     }
+}
+
+/// Whether a rule needs the chunk's cells decoded: a rule that reads values
+/// does, and so does a sample whose non-null count the footer cannot give
+/// exactly (the sample needs the row count to scale its bytes per value).
+fn decode_cells(column: &v1::Column, values: bool) -> bool {
+    let scalar = column.max_repetition_level == Some(0);
+    let exact_footer_non_null = column.max_definition_level == Some(0)
+        || column
+            .mass
+            .as_ref()
+            .and_then(|mass| mass.null_count)
+            .is_some();
+    values || (scalar && !exact_footer_non_null)
+}
+
+/// The column's compressed bytes, as its footer mass records them.
+fn compressed_bytes(column: &v1::Column) -> u64 {
+    column
+        .mass
+        .as_ref()
+        .and_then(|mass| mass.compressed_bytes)
+        .unwrap_or(0)
 }
 
 /// Whether a column's chunk holds at least the noise floor. A column below it
@@ -1073,6 +1089,28 @@ fn parse_suggestion_name(
     Ok((service, locator, column_name, rule_id))
 }
 
+/// The candidate on the file's own terms: its name fields, writer, and size.
+fn rebased(
+    candidate: &v1::Suggestion,
+    column_name: &str,
+    rule_id: &str,
+    blob: &v1::Blob,
+) -> v1::Suggestion {
+    let mut rebased = candidate.clone();
+    rebased.column = column_name.to_owned();
+    rebased.rule = rule_id.to_owned();
+    rebased.writer = blob.writer.clone();
+    rebased.size_bytes = blob.size_bytes;
+    rebased
+}
+
+/// The candidate's sample coverage, when the control got as far as a sample.
+fn apply_coverage(mut suggestion: v1::Suggestion, coverage: Coverage) -> v1::Suggestion {
+    suggestion.sample_row_count = Some(coverage.row_count);
+    suggestion.sample_row_group_count = Some(coverage.row_group_count);
+    suggestion
+}
+
 /// A candidate the control could not confirm as it stands.
 fn reject(
     candidate: &v1::Suggestion,
@@ -1082,14 +1120,9 @@ fn reject(
     coverage: Option<Coverage>,
     reason: &str,
 ) -> v1::Suggestion {
-    let mut rejected = candidate.clone();
-    rejected.column = column_name.to_owned();
-    rejected.rule = rule_id.to_owned();
-    rejected.writer = blob.writer.clone();
-    rejected.size_bytes = blob.size_bytes;
+    let mut rejected = rebased(candidate, column_name, rule_id, blob);
     if let Some(coverage) = coverage {
-        rejected.sample_row_count = Some(coverage.row_count);
-        rejected.sample_row_group_count = Some(coverage.row_group_count);
+        rejected = apply_coverage(rejected, coverage);
     }
     rejected.verified = Some(false);
     rejected.savings_bytes = None;
@@ -1102,24 +1135,16 @@ fn reject(
 }
 
 /// A candidate the control measured.
-#[allow(clippy::too_many_arguments)]
 fn enriched(
     candidate: &v1::Suggestion,
-    column_name: &str,
-    rule_id: &str,
+    (column_name, rule_id): (&str, &str),
     blob: &v1::Blob,
     coverage: Coverage,
     finding: Finding,
     measurement: Option<Measurement>,
     compressed_bytes: u64,
 ) -> v1::Suggestion {
-    let mut enriched = candidate.clone();
-    enriched.column = column_name.to_owned();
-    enriched.rule = rule_id.to_owned();
-    enriched.writer = blob.writer.clone();
-    enriched.size_bytes = blob.size_bytes;
-    enriched.sample_row_count = Some(coverage.row_count);
-    enriched.sample_row_group_count = Some(coverage.row_group_count);
+    let mut enriched = apply_coverage(rebased(candidate, column_name, rule_id, blob), coverage);
     enriched.remedies = finding.remedies;
     enriched.remedy = remedy_text(
         Writer::classify(blob.writer.as_deref()),

@@ -51,7 +51,7 @@ pub(super) enum DecodedCells {
 
 impl DecodedCells {
     /// The cells in the shape the rules read.
-    fn values(&self) -> ColumnValues<'_> {
+    pub(super) fn values(&self) -> ColumnValues<'_> {
         match self {
             Self::None => ColumnValues::None,
             Self::Bytes(cells) => ColumnValues::ByteArray(cells),
@@ -59,6 +59,19 @@ impl DecodedCells {
             Self::Int64(cells) => ColumnValues::Int64(cells),
             Self::Float(cells) => ColumnValues::Float(cells),
             Self::Double(cells) => ColumnValues::Double(cells),
+        }
+    }
+
+    /// The cells `values` holds, owned: how a rule test builds a sample.
+    #[cfg(test)]
+    pub(super) fn from_values(values: ColumnValues<'_>) -> Self {
+        match values {
+            ColumnValues::None => Self::None,
+            ColumnValues::ByteArray(cells) => Self::Bytes(cells.to_vec()),
+            ColumnValues::Int32(cells) => Self::Int32(cells.to_vec()),
+            ColumnValues::Int64(cells) => Self::Int64(cells.to_vec()),
+            ColumnValues::Float(cells) => Self::Float(cells.to_vec()),
+            ColumnValues::Double(cells) => Self::Double(cells.to_vec()),
         }
     }
 
@@ -151,6 +164,19 @@ impl ParquetSample {
 
     pub(super) fn coverage(&self) -> Coverage {
         self.coverage
+    }
+
+    /// The schema leaf `leaf` names, spelled as the sample's own map spells
+    /// it, so a caller can hold it as long as the sample.
+    pub(super) fn leaf(&self, leaf: &str) -> Option<&str> {
+        self.leaf_index
+            .get_key_value(leaf)
+            .map(|(spelled, _)| spelled.as_str())
+    }
+
+    /// The schema position of the leaf named `leaf`.
+    pub(super) fn column_index(&self, leaf: &str) -> Option<usize> {
+        self.leaf_index.get(leaf).copied()
     }
 
     fn row_group_reader(
