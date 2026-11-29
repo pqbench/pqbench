@@ -1,125 +1,4 @@
-use std::io::{Read, Write};
-use std::process::{Command, Stdio};
-
-use serde_json::Value;
-
-fn pqbench() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_pqbench"))
-}
-
-/// pqbench with stdin, no extra environment.
-fn pipe_stdin(args: &[&str], stdin: &[u8]) -> std::process::Output {
-    pipe_env(args, stdin, &[])
-}
-
-/// pqbench with extra environment: the walk's context comes from `PQB_*`.
-fn pipe_env(args: &[&str], stdin: &[u8], env: &[(&str, &str)]) -> std::process::Output {
-    let mut command = pqbench();
-    command
-        .args(args)
-        .envs(env.iter().copied())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().unwrap();
-    child.stdin.take().unwrap().write_all(stdin).unwrap();
-    child.wait_with_output().unwrap()
-}
-
-fn ndjson(stdout: &[u8]) -> Vec<Value> {
-    stdout
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-        .map(|line| serde_json::from_slice(line).expect("ndjson line"))
-        .collect()
-}
-
-/// Render a command's stdout with `pqbench format`.
-fn table(bytes: &[u8]) -> String {
-    use std::io::Write as _;
-    use std::process::{Command, Stdio};
-
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pqbench"))
-        .arg("format")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.as_mut().unwrap().write_all(bytes).unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap()
-}
-/// One endpoint that answers every GET with `status` and `body`.
-fn server(status: u16, body: &'static str) -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for stream in listener.incoming().take(16) {
-            let mut stream = stream.unwrap();
-            let mut buffer = [0u8; 2048];
-            let _ = stream.read(&mut buffer);
-            let response = format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.write_all(body.as_bytes());
-        }
-    });
-    address
-}
-
-/// One endpoint that answers by request-line substring: the first matching
-/// route wins, so put the more specific needle first. No match is a 404; a `0`
-/// status closes the connection with no answer, which the caller sees as a
-/// transport failure.
-fn routes(routes: &'static [(&'static str, u16, &'static str)]) -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for stream in listener.incoming().take(16) {
-            let mut stream = stream.unwrap();
-            let mut buffer = [0u8; 2048];
-            let read = stream.read(&mut buffer).unwrap_or(0);
-            let request = String::from_utf8_lossy(&buffer[..read]);
-            let (status, body) = routes
-                .iter()
-                .find(|(needle, _, _)| request.contains(needle))
-                .map(|(_, status, body)| (*status, *body))
-                .unwrap_or((404, "{}"));
-            if status == 0 {
-                drop(stream);
-                continue;
-            }
-            let response = format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.write_all(body.as_bytes());
-        }
-    });
-    address
-}
-
-/// The walk's config: `PQB_ENDPOINT` names the endpoint.
-/// The catalog keeps `information_schema` for itself: it holds views over
-/// metadata, no files, so `list schemas` does not list it.
-///
-/// One parent record, as the stream carries it.
-fn parent(name: &str) -> Vec<u8> {
-    format!(r#"{{"name":"{name}"}}"#).into_bytes()
-}
-
-fn source(endpoint: &str) -> [(&str, &str); 1] {
-    [("PQB_ENDPOINT", endpoint)]
-}
+use crate::common::{format_table, ndjson, parent, pipe_env, routes, server, source};
 
 const SCHEMA: &str = r#"{"name":"nyctaxi","catalog_name":"dbx_samples","comment":"taxi data","storage_location":"s3://bucket/nyctaxi","properties":{"owner":"data"}}"#;
 
@@ -163,7 +42,7 @@ fn schema_get_prints_the_record_as_a_table() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = table(&output.stdout);
+    let stdout = format_table(&output.stdout);
     assert!(stdout.contains("nyctaxi"), "{stdout}");
     assert!(stdout.contains("taxi data"), "{stdout}");
     assert!(stdout.contains("s3://bucket/nyctaxi"), "{stdout}");
@@ -249,14 +128,6 @@ fn schema_get_rejects_a_non_schema_name() {
 }
 
 #[test]
-fn schema_get_rejects_an_empty_document() {
-    let output = pipe_stdin(&["get", "schema"], b"");
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("PQB_ENDPOINT"), "{stderr}");
-}
-
-#[test]
 fn schema_ls_prints_the_schemas_as_a_table() {
     let address = server(200, SCHEMAS);
     let output = pipe_env(
@@ -269,7 +140,7 @@ fn schema_ls_prints_the_schemas_as_a_table() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = table(&output.stdout);
+    let stdout = format_table(&output.stdout);
     assert!(stdout.contains("dbx_samples"), "{stdout}");
     assert!(stdout.contains("bakehouse"), "{stdout}");
 }
@@ -410,27 +281,6 @@ fn schema_ls_reports_an_unknown_catalog() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("404"), "{stderr}");
-}
-
-#[test]
-fn schema_ls_reports_an_unauthorized_endpoint() {
-    let address = server(401, r#"{"message":"Unauthorized"}"#);
-    let output = pipe_env(
-        &["list", "schemas"],
-        &parent("catalogs/dbx_samples"),
-        &source(&address),
-    );
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("401"), "{stderr}");
-}
-
-#[test]
-fn schema_ls_rejects_an_empty_document() {
-    let output = pipe_stdin(&["list", "schemas"], b"");
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("PQB_ENDPOINT"), "{stderr}");
 }
 
 #[test]

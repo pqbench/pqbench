@@ -144,7 +144,7 @@ fn optional_i64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64
 }
 
 pub(super) async fn load(lake: &Lake, request: &LoadRequest) -> Result<TableInfo, Error> {
-    let metadata = read_metadata(lake, &request.uri).await?;
+    let metadata = Arc::new(read_metadata(lake, &request.uri).await?);
     let selected = select_snapshot(&metadata, request.snapshot_version)?;
     let snapshot_version = selected
         .map(|snapshot| create_u64(snapshot.snapshot_id))
@@ -162,8 +162,27 @@ pub(super) async fn load(lake: &Lake, request: &LoadRequest) -> Result<TableInfo
         files,
     );
     info.columns = super::columns(&metadata);
-    info.iceberg_properties = metadata.properties;
+    info.iceberg_properties = metadata.properties.clone();
     Ok(info)
+}
+
+/// The current snapshot's active data files, collected from the same walk
+/// [`stream_snapshot_files`] hands over.
+async fn active_files(
+    lake: &Lake,
+    metadata: &Arc<TableMetadata>,
+    snapshot: &Snapshot,
+) -> Result<Vec<v1::TableFile>, Error> {
+    snapshot_files(lake, metadata, snapshot, false)
+        .await?
+        .try_filter_map(|item| {
+            std::future::ready(Ok(match item {
+                SnapshotFile::Active(file) => Some(file),
+                SnapshotFile::Removed(_) | SnapshotFile::Delete(_) => None,
+            }))
+        })
+        .try_collect()
+        .await
 }
 
 /// Stream a snapshot's files, walking older snapshots only when
@@ -177,17 +196,29 @@ pub(super) async fn stream_snapshot_files(
     let Some(snapshot) = select_snapshot(&metadata, request.snapshot_version)? else {
         return Ok(stream::empty().boxed());
     };
+    snapshot_files(lake, &metadata, snapshot, include_removed).await
+}
+
+/// One snapshot's files: the current snapshot's data manifests, preceded by the
+/// older snapshots' when `include_removed` asks for the tombstones.
+async fn snapshot_files(
+    lake: &Lake,
+    metadata: &Arc<TableMetadata>,
+    snapshot: &Snapshot,
+    include_removed: bool,
+) -> Result<SnapshotStream<'static>, Error> {
     let snapshot_id = snapshot.snapshot_id;
     let root = table_root(&metadata.location)?;
     let current = manifests(lake, &snapshot.manifest_list).await?;
     let work: Vec<((i64, bool), ManifestFile)> = match include_removed {
-        true => removed_manifests(lake, &metadata, snapshot, &current).await?,
+        true => removed_manifests(lake, metadata, snapshot, &current).await?,
         false => current
             .into_iter()
             .filter(|manifest| manifest.content == CONTENT_DATA)
             .map(|manifest| ((snapshot_id, true), manifest))
             .collect(),
     };
+    let metadata = Arc::clone(metadata);
     Ok(stream_manifests(
         lake,
         work.into_iter(),
@@ -349,44 +380,6 @@ fn select_snapshot(
         .find(|snapshot| snapshot.snapshot_id == snapshot_id)
         .map(Some)
         .ok_or_else(|| Error::Invalid(format!("Iceberg snapshot does not exist: {snapshot_id}")))
-}
-
-async fn active_files(
-    lake: &Lake,
-    metadata: &TableMetadata,
-    snapshot: &Snapshot,
-) -> Result<Vec<v1::TableFile>, Error> {
-    let root = table_root(&metadata.location)?;
-    let entries: Vec<(ManifestFile, Vec<EntryRecord>)> =
-        stream::iter(manifests(lake, &snapshot.manifest_list).await?)
-            .map(|manifest| {
-                let lake = lake.clone();
-                async move {
-                    let entries = manifest_entries(&lake, &manifest).await?;
-                    Ok((manifest, entries))
-                }
-            })
-            .buffered(MANIFEST_CONCURRENCY)
-            .try_collect()
-            .await?;
-    let mut files = Vec::new();
-    for (manifest, entries) in entries {
-        for entry in entries {
-            if entry.status == STATUS_DELETED {
-                continue;
-            }
-            if entry_content(&manifest, &entry) == CONTENT_DATA {
-                files.push(data_file(
-                    metadata,
-                    &manifest,
-                    Some(snapshot.snapshot_id),
-                    &root,
-                    &entry,
-                )?);
-            }
-        }
-    }
-    Ok(files)
 }
 
 fn stream_manifests<I, T, F>(

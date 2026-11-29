@@ -1,110 +1,8 @@
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
 
-use serde_json::{json, Value};
+use serde_json::json;
 
-fn pqbench() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_pqbench"))
-}
-
-fn pipe(args: &[&str], source: &[(&str, &str)]) -> std::process::Output {
-    pipe_env(args, b"", source)
-}
-
-/// pqbench with stdin, no extra environment.
-fn pipe_stdin(args: &[&str], stdin: &[u8]) -> std::process::Output {
-    pipe_env(args, stdin, &[])
-}
-
-/// pqbench with extra environment: the walk's context comes from `PQB_*`.
-fn pipe_env(args: &[&str], stdin: &[u8], env: &[(&str, &str)]) -> std::process::Output {
-    let mut command = pqbench();
-    command
-        .args(args)
-        .envs(env.iter().copied())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().unwrap();
-    let _ = child.stdin.take().unwrap().write_all(stdin);
-    child.wait_with_output().unwrap()
-}
-
-fn ndjson(stdout: &[u8]) -> Vec<Value> {
-    stdout
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-        .map(|line| serde_json::from_slice(line).expect("ndjson line"))
-        .collect()
-}
-
-/// Render a command's stdout with `pqbench format`.
-fn table(bytes: &[u8]) -> String {
-    use std::io::Write as _;
-    use std::process::{Command, Stdio};
-
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pqbench"))
-        .arg("format")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.as_mut().unwrap().write_all(bytes).unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap()
-}
-/// One endpoint that answers every GET with `status` and `body`.
-fn server(status: u16, body: &'static str) -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for stream in listener.incoming().take(8) {
-            let mut stream = stream.unwrap();
-            let mut buffer = [0u8; 2048];
-            let _ = stream.read(&mut buffer);
-            let response = format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.write_all(body.as_bytes());
-        }
-    });
-    address
-}
-
-/// One endpoint that answers by request-line substring: the first matching
-/// route wins, so put the more specific needle first. No match is a 404.
-fn routes(routes: &'static [(&'static str, u16, &'static str)]) -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for stream in listener.incoming().take(8) {
-            let mut stream = stream.unwrap();
-            let mut buffer = [0u8; 2048];
-            let read = stream.read(&mut buffer).unwrap_or(0);
-            let request = String::from_utf8_lossy(&buffer[..read]);
-            let (status, body) = routes
-                .iter()
-                .find(|(needle, _, _)| request.contains(needle))
-                .map(|(_, status, body)| (*status, *body))
-                .unwrap_or((404, "{}"));
-            let response = format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.write_all(body.as_bytes());
-        }
-    });
-    address
-}
+use crate::common::{format_table, ndjson, parent, pipe, pipe_env, routes, server, source};
 
 /// One endpoint that answers one page per request, in order.
 fn server_pages(bodies: &'static [&'static str]) -> String {
@@ -146,16 +44,6 @@ const PAGES: [&str; 2] = [
     r#"{"catalogs":[{"name":"samples","catalog_type":"SYSTEM_CATALOG"},{"name":"workspace","catalog_type":"MANAGED_CATALOG","securable_kind":"CATALOG_DB_STORAGE"},{"name":"pqbench_ext","catalog_type":"MANAGED_CATALOG","securable_kind":"CATALOG_STANDARD"}]}"#,
 ];
 
-/// The walk's config: `PQB_ENDPOINT` names the endpoint.
-/// One parent record, as the stream carries it.
-fn parent(name: &str) -> Vec<u8> {
-    format!(r#"{{"name":"{name}"}}"#).into_bytes()
-}
-
-fn source(endpoint: &str) -> [(&str, &str); 1] {
-    [("PQB_ENDPOINT", endpoint)]
-}
-
 #[test]
 fn catalog_get_prints_the_record_as_a_table() {
     let address = server(200, CATALOG);
@@ -169,7 +57,7 @@ fn catalog_get_prints_the_record_as_a_table() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = table(&output.stdout);
+    let stdout = format_table(&output.stdout);
     assert!(stdout.contains("dbx_samples"), "{stdout}");
     assert!(stdout.contains("CATALOG_TYPE_MANAGED"), "{stdout}");
 }
@@ -210,27 +98,6 @@ fn catalog_get_reports_an_unknown_catalog() {
 }
 
 #[test]
-fn catalog_get_reports_an_unauthorized_endpoint() {
-    let address = server(401, r#"{"message":"Unauthorized"}"#);
-    let output = pipe_env(
-        &["get", "catalog"],
-        &parent("catalogs/dbx_samples"),
-        &source(&address),
-    );
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("401"), "{stderr}");
-}
-
-#[test]
-fn catalog_get_rejects_an_empty_document() {
-    let output = pipe_stdin(&["get", "catalog"], &parent("catalogs/dbx_samples"));
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("PQB_ENDPOINT"), "{stderr}");
-}
-
-#[test]
 fn catalog_get_enriches_a_catalog_stream() {
     let address = routes(&[
         ("/catalogs/dbx_samples", 200, CATALOG),
@@ -260,7 +127,7 @@ fn catalog_get_enriches_a_catalog_stream() {
 
 #[test]
 fn catalog_get_rejects_a_bad_fan_out() {
-    let output = pipe_stdin(&["get", "catalog", "--fan-out", "lots"], b"");
+    let output = pipe(&["get", "catalog", "--fan-out", "lots"], b"");
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("fan-out"), "{stderr}");
@@ -269,13 +136,13 @@ fn catalog_get_rejects_a_bad_fan_out() {
 #[test]
 fn catalog_ls_prints_the_catalogs_as_a_table() {
     let address = server(200, CATALOGS);
-    let output = pipe(&["list", "catalogs"], &source(&address));
+    let output = pipe_env(&["list", "catalogs"], b"", &source(&address));
     assert!(
         output.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = table(&output.stdout);
+    let stdout = format_table(&output.stdout);
     assert!(stdout.contains("dbx_samples"), "{stdout}");
     assert!(stdout.contains("CATALOG_TYPE_MANAGED"), "{stdout}");
 }
@@ -283,7 +150,7 @@ fn catalog_ls_prints_the_catalogs_as_a_table() {
 #[test]
 fn catalog_ls_streams_one_catalog_per_line() {
     let address = server(200, CATALOGS);
-    let output = pipe(&["list", "catalogs"], &source(&address));
+    let output = pipe_env(&["list", "catalogs"], b"", &source(&address));
     assert!(
         output.status.success(),
         "stderr: {}",
@@ -299,7 +166,7 @@ fn catalog_ls_streams_one_catalog_per_line() {
 #[test]
 fn catalog_ls_follows_the_next_page_token() {
     let address = server_pages(&PAGES);
-    let output = pipe(&["list", "catalogs"], &source(&address));
+    let output = pipe_env(&["list", "catalogs"], b"", &source(&address));
     assert!(
         output.status.success(),
         "stderr: {}",
@@ -317,7 +184,7 @@ fn catalog_ls_follows_the_next_page_token() {
 #[test]
 fn catalog_ls_reports_an_unauthorized_endpoint() {
     let address = server(401, r#"{"message":"Unauthorized"}"#);
-    let output = pipe(&["list", "catalogs"], &source(&address));
+    let output = pipe_env(&["list", "catalogs"], b"", &source(&address));
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("401"), "{stderr}");

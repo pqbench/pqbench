@@ -1,62 +1,17 @@
-use serde_json::json;
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
 
-fn pqbench() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_pqbench"));
-    for name in [
-        "PQB_ENDPOINT",
-        "PQB_TOKEN",
-        "PQB_PROFILE",
-        "PQB_CONFIG_FILE",
-        "DATABRICKS_HOST",
-        "DATABRICKS_TOKEN",
-    ] {
-        command.env_remove(name);
-    }
-    command
-}
+use serde_json::json;
 
-/// One parent record, as the stream carries it.
-fn parent(name: &str) -> Vec<u8> {
-    format!(r#"{{"name":"{name}"}}"#).into_bytes()
-}
+use crate::common::{ndjson, parent, pipe, pipe_env, routes, server};
+
+#[cfg(feature = "delta")]
+use crate::common::format_table;
 
 fn parquet_fixture() -> &'static str {
     concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/small_reddit_none.parquet"
     )
-}
-
-fn pipe(args: &[&str], stdin: &str) -> std::process::Output {
-    pipe_env(args, stdin.as_bytes(), &[])
-}
-
-/// `pqbench format` over a record stream: the table a person reads.
-#[cfg(feature = "delta")]
-fn table(records: &[u8]) -> String {
-    let output = pipe_env(&["format"], records, &[]);
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap()
-}
-
-/// pqbench with extra environment: the walk's context can come from `PQB_*`.
-fn pipe_env(args: &[&str], stdin: &[u8], env: &[(&str, &str)]) -> std::process::Output {
-    let mut command = pqbench();
-    command
-        .args(args)
-        .envs(env.iter().copied())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().unwrap();
-    child.stdin.take().unwrap().write_all(stdin).unwrap();
-    child.wait_with_output().unwrap()
 }
 
 /// A table-file document: the file's resource name, the blob it reads, and
@@ -71,61 +26,6 @@ fn table_file(table: &str, uri: &str, size: Option<u64>) -> serde_json::Value {
         file["size_bytes"] = json!(size);
     }
     file
-}
-
-fn ndjson(stdout: &[u8]) -> Vec<serde_json::Value> {
-    stdout
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-        .map(|line| serde_json::from_slice(line).expect("ndjson line"))
-        .collect()
-}
-
-/// One endpoint that answers every GET with `status` and `body`.
-fn server(status: u16, body: &'static str) -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for stream in listener.incoming().take(16) {
-            let mut stream = stream.unwrap();
-            let mut buffer = [0u8; 2048];
-            let _ = stream.read(&mut buffer);
-            let response = format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.write_all(body.as_bytes());
-        }
-    });
-    address
-}
-
-/// One endpoint that answers by request-line substring: the first matching
-/// route wins, so put the more specific needle first. No match is a 404.
-fn routes(routes: &'static [(&'static str, u16, &'static str)]) -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for stream in listener.incoming().take(16) {
-            let mut stream = stream.unwrap();
-            let mut buffer = [0u8; 2048];
-            let read = stream.read(&mut buffer).unwrap_or(0);
-            let request = String::from_utf8_lossy(&buffer[..read]);
-            let (status, body) = routes
-                .iter()
-                .find(|(needle, _, _)| request.contains(needle))
-                .map(|(_, status, body)| (*status, *body))
-                .unwrap_or((404, "{}"));
-            let response = format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.write_all(body.as_bytes());
-        }
-    });
-    address
 }
 
 /// One endpoint that answers by request-line substring, with owned bodies so a
@@ -237,7 +137,7 @@ fn bytemass_reads_a_local_table_with_an_endpoint() {
 fn bytemass_reads_a_table_file_from_stdin() {
     let size = std::fs::metadata(parquet_fixture()).unwrap().len();
     let document = table_file(LOCAL_TABLE, parquet_fixture(), Some(size));
-    let output = pipe(&["bytemass"], &document.to_string());
+    let output = pipe(&["bytemass"], document.to_string().as_bytes());
     assert!(
         output.status.success(),
         "stderr: {}",
@@ -252,7 +152,7 @@ fn bytemass_reads_a_table_file_from_stdin() {
 fn list_columns_reads_a_table_file_from_stdin() {
     let size = std::fs::metadata(parquet_fixture()).unwrap().len();
     let document = table_file(LOCAL_TABLE, parquet_fixture(), Some(size));
-    let output = pipe(&["list", "columns"], &document.to_string());
+    let output = pipe(&["list", "columns"], document.to_string().as_bytes());
     assert!(
         output.status.success(),
         "stderr: {}",
@@ -275,7 +175,7 @@ fn bytemass_measures_mixed_table_ids() {
         table_file(b, parquet_fixture(), None),
         table_file(a, parquet_fixture(), None)
     );
-    let output = pipe(&["bytemass"], &document);
+    let output = pipe(&["bytemass"], document.as_bytes());
     assert!(
         output.status.success(),
         "stderr: {}",
@@ -561,7 +461,7 @@ fn table_get_prints_the_record_as_a_table() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = table(&output.stdout);
+    let stdout = format_table(&output.stdout);
     assert!(
         stdout.contains("catalogs/dbx_samples/schemas/nyctaxi/tables/trips"),
         "{stdout}"
@@ -757,7 +657,7 @@ fn table_get_rejects_a_non_table_name() {
 
 #[test]
 fn table_get_needs_an_endpoint() {
-    let output = pipe(&["get", "table"], "");
+    let output = pipe(&["get", "table"], b"");
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("PQB_ENDPOINT"), "{stderr}");
