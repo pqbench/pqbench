@@ -12,14 +12,15 @@ compress them (lz, compression), and what a Delta or Iceberg table's files
 hold (list files).
 Commands compose on pipes: each writes a resource the next command reads.
 
-  get           → Metastore / Catalog / Schema / Table / PartitionPrice
-                  one resource of the walk
-  list          → Catalog / Schema / Table / TableFile / Column
-                  a collection of the walk
+  get           → Metastore / Catalog / Schema / Table / Partition / PartitionPrice
+                  one resource of the walk, or a store partition's results
+  list          → Catalog / Schema / Table / TableFile / Column / Partition
+                  a collection of the walk, or of the driver's store
   sample        → TableFile           keep a rate of them, by size
   bytemass      → Blob + Column        footer byte masses (alias for list columns)
   lint          → Suggestion           measured rewrite suggestions
-  summarize     → PartitionStats       total partition versions (summarize partition-versions)
+  summarize     → PartitionStats       total partitions (summarize partitions)
+  prune         → paths                delete superseded store versions
   skill         → markdown             bundled agent recipes (write / DDL / codec)
   format        → tables / HTML   render a stream (--html for one file's treemap)
   proxy         → URL                  cache and pace a catalog for many processes
@@ -55,14 +56,13 @@ Documents:
   Schema                 a catalog's schemas (list schemas) / one record (get schema)
   Table                  a schema's tables (list tables) / one record (get table)
   TableFile              one table file (list files, sample files, table-file)
-  Partition              one partition of a table's snapshot (list partitions)
+  Partition              one partition of a table's snapshot (list partitions,
+                         enriched from the driver's newest stored version)
   PartitionPrice         a partition's storage classes and cost (get partition-price)
-  PartitionVersion       a partition at one etag in the driver (list partition-versions,
-                         get partition-version for its results)
-  PartitionStats         a catalog's, schema's or table's partition totals (summarize partition-versions)
+  PartitionStats         a catalog's, schema's or table's partition totals (summarize partitions)
   Blob                   one file's storage facts (list columns)
   Column                 one file column and its byte mass (list columns)
-  Suggestion             one storage suggestion (lint / list partition-suggestions)
+  Suggestion             one storage suggestion (lint)
   pqbench.skill          name + description (pqbench skill with no args)
 
 Features: delta / iceberg to load those logs; aws / delta-s3 / iceberg-s3
@@ -177,9 +177,6 @@ with no setting for a rule skips it before a page is read.
 `blobs/{service}/{locator}` name) instead of the local path, so a downloaded
 copy keeps its original identity. No storage is read.
 
-Three rules read no file: `pqbench list partition-suggestions` decides
-`tombstones`, `small-files`, and `delete-files` from `list partitions` totals.
-
 The stream is NDJSON; `pqbench format` renders it as one table.";
 
 pub const LINT_AFTER: &str = "\
@@ -188,7 +185,6 @@ Examples:
   pqbench lint data.parquet | pqbench format
   pqbench lint data.parquet --target delta
   pqbench lint copy.parquet --blob blobs/s3/bucket%2Fdata.parquet
-  cat table.ndjson | pqbench list partitions | pqbench list partition-suggestions
 
 See also:
   pqbench bytemass --help       per-column bytes from the footer
@@ -208,6 +204,8 @@ Read one resource of the walk, by type:
              properties), from a Schema ref
   table      one table's record (format, snapshot_version, declared_columns,
              partition_columns, properties), from a Table ref
+  partition  one store partition's newest stored results: its price, its
+             suggestions, its column masses, then its listing
   partition-price
              one partition's price, its singleton child: the storage classes
              of its oldest, sample and newest files, and its bytes and removed
@@ -246,6 +244,7 @@ Examples:
   pqbench list schemas | pqbench get schema
   pqbench list tables | pqbench get table
   cat table.ndjson | pqbench list partitions | pqbench get partition-price
+  pqbench get partition catalogs/main/schemas/sales/tables/orders/partitions/day%3D1 --store DIR
 
 See also:
   pqbench list --help      the walk's collections
@@ -266,13 +265,12 @@ List a collection of the walk, by name:
   files       a table's active files (Table refs on standard input), one
               TableFile line each
   partitions  a table's partitions (Table records from `get table` on standard
-              input), one Partition line each: file count, bytes, records,
-              removed bytes, etag, and the oldest, newest and sample file
+              input), or the driver's store under an optional PARENT when
+              --store or PQB_DRIVER_STORE names it, one Partition line each:
+              file count, bytes, records, removed bytes, etag, and the oldest,
+              newest and sample file
   columns     a file's columns and their byte masses (TableFile refs on
               standard input), one Column line each
-  partition-suggestions
-              the storage suggestions a partition's metadata alone supports
-              (Partition records on standard input), one Suggestion line each
 
 Unity REST serves /catalogs, /schemas, and /tables. Under
 PQB_TABLE_FORMAT=iceberg the schema and table levels speak Iceberg REST
@@ -303,11 +301,13 @@ counted in the partition they narrow, and only when the partition holds one.
 A partition's name follows the table's partition column order, so the input is
 `get table` output, which names the columns; a `list tables` ref is refused.
 
-`list partition-versions [PARENT]` reads no catalog and no storage: it prints
-pqbench-driver's rows, one PartitionVersion per line in name order, all of
-them or those under a catalog, schema, table or partition name. `get
-partition-version NAME` reads one version's stored results. Both read the
-result directories of the store `PQB_DRIVER_STORE` names, which
+`list partitions [PARENT]` reads a catalog when it reads Table records on
+standard input. With `--store DIR` (or `PQB_DRIVER_STORE`) it reads the store
+directly and prints one Partition per line for each partition's newest finished
+version, enriched with its processed time and price bounds. PARENT scopes it
+to a catalog, schema, table or partition name. `pqbench get partition NAME`
+reads that partition's newest stored results, and `pqbench prune`
+deletes the versions beyond the retained count. All read the store
 `pqbench-driver run --store DIR` fills with its two standalone scripts.
 
 Every level reads its parent's refs on standard input and writes one resource
@@ -331,8 +331,10 @@ Examples:
   cat docker/e2e-lakehouse/table.ndjson | pqbench list files | pqbench list columns
   cat docker/e2e-lakehouse/table.ndjson | pqbench list files --last 1d | pqbench list columns
   pqbench lint data.parquet | pqbench format
-  cat table.ndjson | pqbench list partitions | pqbench list partition-suggestions
-  pqbench list partition-versions | pqbench summarize partition-versions
+  pqbench list partitions --store DIR catalogs/main/schemas/sales
+  pqbench list partitions --store DIR | pqbench summarize partitions
+  pqbench get partition catalogs/main/schemas/sales/tables/orders/partitions/day%3D1 --store DIR
+  pqbench prune --store DIR --dry-run
 
 See also:
   pqbench get --help          read one resource
@@ -403,22 +405,44 @@ See also:
   pqbench table-file --help        name a path as a table-file record
   pqbench lint --help              name the remote blob with --blob";
 
-pub const SUMMARIZE_ABOUT: &str = "Fold partition versions into partition stats";
+pub const SUMMARIZE_ABOUT: &str = "Fold partitions into partition stats";
 
 pub const SUMMARIZE_LONG_ABOUT: &str = "\
-`summarize partition-versions` reads PartitionVersion records (`list
-partition-versions`) and writes one PartitionStats per catalog, schema and
+`summarize partitions` reads Partition records (`list partitions`, live or
+from the driver's store) and writes one PartitionStats per catalog, schema and
 table, in name order, once the input ends: partitions, files, bytes, removed
 bytes, the summed cost bounds of the priced partitions, the newest file time,
 and the partitions whose `process-partition.sh` finished at their etag. It
-holds one total per catalog, schema and table, never the versions.";
+holds one total per catalog, schema and table, never the partitions.";
 
 pub const SUMMARIZE_AFTER: &str = "\
 Examples:
-  pqbench list partition-versions | pqbench summarize partition-versions
+  cat table.ndjson | pqbench list partitions | pqbench summarize partitions
+  pqbench list partitions --store DIR | pqbench summarize partitions
 
 See also:
   pqbench list --help             the collections the walk lists
+  docs/reference/cli.md";
+
+pub const PRUNE_ABOUT: &str = "Delete the store's superseded partition versions";
+
+pub const PRUNE_LONG_ABOUT: &str = "\
+`pqbench prune` reads the driver's store (`--store DIR` or PQB_DRIVER_STORE)
+and deletes each partition's versions beyond `retained-version-count`, the
+run-control key (default 5). It also deletes orphaned `.stage.*` directories
+and `.failed` directories that a newer finished version superseded, then
+removes the empty catalog, schema, table and partition directories. A
+`.failed` directory newer than every finished version is kept for inspection.
+With `--dry-run` it prints the paths it would delete and changes nothing.";
+
+pub const PRUNE_AFTER: &str = "\
+Examples:
+  pqbench prune --store /var/lib/pqbench --dry-run
+  pqbench prune --store /var/lib/pqbench
+
+See also:
+  pqbench list --help             list the store's partitions
+  docs/reference/configuration.md  retained-version-count
   docs/reference/cli.md";
 
 pub const FORMAT_ABOUT: &str = "Render a stream as tables, or one file's bytemass stream as HTML";

@@ -79,7 +79,7 @@ Read it left to right:
   `Blob` and `Column` NDJSON instead; `pqb fmt` renders the columns as a table
   and `pqb format --html` draws one file's stream as a treemap. For a whole
   warehouse, `pqbench-driver` writes one result per partition and
-  `summarize partition-versions` rolls them up across catalogs, schemas, and
+  `summarize partitions` rolls them up across catalogs, schemas, and
   tables.
 
 A ref the catalog will not vend a lease for — a view, a system table, a table on
@@ -252,15 +252,6 @@ leaves only. `codec` and `stats-truncated` read page headers, page bytes, and
 footer facts, so they measure any leaf, nested `list<struct>` columns
 included.
 
-Three more decide from `list partitions` totals (`pqb list partition-suggestions`),
-so they read no file and hold for partitions a host never copies:
-
-| Rule | What it finds | Remedy |
-| --- | --- | --- |
-| `tombstones` | removed files no active file holds: Delta's tombstones, Iceberg's deleted entries and superseded snapshots | `VACUUM` (Delta), expire snapshots (Iceberg) |
-| `small-files` | many small files in one partition | `OPTIMIZE` (Delta), `rewrite_data_files` (Iceberg), a coalesce before write |
-| `delete-files` | merge-on-read delete files a scan still applies | `rewrite_data_files` and `rewrite_position_delete_files` (Iceberg) |
-
 A suggestion's `remedy` is the setting the selected target takes —
 parquet-mr keys, pyarrow and parquet-rs write options, a Delta table property —
 and `savings_bytes` is the measured difference against the source's own bytes.
@@ -325,23 +316,27 @@ The page lands at `/tmp/report.html`. Open it in a browser.
 bounds concurrency (`--jobs`) and preserves failures; there is no socket, no
 state machine, and no retry, and the runner is one thread. A partition is done when its
 `_etag` matches the walk and it has `_last_processed_time`, so rerunning is an
-instant no-op, and a changed etag is reprocessed in place:
+instant no-op. A changed etag is a new version directory; the run is
+append-only, and `pqbench prune` deletes the versions beyond the retained
+count:
 
 ```console no-run
 $ pqbench-driver run --store /var/lib/pqbench --walk-period-seconds 86400
 $ export PQB_DRIVER_STORE=/var/lib/pqbench
-$ pqbench list partition-versions catalogs/main/schemas/sales
-$ pqbench get partition-version catalogs/main/schemas/sales/tables/orders/partitions/day%3D1
-$ pqbench list partition-versions | pqbench summarize partition-versions
-$ pqbench-driver list suggestions catalogs/main/schemas/sales
+$ pqbench list partitions catalogs/main/schemas/sales
+$ pqbench get partition catalogs/main/schemas/sales/tables/orders/partitions/day%3D1
+$ pqbench list partitions | pqbench summarize partitions
+$ pqbench prune --store /var/lib/pqbench --dry-run
 ```
 
 A failed partition keeps its input in `DIR.failed/` and prints the exact
 command that fixes it, for example
 `bash -x /var/lib/pqbench/process-partition.sh DIR DIR.failed/partition.ndjson DIR.failed/sample.ndjson ETAG`.
 Running that by hand populates `DIR` and removes `DIR.failed/`, so the next
-driver run treats it as a no-op. One operator setting — `step-timeout` —
-changes rarely enough to live only in `~/.pqbenchrc`; see
+driver run treats it as a no-op. The store keeps each partition under
+`{catalog}/{schema}/{table}/{partition}/{etag}/`. Two operator settings —
+`step-timeout` and `retained-version-count` — change rarely enough to live only
+in `~/.pqbenchrc`; see
 [Configuration](https://pqbench.github.io/pqbench/reference/configuration/#driver-settings).
 Each script's commands resolve their own leases and pace their own catalog
 requests; local tables need neither.

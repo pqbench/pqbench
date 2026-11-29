@@ -119,13 +119,6 @@ pub fn blob_suggestion(blob: &str, suggestion: &str) -> String {
     format!("{blob}/suggestions/{}", encode(suggestion))
 }
 
-/// `{partition}/suggestions/{rule}`: a suggestion a partition's metadata alone
-/// supports, about the partition rather than one column.
-#[must_use]
-pub fn partition_suggestion(partition: &str, rule: &str) -> String {
-    format!("{partition}/suggestions/{}", encode(rule))
-}
-
 /// The metastore id in a `metastores/{metastore}` name.
 #[must_use]
 pub fn parse_metastore(value: &str) -> Option<String> {

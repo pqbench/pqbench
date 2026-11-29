@@ -16,13 +16,12 @@ schema.
 | `Schema` | `catalogs/{catalog}/schemas/{schema}` | [`list schemas`](cli.md#pqbench-list-schemas), [`get schema`](cli.md#pqbench-get-schema) | `get schema`, `list tables` |
 | `Table` | `catalogs/{catalog}/schemas/{schema}/tables/{table}` | [`list tables`](cli.md#pqbench-list-tables), [`get table`](cli.md#pqbench-get-table) | `get table`, `list files`, `list partitions` |
 | `TableFile` | `…/tables/{table}/files/{file}` | [`list files`](cli.md#pqbench-list-files), [`sample files`](cli.md#pqbench-sample-files), [`table-file`](cli.md#pqbench-table-file) | `sample files`, `bytemass`, `download` |
-| `Partition` | `…/tables/{table}/partitions/{partition}` | [`list partitions`](cli.md#pqbench-list-partitions) | `get partition-price`, `list partition-suggestions` |
+| `Partition` | `…/tables/{table}/partitions/{partition}` | [`list partitions`](cli.md#pqbench-list-partitions) (live or from the driver's store) | `get partition`, `get partition-price`, `summarize partitions` |
 | `PartitionPrice` | `…/partitions/{partition}/price` | [`get partition-price`](cli.md#pqbench-get-partition-price) | humans / scripts |
-| `PartitionVersion` | `…/partitions/{partition}/versions/{etag}` | [`list partition-versions`](cli.md#pqbench-list-partition-versions) (`pqbench-driver`) | `summarize partition-versions` |
-| `PartitionStats` | `{catalog, schema or table}/partitionStats` | [`summarize partition-versions`](cli.md#pqbench-summarize-partition-versions) (`pqbench-driver`) | humans / scripts |
+| `PartitionStats` | `{catalog, schema or table}/partitionStats` | [`summarize partitions`](cli.md#pqbench-summarize-partitions) | humans / scripts |
 | `Blob` | `blobs/{service}/{locator}` | [`bytemass`](cli.md#pqbench-bytemass) | humans / scripts |
 | `Column` | `blobs/{service}/{locator}/columns/{column}` | [`bytemass`](cli.md#pqbench-bytemass) | `format`, `format --html`, humans / scripts |
-| `Suggestion` | `blobs/{service}/{locator}/columns/{column}/suggestions/{rule}`, or `{blob}/suggestions/{rule}` for a file-wide knob | [`lint`](cli.md#pqbench-lint), [`list partition-suggestions`](cli.md#pqbench-list-partition-suggestions) | humans / scripts |
+| `Suggestion` | `blobs/{service}/{locator}/columns/{column}/suggestions/{rule}`, or `{blob}/suggestions/{rule}` for a file-wide knob | [`lint`](cli.md#pqbench-lint) | humans / scripts |
 
 The `Bytemass` value is nested in `Column.mass`; it
 has no resource name of its own. Besides the column chunk's own bytes, it

@@ -362,12 +362,6 @@ async fn partitions(metadata: &Path, table: &str) -> Vec<v1::Partition> {
         .unwrap()
 }
 
-fn suggestion(partition: &v1::Partition, rule: &str) -> Option<v1::Suggestion> {
-    pqbench::lint::partition_suggestions(partition)
-        .into_iter()
-        .find(|item| item.rule == rule)
-}
-
 #[tokio::test]
 async fn detect_names_iceberg_from_hint_metadata_json_and_table_root() {
     let f = Fixture::new();
@@ -766,7 +760,7 @@ async fn a_partition_evolved_table_lists_every_specs_values() {
 }
 
 #[tokio::test]
-async fn delete_files_are_counted_remedied_and_change_the_etag() {
+async fn delete_files_are_counted_and_change_the_etag() {
     let mut t = TestTable::new();
     t.format_version = 3;
     let fields = [("region", json!(["null", "string"]))];
@@ -815,8 +809,6 @@ async fn delete_files_are_counted_remedied_and_change_the_etag() {
     let records = partitions(&write("all.metadata.json", &all), "events").await;
     assert_eq!(records[0].delete_file_count, Some(3));
     assert_eq!(records[0].delete_size_bytes, Some(2_100_000));
-    let rule = suggestion(&records[0], pqbench::lint::DELETE_FILES_RULE).unwrap();
-    assert!(rule.message.contains("3 delete files") && rule.message.contains("2.0 MiB"));
 
     let rewritten = partitions(&write("fewer.metadata.json", &fewer), "events").await;
     assert_eq!(rewritten[0].delete_file_count, Some(2));
@@ -867,8 +859,6 @@ async fn superseded_and_deleted_entries_are_removed_files() {
     assert_eq!(records[0].record_count, Some(15));
     assert_eq!(records[0].removed_file_count, Some(1));
     assert_eq!(records[0].removed_size_bytes, Some(2 * 1024 * 1024));
-    let rule = suggestion(&records[0], pqbench::lint::TOMBSTONES_RULE).unwrap();
-    assert_eq!(rule.savings_bytes, Some(2 * 1024 * 1024));
 }
 
 #[tokio::test]
@@ -895,7 +885,6 @@ async fn a_single_snapshot_table_reports_no_removed_files() {
     assert_eq!(records[0].removed_file_count, Some(0));
     assert_eq!(records[0].removed_size_bytes, Some(0));
     assert_eq!(records[0].delete_file_count, None);
-    assert!(suggestion(&records[0], pqbench::lint::TOMBSTONES_RULE).is_none());
 }
 
 #[tokio::test]

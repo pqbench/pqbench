@@ -20,12 +20,6 @@ pub struct Suggestion {
     /// The table whose file was measured, when measured through a table file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table: Option<String>,
-    /// The partition a partition-level rule measured,
-    /// `…/tables/{table}/partitions/{partition}`; absent on a column rule. The
-    /// record's name is `{partition}/suggestions/{rule}` and its `column` is
-    /// empty.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub partition: Option<String>,
     /// The probability the table file was kept with, when a sample stage chose
     /// it. Absent means unsampled, weight one.
     #[serde(default, skip_serializing_if = "Option::is_none")]

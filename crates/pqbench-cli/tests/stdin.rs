@@ -33,6 +33,7 @@ fn socket_stdin(args: &[&str]) -> Output {
     let (child_end, peer) = UnixStream::pair().unwrap();
     let child = pqbench()
         .args(args)
+        .env_remove("PQB_DRIVER_STORE")
         .stdin(Stdio::from(OwnedFd::from(child_end)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -51,10 +52,9 @@ fn a_command_does_not_read_a_socket_standard_input() {
         &["bytemass"][..],
         &["format"][..],
         &["format", "--html"][..],
-        &["list", "partition-suggestions"][..],
         &["get", "partition-price"][..],
         &["sample", "files", "--rate", "1"][..],
-        &["summarize", "partition-versions"][..],
+        &["summarize", "partitions"][..],
     ] {
         let output = socket_stdin(args);
         assert!(
@@ -74,8 +74,8 @@ fn a_command_does_not_read_a_socket_standard_input() {
 #[test]
 fn a_non_stream_failure_names_the_record_the_command_reads() {
     for (args, resource) in [
-        (&["list", "partition-suggestions"][..], "partition"),
         (&["get", "partition-price"][..], "partition"),
+        (&["summarize", "partitions"][..], "partition"),
     ] {
         let output = socket_stdin(args);
         let stderr = String::from_utf8_lossy(&output.stderr);

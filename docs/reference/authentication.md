@@ -248,9 +248,9 @@ and runs them: `walk.sh` lists every partition into `partitions.ndjson.zst`,
 and `process-partition.sh` prices and measures one partition. The runner is
 stateless and single-threaded: it has no socket, map, state machine, retry, or
 checkpoint.
-The result directories are the state, and `PQB_DRIVER_STORE` points
-`pqbench list partition-versions`, `get partition-version`, and
-`summarize partition-versions` at them.
+The version directories are the state, and `PQB_DRIVER_STORE` points
+`pqbench list partitions`, `get partition`, and `summarize partitions` at
+them.
 
 - **The walk** runs `list catalogs | list schemas | list tables | get table |
   list partitions` into the compressed listing. With `--walk-tables FILE` it
@@ -259,14 +259,11 @@ The result directories are the state, and `PQB_DRIVER_STORE` points
   `{DIR}/_last_walk_time` is fresh; without it every run walks.
 - **Each partition** runs `process-partition.sh DIR PARTITION_JSON
   SAMPLE_JSON ETAG` in its own process group: it prices the partition
-  (`get partition-price`), lists its metadata suggestions
-  (`list partition-suggestions`), then downloads the sample file and runs
-  `bytemass` and `lint` on that copy.
-  The three partition rules that need no file — `tombstones`, `small-files`,
-  and `delete-files` — are added to the same `suggestions.ndjson`. A version
-  with no live file, or whose files need a restore, stops after its price.
-  With `--low-network` no file is copied: `bytemass` reads the sample file's
-  footer in place, and there is no column lint.
+  (`get partition-price`), then downloads the sample file and runs `bytemass`
+  and `lint` on that copy, so every `Suggestion` it stores comes from `lint`.
+  A version with no live file, or whose files need a restore, stops after its
+  price. With `--low-network` no file is copied: `bytemass` reads the sample
+  file's footer in place, and there is no column lint.
 - **Idempotency.** Before spawning anything, the runner checks the partition's
   directory: if `_etag` equals the walk's etag and `_last_processed_time`
   exists, it is an instant no-op. The script checks the same two files, so
@@ -274,63 +271,52 @@ The result directories are the state, and `PQB_DRIVER_STORE` points
 - **Concurrency** is `--jobs N` (default: one per CPU). Each step is bounded
   by `step-timeout`; a step that outlives it kills the script's whole process
   group, so no child outlives its step.
-- **Pruning.** After processing, the results of partitions the walk no longer
-  lists, and of etags it replaced, are removed. Only a complete walk prunes:
-  a failed walk leaves every result alone.
+- **Append-only.** After processing, a changed etag keeps its older version
+  directory: the driver never deletes a result and never prunes a table the
+  walk omits. `pqbench prune` is the one command that deletes versions.
 
 A partition's results land in
-`DIR/results/{partition}/{etag}/`: `list-partitions.ndjson`, `price.ndjson`,
-`suggestions.ndjson`, `bytemass.ndjson`, `_etag`, and
+`DIR/{catalog}/{schema}/{table}/{partition}/{etag}/`: `list-partitions.ndjson`,
+`price.ndjson`, `suggestions.ndjson`, `bytemass.ndjson`, `_etag`, and
 `_last_processed_time`. A failed partition keeps its input in
-`DIR.failed/partition.ndjson` (and `DIR.failed/sample.ndjson` when there is a
-sample), and the driver prints the exact command that fixes it:
+`DIR/{etag}.failed/partition.ndjson` (and `DIR/{etag}.failed/sample.ndjson`
+when there is a sample), and the driver prints the exact command that fixes it:
 
 ```console no-run
 $ bash -x DIR/process-partition.sh \
-    DIR/results/…/partitions/day%3D1/ETAG \
-    DIR/results/…/partitions/day%3D1/ETAG.failed/partition.ndjson \
-    DIR/results/…/partitions/day%3D1/ETAG.failed/sample.ndjson ETAG
+    DIR/main/sales/orders/day%3D1/ETAG \
+    DIR/main/sales/orders/day%3D1/ETAG.failed/partition.ndjson \
+    DIR/main/sales/orders/day%3D1/ETAG.failed/sample.ndjson ETAG
 ```
 
-Running that script by hand populates `DIR` and removes `DIR.failed/`, so the
-next `pqbench-driver run` treats the partition as a no-op. Both scripts read
+Running that script by hand populates the version directory and removes its
+`.failed` directory, so the next `pqbench-driver run` treats the partition as
+a no-op. Both scripts read
 `PQB_BIN` (default `pqbench` on `PATH`) and can be run on their own.
 
-`pqbench list partition-versions [PARENT]` prints the store's
-`PartitionVersion` records, named
-`…/partitions/{partition}/versions/{etag}`: all of them, or those under a
-catalog, schema, table or partition name. A version's `last_processed_time` is
-absent until its script finished. `pqbench summarize partition-versions` totals
-them per catalog, schema and table as `PartitionStats` records, including
-`processed_partition_count`.
+`pqbench list partitions [PARENT] --store DIR` prints one `Partition` per
+partition, from its newest finished version: all of them, or those under a
+catalog, schema, table or partition name. Each record is enriched with its
+`last_processed_time` and, when the version was priced, its
+`lowest_cost_per_month` and `highest_cost_per_month`. Without `--store` it
+reads Table records on standard input, as a live walk.
+`pqbench summarize partitions` totals the records per catalog, schema and table
+as `PartitionStats`, including `processed_partition_count`.
 
-`pqbench get partition-version NAME` reads one version's stored results: its
-`PartitionPrice`, its lint `Suggestion`s, its column masses from `bytemass`,
-then its listing, one record per line. NAME is a version
-(`…/partitions/{partition}/versions/{etag}`), or a partition for its newest
-processed version.
+`pqbench get partition NAME --store DIR` reads the partition's newest stored
+results: its `PartitionPrice`, its lint `Suggestion`s, its column masses from
+`bytemass`, then its listing, one record per line.
 
-`pqbench-driver list suggestions [PARENT]` prints the `Suggestion` records the
-processed partitions measured, one per line, largest saving first. Each record
-is a column suggestion measured against its control, or one of the three
-partition rules that need no file: `tombstones` (removed files no active file
-holds — Delta's tombstones, and Iceberg's deleted entries and superseded
-snapshots — with the log's own byte count as the saving), `small-files` (many
-small files, with the compaction remedy each engine spells), and
-`delete-files` (Iceberg merge-on-read delete files a scan still applies). A
-partition rule's `name` is `{partition}/suggestions/{rule}`, its `partition`
-names the partition, and its `column` is empty.
-
-One setting of the driver's own — `step-timeout` — lives only in the same
-run-control file; see
+Two settings of the driver's own — `step-timeout` and
+`retained-version-count` — live only in the same run-control file; see
 [Configuration](configuration.md#driver-settings).
 
 ```console no-run
 $ pqbench-driver run --store /var/lib/pqbench --walk-period-seconds 86400
 $ export PQB_DRIVER_STORE=/var/lib/pqbench
-$ pqbench list partition-versions catalogs/main/schemas/sales
-$ pqbench get partition-version catalogs/main/schemas/sales/tables/orders/partitions/day%3D1
-$ pqbench-driver list suggestions catalogs/main/schemas/sales
+$ pqbench list partitions catalogs/main/schemas/sales
+$ pqbench get partition catalogs/main/schemas/sales/tables/orders/partitions/day%3D1
+$ pqbench prune --store /var/lib/pqbench --dry-run
 $ bash /var/lib/pqbench/walk.sh
 ```
 

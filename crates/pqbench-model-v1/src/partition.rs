@@ -5,6 +5,9 @@ use super::{Resource, TableFile};
 
 /// One partition of a table's snapshot: the active files that share its
 /// partition values, folded into totals. An unpartitioned table has one.
+///
+/// A live record carries the snapshot's totals; the driver's store enriches
+/// the same record with its processed time and its stored price's cost bounds.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, Resource)]
 #[serde(default)]
 pub struct Partition {
@@ -59,4 +62,19 @@ pub struct Partition {
     /// Sum of the delete files' sizes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete_size_bytes: Option<u64>,
+    /// When `process-partition.sh` last finished at this etag, milliseconds
+    /// since the Unix epoch. Absent until the driver's store has processed
+    /// the partition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_processed_time: Option<u64>,
+    /// The cheapest monthly storage cost across the candidate classes and
+    /// tiers of the partition's stored price. Absent until priced, and for
+    /// files with no storage class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lowest_cost_per_month: Option<f64>,
+    /// The dearest monthly storage cost across the candidate classes and
+    /// tiers of the partition's stored price. Absent until priced, and for
+    /// files with no storage class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highest_cost_per_month: Option<f64>,
 }

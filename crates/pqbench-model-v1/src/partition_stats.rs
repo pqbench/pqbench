@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize};
 
-/// The totals of the partition versions under one catalog, schema or table,
-/// its singleton child (AIP-156): `summarize partition-versions` folds them.
+/// The totals of the partitions under one catalog, schema or table, its
+/// singleton child (AIP-156): `summarize partitions` folds them.
 ///
-/// A partition has at most one version, so each counts one partition once.
+/// A partition counts once, whether the fold read a live listing or the
+/// driver's newest stored version.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PartitionStats {
@@ -11,7 +12,7 @@ pub struct PartitionStats {
     /// `catalogs/{catalog}/schemas/{schema}/partitionStats`, or
     /// `catalogs/{catalog}/schemas/{schema}/tables/{table}/partitionStats`.
     pub name: String,
-    /// The versions, one per partition.
+    /// The partitions.
     pub partition_count: u64,
     /// Those whose `process-partition.sh` finished at their etag.
     pub processed_partition_count: u64,

@@ -1,11 +1,11 @@
-//! `lint` one local Parquet file, and `list partition-suggestions`.
+//! lint one local Parquet file.
 
 use std::path::PathBuf;
 
 use clap::{Args, ValueEnum};
 use pqbench::lint::Target;
 
-use crate::filter::{drive, parents};
+use crate::filter::drive;
 use crate::CliError;
 
 /// The engine `lint` emits settings for.
@@ -63,19 +63,4 @@ pub(crate) fn run(args: &LintArgs) -> Result<(), CliError> {
     )
     .map_err(|cause| crate::error::context(&reference, cause))?;
     drive(rows.into_iter().map(Ok))
-}
-
-/// Emit each partition's metadata suggestions (`tombstones`, `small-files`,
-/// `delete-files`).
-pub(crate) fn partition_suggestions() -> Result<(), CliError> {
-    let inputs = parents::<pqbench::v1::Partition>("list partition-suggestions")?;
-    drive(inputs.flat_map(|partition| {
-        match partition {
-            Ok(partition) => pqbench::lint::partition_suggestions(&partition)
-                .into_iter()
-                .map(Ok)
-                .collect::<Vec<_>>(),
-            Err(error) => vec![Err(error)],
-        }
-    }))
 }

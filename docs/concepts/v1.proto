@@ -312,6 +312,21 @@ message Partition {
 
   // Sum of the delete files' sizes.
   optional int64 delete_size_bytes = 15;
+
+  // When `process-partition.sh` last finished at this etag, milliseconds since
+  // the Unix epoch. Absent until the driver's store has processed the
+  // partition.
+  optional int64 last_processed_time = 16;
+
+  // The cheapest monthly storage cost across the candidate classes and tiers
+  // of the partition's stored price. Absent until priced, and for files with
+  // no storage class.
+  optional double lowest_cost_per_month = 17;
+
+  // The dearest monthly storage cost across the candidate classes and tiers
+  // of the partition's stored price. Absent until priced, and for files with
+  // no storage class.
+  optional double highest_cost_per_month = 18;
 }
 
 // A partition's storage price at one etag, the partition's singleton child
@@ -343,56 +358,17 @@ message PartitionPrice {
   optional bool restore_required = 6;
 }
 
-// A partition at one etag, as `pqbench-driver`'s store holds it: its totals
-// from the walk's listing, its price, and when its `process-partition.sh` last
-// finished at that etag. The store is the state, so there is no pipeline state
-// here. A walk makes a version for each etag it finds; the previous one is
-// pruned with its results.
-message PartitionVersion {
-  // Format: catalogs/{catalog}/schemas/{schema}/tables/{table}/partitions/{partition}/versions/{version}
-  // The version id is the partition's etag.
-  string name = 1;
-
-  // When the walk's listing for this version was written.
-  optional int64 list_time = 15;
-
-  // When its `process-partition.sh` last finished at this etag; absent until it
-  // has. This and the directory's `_etag` are what makes a run a no-op.
-  optional int64 last_processed_time = 20;
-
-  reserved 2, 3, 4, 5, 6, 7, 8, 16; // were state, times, failures, retry
-
-  // The version's files and bytes, from its listing.
-  int64 file_count = 9;
-
-  int64 size_bytes = 10;
-
-  // The bytes removed from the log but not vacuumed, when the log reports
-  // them.
-  optional int64 removed_size_bytes = 11;
-
-  // When the version's newest file was written; absent when the log records
-  // no per-file time.
-  optional int64 last_modification_time = 12;
-
-  // The version's monthly storage cost from its price: the cheapest and the
-  // dearest class or access tier it may be in. Absent until priced, and for
-  // files with no storage class.
-  optional double lowest_cost_per_month = 13;
-
-  optional double highest_cost_per_month = 14;
-}
-
-// The totals of the partition versions under one catalog, schema or table,
-// its singleton child (AIP-156), from `summarize partition-versions`. A
-// partition has at most one version.
+// The totals of the partitions under one catalog, schema or table, its
+// singleton child (AIP-156), from `summarize partitions`. A partition counts
+// once, whether the fold read a live listing or the driver's newest stored
+// version.
 message PartitionStats {
   // Format: catalogs/{catalog}/partitionStats
   // Format: catalogs/{catalog}/schemas/{schema}/partitionStats
   // Format: catalogs/{catalog}/schemas/{schema}/tables/{table}/partitionStats
   string name = 1;
 
-  // The versions, one per partition.
+  // The partitions.
   int64 partition_count = 2;
 
   // Those whose `process-partition.sh` finished at their etag.
@@ -544,36 +520,32 @@ message CompressionReport {
   double decompress_megabytes_per_second = 6;
 }
 
-// A storage suggestion for a column, a file, or a whole partition. `lint`
-// measures each candidate against a control written by the same writer at the
-// same codec and level. A file-wide knob (say the page size of every column)
-// yields one suggestion for the file: its `name` is `{blob}/suggestions/{rule}`
-// and its `column` is empty. The partition rules (`tombstones`, `small-files`,
-// `delete-files`) decide from a partition's metadata alone: their `name` is
-// `{partition}/suggestions/{rule}`, their `column` is empty, and `partition`
-// names the partition. The fields below are the wire contract.
+// A storage suggestion for a column or for a file, as `lint` measures it.
+// `lint` measures each candidate against a control written by the same writer
+// at the same codec and level. A file-wide knob (say the page size of every
+// column) yields one suggestion for the file: its `name` is
+// `{blob}/suggestions/{rule}` and its `column` is empty. The fields below are
+// the wire contract.
 message Suggestion {
   // Format:
   // blobs/{service}/{locator}/columns/{column}/suggestions/{rule}
   // Format (a file-wide knob):
   // blobs/{service}/{locator}/suggestions/{rule}
-  // Format (a partition rule):
-  // catalogs/{catalog}/schemas/{schema}/tables/{table}/partitions/{partition}/suggestions/{rule}
   string name = 1;
 
   // The stable rule id.
   string rule = 2;
 
-  // The column's dotted leaf path; empty on a file-wide knob or partition
-  // rule.
+  // The column's dotted leaf path; empty on a file-wide knob.
   string column = 3;
 
   // The table whose file was measured, when measured through a table file.
   string table = 4;
 
-  // The partition a partition-level rule measured
-  // (`…/tables/{table}/partitions/{partition}`); absent on a column rule.
-  optional string partition = 15;
+  // Was the partition a partition-level rule measured. `lint` reads Parquet
+  // files, so a partition-level rule no longer exists.
+  reserved 15; // was `partition`
+  reserved "partition";
 
   // The probability the table file naming this column was kept with, when a
   // `sample files` stage chose it. Absent means unsampled, weight one.
@@ -593,8 +565,7 @@ message Suggestion {
   string remedy = 8;
 
   // Estimated bytes saved, conservative across compression levels. Present
-  // when the control measured a win, and on `tombstones`, whose removed bytes
-  // are the log's own sum.
+  // when the control measured a win.
   optional int64 savings_bytes = 9;
 
   // Rows the lint pass decoded, not the rows it asked for: the sample is one

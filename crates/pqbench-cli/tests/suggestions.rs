@@ -386,50 +386,22 @@ fn a_remote_blob_name_is_carried_by_a_local_copy() {
     let _ = std::fs::remove_dir_all(directory);
 }
 
-#[test]
-fn partition_metadata_emits_partition_suggestions() {
-    let partition = serde_json::json!({
-        "name": "catalogs/demo/schemas/sales/tables/orders/partitions/day%3D1",
-        "file_count": 32,
-        "size_bytes": 32 * 1024 * 1024,
-        "removed_file_count": 4,
-        "removed_size_bytes": 16 * 1024 * 1024,
-        "etag": "e1",
-    })
-    .to_string();
-    let records = run(&["list", "partition-suggestions"], &partition);
-    assert!(
-        records.iter().any(|record| record["rule"] == "tombstones"),
-        "{records:?}"
-    );
-    assert!(
-        records.iter().any(|record| record["rule"] == "small-files"),
-        "{records:?}"
-    );
-}
-
-/// A reader that goes away stops the stream instead of failing it: the whole
-/// output of a local filter goes through one sink, so this covers the `lint`
-/// sink too. Enough partitions are fed in that the closed pipe is met while
-/// writing, not after the last record.
+/// A reader that goes away stops the stream instead of failing it: every
+/// local filter writes through one sink, so this covers `lint`'s sink too.
+/// Enough table files are fed in that the closed pipe is met while writing,
+/// not after the last record.
 #[test]
 fn a_closed_reader_stops_the_stream_without_an_error() {
     let mut input = String::new();
     for at in 0..300 {
-        let partition = serde_json::json!({
-            "name": format!(
-                "catalogs/demo/schemas/sales/tables/orders/partitions/day%3D{at}"
-            ),
-            "file_count": 32,
-            "size_bytes": 32 * 1024 * 1024,
-            "removed_file_count": 4,
-            "removed_size_bytes": 16 * 1024 * 1024,
-            "etag": "e1",
+        let file = serde_json::json!({
+            "name": format!("catalogs/demo/schemas/sales/tables/orders/files/{at}"),
+            "size_bytes": 1024 * 1024,
         });
-        input.push_str(&format!("{partition}\n"));
+        input.push_str(&format!("{file}\n"));
     }
     let mut child = Command::new(env!("CARGO_BIN_EXE_pqbench"))
-        .args(["list", "partition-suggestions"])
+        .args(["sample", "files", "--rate", "1"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
