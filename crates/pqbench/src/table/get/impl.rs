@@ -245,7 +245,6 @@ async fn iceberg_record(
         snapshot_version,
         partition_columns,
         Vec::new(),
-        Vec::new(),
     );
     info.name = name;
     info.columns = columns;

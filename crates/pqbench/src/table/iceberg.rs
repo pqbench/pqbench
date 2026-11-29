@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, Utc};
-use futures_util::stream::{self, BoxStream, Stream};
+use futures_util::stream::{self, BoxStream};
 use futures_util::{StreamExt, TryStreamExt};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
@@ -97,8 +97,6 @@ pub(super) struct PartitionField {
 struct Snapshot {
     #[serde(rename = "snapshot-id")]
     snapshot_id: i64,
-    #[serde(rename = "parent-snapshot-id", default)]
-    parent_snapshot_id: Option<i64>,
     #[serde(rename = "manifest-list")]
     manifest_list: String,
     #[serde(rename = "timestamp-ms", default)]
@@ -131,78 +129,20 @@ pub(super) async fn load(lake: &Lake, request: &LoadRequest) -> Result<TableInfo
         .map(|snapshot| create_u64(snapshot.snapshot_id))
         .transpose()?
         .unwrap_or(0);
-    let (files, deletes) = match selected.filter(|_| request.require_files) {
+    let files = match selected.filter(|_| request.require_files) {
         Some(snapshot) => active_files(lake, &metadata, snapshot).await?,
-        None => (Vec::new(), Vec::new()),
+        None => Vec::new(),
     };
-    let mut log = if request.require_files {
-        ancestry_log(&metadata, selected, &v1::name::local_table(&request.uri))?
-    } else {
-        Vec::new()
-    };
-    if let Some(commit) = log.iter_mut().find(|c| c.version == snapshot_version) {
-        commit
-            .actions
-            .extend(files.iter().map(|file| v1::LogAction {
-                kind: Some("add".into()),
-                path: Some(file.path.clone()),
-                size_bytes: file.size_bytes,
-            }));
-        commit
-            .actions
-            .extend(deletes.into_iter().map(|path| v1::LogAction {
-                kind: Some("delete".into()),
-                path: Some(path),
-                size_bytes: None,
-            }));
-    }
     let mut info = TableInfo::new(
         v1::TableFormat::Iceberg,
         request.uri.clone(),
         snapshot_version,
         partition_columns(&metadata),
-        log,
         files,
     );
     info.columns = columns(&metadata);
     info.iceberg_properties = metadata.properties;
     Ok(info)
-}
-
-pub(super) async fn stream_commits(
-    lake: &Lake,
-    request: &LoadRequest,
-) -> Result<impl Stream<Item = Result<v1::Commit, Error>>, Error> {
-    let metadata = read_metadata(lake, &request.uri).await?;
-    let selected = select_snapshot(&metadata, request.snapshot_version)?;
-    let table = v1::name::local_table(&request.uri);
-    let commits = ancestry_newest_first(&metadata, selected)
-        .map(|snapshot| {
-            let version = create_u64(snapshot.snapshot_id)?;
-            Ok(v1::Commit {
-                name: v1::name::commit_name(&table, &version.to_string()),
-                version,
-                commit_time: snapshot.snapshot_time,
-                commit_info: None,
-                actions: Vec::new(),
-            })
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
-    Ok(stream::iter(commits.into_iter().map(Ok)))
-}
-
-pub(super) async fn stream_files(
-    lake: &Lake,
-    request: &LoadRequest,
-) -> Result<impl Stream<Item = Result<v1::TableFile, Error>>, Error> {
-    let mut request = request.clone();
-    request.require_files = true;
-    let info = load(lake, &request).await?;
-    let files = match request.commit_versions.as_ref() {
-        Some(named) if !named.contains(&info.snapshot_version) => Vec::new(),
-        _ => info.files,
-    };
-    Ok(stream::iter(files.into_iter().map(Ok)))
 }
 
 /// Stream a snapshot's files, walking older snapshots only when
@@ -440,51 +380,11 @@ fn select_snapshot(
         .ok_or_else(|| Error::Invalid(format!("Iceberg snapshot does not exist: {snapshot_id}")))
 }
 
-fn ancestry_newest_first<'a>(
-    metadata: &'a TableMetadata,
-    selected: Option<&'a Snapshot>,
-) -> impl Iterator<Item = &'a Snapshot> {
-    let mut seen = BTreeSet::new();
-    std::iter::successors(selected, move |snapshot| {
-        snapshot
-            .parent_snapshot_id
-            .filter(|parent| *parent != -1)
-            .and_then(|id| metadata.snapshots.iter().find(|s| s.snapshot_id == id))
-    })
-    .take_while(move |snapshot| seen.insert(snapshot.snapshot_id))
-}
-
-fn ancestry_log(
-    metadata: &TableMetadata,
-    selected: Option<&Snapshot>,
-    table: &str,
-) -> Result<Vec<v1::Commit>, Error> {
-    ancestry_newest_first(metadata, selected)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .map(|snapshot| {
-            let version = create_u64(snapshot.snapshot_id)?;
-            Ok(v1::Commit {
-                name: v1::name::commit_name(table, &version.to_string()),
-                version,
-                commit_time: snapshot.snapshot_time,
-                commit_info: None,
-                actions: vec![v1::LogAction {
-                    kind: Some("snapshot".into()),
-                    path: Some(snapshot.manifest_list.clone()),
-                    size_bytes: None,
-                }],
-            })
-        })
-        .collect()
-}
-
 async fn active_files(
     lake: &Lake,
     metadata: &TableMetadata,
     snapshot: &Snapshot,
-) -> Result<(Vec<v1::TableFile>, Vec<String>), Error> {
+) -> Result<Vec<v1::TableFile>, Error> {
     let root = table_root(&metadata.location)?;
     let entries: Vec<(ManifestFile, Vec<EntryRecord>)> =
         stream::iter(manifests(lake, &snapshot.manifest_list).await?)
@@ -499,7 +399,6 @@ async fn active_files(
             .try_collect()
             .await?;
     let mut files = Vec::new();
-    let mut deletes = Vec::new();
     for (manifest, entries) in entries {
         for entry in entries {
             if entry.status == STATUS_DELETED {
@@ -513,15 +412,10 @@ async fn active_files(
                     &root,
                     &entry,
                 )?);
-            } else {
-                deletes.push(
-                    data_file_parts(&root, &entry.file_path)
-                        .map_or(entry.file_path, |(_, relative)| relative),
-                );
             }
         }
     }
-    Ok((files, deletes))
+    Ok(files)
 }
 
 fn stream_manifests<I, T, F>(

@@ -415,7 +415,7 @@ async fn detect_prefers_delta_when_a_uniform_table_has_both_markers() {
 }
 
 #[tokio::test]
-async fn load_emits_active_files_and_names_delete_files_in_the_log() {
+async fn load_emits_active_files() {
     let f = Fixture::new();
     let previous = table::load(
         common::lake(),
@@ -427,7 +427,6 @@ async fn load_emits_active_files_and_names_delete_files_in_the_log() {
     assert_eq!(previous.snapshot_version, 0);
     assert_eq!(previous.files.len(), 1);
     assert_eq!(previous.files[0].size_bytes, Some(f.first_size));
-    assert_eq!(previous.log.len(), 1);
 
     let latest = table::load(
         common::lake(),
@@ -444,12 +443,6 @@ async fn load_emits_active_files_and_names_delete_files_in_the_log() {
         .collect();
     sizes.sort_unstable();
     assert_eq!(sizes, [f.first_size, f.second_size]);
-    let selected = latest.log.iter().find(|c| c.version == 1).unwrap();
-    assert!(selected.actions.iter().any(|action| {
-        action.kind.as_deref() == Some("delete")
-            && action.path.as_deref() == Some("data/deletes.parquet")
-    }));
-    assert_eq!(latest.log.len(), 2);
 }
 
 #[tokio::test]
@@ -475,42 +468,6 @@ async fn file_list_walks_the_active_files() {
     );
     assert_eq!(files[0].size_bytes, Some(f.first_size));
     assert_eq!(files[1].size_bytes, Some(f.second_size));
-}
-
-#[tokio::test]
-async fn stream_files_resolves_relative_paths_against_the_table_location() {
-    let f = Fixture::new();
-    let manifest = f.table.manifest(
-        "relative.avro",
-        &[],
-        &[Entry::data(
-            "data/first.parquet",
-            f.first_size as i64,
-            3,
-            &[],
-        )],
-    );
-    let list = f.table.list("snap-rel.avro", &[(&manifest, 0, 0, Some(0))]);
-    let mut doc: serde_json::Value =
-        serde_json::from_slice(&fs::read(&f.metadata).unwrap()).unwrap();
-    doc["snapshots"][0]["manifest-list"] = json!(file_uri(&list));
-    fs::write(&f.metadata, serde_json::to_vec(&doc).unwrap()).unwrap();
-
-    let files: Vec<_> = table::stream_files(
-        common::lake(),
-        &load_request(f.metadata.to_string_lossy(), Some(0)),
-    )
-    .await
-    .unwrap()
-    .try_collect()
-    .await
-    .unwrap();
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].path, "data/first.parquet");
-    assert_eq!(
-        files[0].uri().unwrap(),
-        f.table.root.join("data/first.parquet").to_string_lossy()
-    );
 }
 
 #[tokio::test]

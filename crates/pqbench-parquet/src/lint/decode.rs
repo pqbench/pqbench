@@ -404,9 +404,8 @@ fn chunk_page_compressed_bytes(
         return Ok(Vec::new());
     };
     let Some(index) = indexed
-        .offset_index()
-        .and_then(|row_groups| row_groups.get(row_group))
-        .and_then(|columns| columns.get(column_index))
+        .page_index()
+        .and_then(|pages| pages.offset_index(row_group, column_index))
     else {
         return Ok(Vec::new());
     };

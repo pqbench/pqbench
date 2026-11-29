@@ -15,7 +15,7 @@ fn load_request(uri: impl Into<String>, version: Option<u64>) -> LoadRequest {
 }
 
 #[tokio::test]
-async fn load_emits_every_json_commit_and_only_active_files() {
+async fn load_emits_only_active_files() {
     let fixture = Fixture::new();
     let info = table::load(
         common::lake(),
@@ -25,11 +25,6 @@ async fn load_emits_every_json_commit_and_only_active_files() {
     .unwrap();
     assert_eq!(info.format, TableFormat::Delta);
     assert_eq!(info.snapshot_version, 1);
-    assert_eq!(info.log.len(), 2);
-    assert!(info.log[1]
-        .actions
-        .iter()
-        .any(|action| action.kind.as_deref() == Some("remove")));
     let mut paths: Vec<_> = info.files.iter().map(|file| file.path.as_str()).collect();
     paths.sort_unstable();
     assert_eq!(paths, ["part=a/added.parquet", "part=b/kept.parquet"]);
@@ -103,177 +98,6 @@ async fn load_reads_a_void_column() {
 /// nothing grows with a commit's file list. A commit the log does not date is
 /// not visited.
 #[tokio::test]
-async fn log_only_read_streams_times_without_actions() {
-    let fixture = Fixture::new();
-    let base = 1_700_000_000_000i64;
-    fixture.commit(
-        2,
-        &[json!({"commitInfo": {"timestamp": base, "operation": "WRITE"}})],
-    );
-    fixture.commit(3, &[json!({"commitInfo": {"timestamp": base + 1_000}})]);
-
-    let request = load_request(fixture.path().to_string_lossy(), None).without_files();
-    let mut seen: Vec<(u64, Option<i64>, Option<String>, usize)> = Vec::new();
-    let mut commits = table::stream_commits(common::lake(), &request)
-        .await
-        .unwrap();
-    while let Some(commit) = commits.try_next().await.unwrap() {
-        let operation = commit
-            .commit_info
-            .as_ref()
-            .and_then(|info| info.get("operation"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
-        seen.push((
-            commit.version,
-            commit.commit_time,
-            operation,
-            commit.actions.len(),
-        ));
-    }
-
-    // The walk is newest first, and the newest commit is the snapshot version.
-    assert_eq!(
-        seen.iter()
-            .map(|(version, _, _, _)| *version)
-            .collect::<Vec<_>>(),
-        [3, 2]
-    );
-    assert_eq!(seen[0].1, Some(base + 1_000));
-    assert_eq!(seen[0].2, None, "a commitInfo that records no operation");
-    assert_eq!(seen[1].1, Some(base));
-    assert_eq!(seen[1].2.as_deref(), Some("WRITE"));
-    assert!(seen.iter().all(|(_, _, _, actions)| *actions == 0));
-}
-
-/// A commit whose `commitInfo` is not the first action is still dated: the walk
-/// reads past the header when the log does not lead with it.
-#[tokio::test]
-async fn log_only_read_dates_a_header_that_is_not_first() {
-    let fixture = Fixture::new();
-    let base = 1_700_000_000_000i64;
-    fixture.commit(
-        2,
-        &[
-            // Longer than the header the walk reads first.
-            json!({"add": {
-                "path": "padded.parquet",
-                "partitionValues": {"part": "a"},
-                "size": 1,
-                "modificationTime": 0,
-                "dataChange": true,
-                "stats": "x".repeat(8_192),
-            }}),
-            json!({"commitInfo": {"timestamp": base}}),
-        ],
-    );
-
-    let request = load_request(fixture.path().to_string_lossy(), None).without_files();
-    let mut commits = table::stream_commits(common::lake(), &request)
-        .await
-        .unwrap();
-    let mut seen = Vec::new();
-    while let Some(commit) = commits.try_next().await.unwrap() {
-        seen.push((commit.version, commit.commit_time));
-    }
-
-    assert_eq!(seen, [(2, Some(base))]);
-}
-
-/// `list files` streams the named commits' `add` actions — the files those
-/// commits wrote, in version order, without a snapshot resolved. A version the
-/// log does not hold has nothing to contribute.
-#[tokio::test]
-async fn file_stream_names_the_adds_of_the_named_commits() {
-    let fixture = Fixture::new();
-    // The fixture's version 0 adds two files and version 1 removes one and adds
-    // another; only what a commit added is named, never what it removed.
-    let first = file_uris(&fixture, &[0]).await;
-    assert_eq!(first.len(), 2);
-    assert!(first[0].ends_with("part=a/old%20file.parquet"), "{first:?}");
-    assert!(first[1].ends_with("part=b/kept.parquet"), "{first:?}");
-    let second = file_uris(&fixture, &[1]).await;
-    assert_eq!(second.len(), 1);
-    assert!(second[0].ends_with("part=a/added.parquet"), "{second:?}");
-
-    // Log order is version order, and 7 is not in the log.
-    let both = file_uris(&fixture, &[0, 1, 7]).await;
-    assert_eq!(both, [first, second].concat());
-    assert!(file_uris(&fixture, &[]).await.is_empty());
-}
-
-/// A log that holds `add` actions and nothing else still names its files: the
-/// read is the commits' own actions, so it resolves no snapshot and needs no
-/// protocol or metadata to do it.
-#[tokio::test]
-async fn file_stream_reads_a_log_without_a_snapshot() {
-    let directory = tempfile::tempdir().unwrap();
-    std::fs::create_dir(directory.path().join("_delta_log")).unwrap();
-    std::fs::write(
-        directory
-            .path()
-            .join("_delta_log/00000000000000000000.json"),
-        concat!(
-            "{\"add\":{\"path\":\"one.parquet\",\"size\":1,",
-            "\"partitionValues\":{},\"modificationTime\":0,\"dataChange\":true}}\n"
-        ),
-    )
-    .unwrap();
-    let uris = file_uris_path(&directory.path().to_string_lossy(), &[0]).await;
-    assert_eq!(uris.len(), 1);
-    assert!(uris[0].ends_with("one.parquet"), "{uris:?}");
-}
-
-/// A request that names no commits reads the log's own listing, as
-/// The commit stream names them.
-#[tokio::test]
-async fn file_stream_reads_every_commit_when_none_are_named() {
-    let fixture = Fixture::new();
-    let request = load_request(fixture.path().to_string_lossy(), None);
-    let files = table::stream_files(common::lake(), &request)
-        .await
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    // Version 0 added two files and version 1 one more.
-    assert_eq!(files.len(), 3);
-}
-
-/// The stream carries the size the log declares, so `list files` can filter on
-/// it before reading any data file.
-#[tokio::test]
-async fn file_stream_carries_the_log_size() {
-    let fixture = Fixture::new();
-    let request = load_request(fixture.path().to_string_lossy(), None);
-    let files = table::stream_files(common::lake(), &request)
-        .await
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    for path in ["part=a/added.parquet", "part=b/kept.parquet"] {
-        let file = files.iter().find(|file| file.path == path).unwrap();
-        let expected = std::fs::metadata(fixture.path().join(path)).unwrap().len();
-        assert_eq!(file.size_bytes, Some(expected), "{path}");
-    }
-}
-
-async fn file_uris(fixture: &Fixture, versions: &[u64]) -> Vec<String> {
-    file_uris_path(&fixture.path().to_string_lossy(), versions).await
-}
-
-async fn file_uris_path(uri: &str, versions: &[u64]) -> Vec<String> {
-    let request = load_request(uri, None).with_commits(versions.iter().copied());
-    let mut files = table::stream_files(common::lake(), &request).await.unwrap();
-    let mut uris = Vec::new();
-    while let Some(file) = files.try_next().await.unwrap() {
-        uris.push(file.uri().unwrap());
-    }
-    uris
-}
-
-#[tokio::test]
 async fn load_selects_a_snapshot_and_bytemass_weights_columns() {
     let fixture = Fixture::new();
     let previous = table::load(
@@ -301,10 +125,6 @@ async fn load_selects_a_snapshot_and_bytemass_weights_columns() {
         .unwrap();
     let stats = added.stats.as_ref().unwrap();
     assert_eq!(stats.record_count, 9);
-    assert_eq!(stats.first_values["id"], 0);
-    assert_eq!(stats.last_values["id"], 8);
-    assert_eq!(stats.null_count["id"], 0);
-    assert_eq!(stats.tight_bounds, Some(true));
     assert_eq!(
         stats.bytes_per_row,
         Some(added.size_bytes.unwrap_or(0) as f64 / stats.record_count as f64)
@@ -547,44 +367,27 @@ async fn load_lists_files_that_carry_deletion_vectors() {
         .any(|file| file.path == "part=a/added.parquet"));
 }
 
-/// A deletion-vector update removes one path and re-adds it under a new
-/// vector in the same commit: the path stays active, and the snapshot names it
-/// once rather than once per vector.
+/// A partition value the log stores as JSON `null` is a null partition, not
+/// an absent one: the table's partition columns name it back.
 #[tokio::test]
-async fn load_names_a_file_once_after_a_deletion_vector_update() {
+async fn load_keeps_a_null_partition_value() {
     let fixture = Fixture::new();
-    let mut tombstone = remove("part=a/added.parquet");
-    tombstone["remove"]["deletionVector"] = json!({
-        "storageType": "u",
-        "pathOrInlineDv": "old-vector",
-        "offset": 0,
-        "sizeInBytes": 1,
-        "cardinality": 1
-    });
-    let mut re_added = fixture.add("part=a/added.parquet", "a", 9);
-    re_added["add"]["deletionVector"] = json!({
-        "storageType": "u",
-        "pathOrInlineDv": "new-vector",
-        "offset": 0,
-        "sizeInBytes": 1,
-        "cardinality": 1
-    });
-    fixture.commit(2, &[tombstone, re_added]);
-
+    write_parquet(&fixture.path().join("part=null/none.parquet"), 3);
+    let mut add = fixture.add("part=null/none.parquet", "a", 3);
+    add["add"]["partitionValues"] = json!({"part": null});
+    fixture.commit(2, &[add]);
     let info = table::load(
         common::lake(),
         &load_request(fixture.path().to_string_lossy(), None),
     )
     .await
     .unwrap();
-    let updated: Vec<_> = info
+    let added = info
         .files
         .iter()
-        .filter(|file| file.path == "part=a/added.parquet")
-        .collect();
-    assert_eq!(updated.len(), 1, "{:#?}", info.files);
-    // The re-added row won: it is the one that carries the files' statistics.
-    assert_eq!(updated[0].stats.as_ref().unwrap().record_count, 9);
+        .find(|file| file.path == "part=null/none.parquet")
+        .unwrap();
+    assert_eq!(added.partition_values.get("part"), Some(&None));
 }
 
 #[tokio::test]
@@ -677,64 +480,6 @@ async fn load_omits_add_stats_that_are_not_json() {
         .find(|file| file.path == "part=a/bad-stats.parquet")
         .unwrap();
     assert!(added.stats.is_none());
-}
-
-#[tokio::test]
-async fn load_flattens_nested_null_counts() {
-    let fixture = Fixture::new();
-    write_parquet(&fixture.path().join("part=a/nested.parquet"), 9);
-    let mut add = fixture.add("part=a/nested.parquet", "a", 9);
-    add["add"]["stats"] = json!(json!({
-        "numRecords": 9,
-        "nullCount": {
-            "id": 0,
-            "nested": { "inner": { "x": 3, "y": 4 } }
-        }
-    })
-    .to_string());
-    fixture.commit(2, &[add]);
-    let info = table::load(
-        common::lake(),
-        &load_request(fixture.path().to_string_lossy(), None),
-    )
-    .await
-    .unwrap();
-    let stats = info
-        .files
-        .iter()
-        .find(|file| file.path == "part=a/nested.parquet")
-        .unwrap()
-        .stats
-        .as_ref()
-        .unwrap();
-    assert_eq!(stats.null_count["id"], 0);
-    assert_eq!(stats.null_count["nested.inner.x"], 3);
-    assert_eq!(stats.null_count["nested.inner.y"], 4);
-}
-
-#[tokio::test]
-async fn load_omits_stat_maps_when_disabled() {
-    let fixture = Fixture::new();
-    let info = table::load(
-        common::lake(),
-        &load_request(fixture.path().to_string_lossy(), None).with_file_stats(false),
-    )
-    .await
-    .unwrap();
-    let stats = info
-        .files
-        .iter()
-        .find(|file| file.path == "part=a/added.parquet")
-        .unwrap()
-        .stats
-        .as_ref()
-        .unwrap();
-    assert_eq!(stats.record_count, 9);
-    assert!(stats.bytes_per_row.is_some());
-    assert!(stats.first_values.is_empty());
-    assert!(stats.last_values.is_empty());
-    assert!(stats.null_count.is_empty());
-    assert!(stats.tight_bounds.is_none());
 }
 
 #[tokio::test]

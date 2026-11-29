@@ -438,23 +438,6 @@ message StorageTierCost {
   double cost_per_month = 4;
 }
 
-// One commit of a table's log. The `{commit}` id segment is the log version, a
-// number (a valid URI path segment).
-message Commit {
-  // Format: catalogs/{catalog}/schemas/{schema}/tables/{table}/commits/{commit}
-  string name = 1;
-
-  int64 version = 2;
-
-  // Commit time, milliseconds since the Unix epoch, when the log records one.
-  int64 commit_time = 3;
-
-  repeated LogAction actions = 4;
-
-  // The commit's `commitInfo` action as the log stores it, when it has one.
-  google.protobuf.Value commit_info = 5;
-}
-
 // A file's copy of a declared column: the physical unit the analyses read. The
 // collection is `columns` and the path says `column`, so the resource takes the
 // bare name `Column`. The `{column}` id segment is the column path (e.g.
@@ -686,23 +669,6 @@ message ValueCount {
 message FileStats {
   int64 record_count = 1;
   double bytes_per_row = 2;
-
-  // Inclusive per-column bounds (AIP-145), as the log stores them: a number, a
-  // string, or an object.
-  map<string, google.protobuf.Value> first_values = 3;
-  map<string, google.protobuf.Value> last_values = 4;
-
-  map<string, int64> null_count = 5;
-  bool tight_bounds = 6;
-}
-
-message LogAction {
-  // add, remove, metaData, …
-  string kind = 1;
-  string path = 2;
-
-  // The size the log declares, when the action names one (an `add`).
-  int64 size_bytes = 3;
 }
 
 // ---------------------------------------------------------------------------

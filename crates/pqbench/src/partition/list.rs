@@ -49,11 +49,11 @@ impl std::error::Error for Error {
 
 /// List a table's partitions, sorted by name.
 ///
-/// The snapshot's files are read once — for Delta the checkpoint and the
-/// commits after it, without the per-column statistics — and each file is
-/// folded into its partition as it arrives, so the run holds one accumulator
-/// per partition and one log batch, not the table's files. A table that fails
-/// mid-read yields no partitions rather than partial ones.
+/// The snapshot's files are read once — the Delta scan and the retained
+/// tombstones — and each file is folded into its partition as it arrives, so the
+/// run holds one accumulator per partition and one log batch, not the table's
+/// files. A table that fails mid-read yields no partitions rather than partial
+/// ones.
 ///
 /// A removed file is kept as a path hash, a partition and a size each; the
 /// active paths are kept alongside, and a tombstone whose path is active is
@@ -75,8 +75,7 @@ pub async fn list(lake: &Lake, table: &v1::Table) -> Result<Vec<v1::Partition>, 
     let uri = table.uri.as_deref().ok_or_else(|| {
         Error::Invalid("a table record has no storage path; run `pqbench get table` first".into())
     })?;
-    let request = crate::table::LoadRequest::new(uri.to_string(), table.snapshot_version)
-        .with_file_stats(false);
+    let request = crate::table::LoadRequest::new(uri.to_string(), table.snapshot_version);
     let walk = crate::table::stream_snapshot_files(lake, &request)
         .await
         .map_err(Error::Table)?

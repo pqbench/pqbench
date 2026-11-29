@@ -1,7 +1,7 @@
 //! Delta snapshot resolution: the transaction log and the active files.
 //!
-//! [`load`] reads a table's header and files; [`stream_commits`] streams its
-//! commit times and [`stream_files`] the files its commits added. None of them
+//! [`load`] reads a table's header and files; [`stream_snapshot_files`] hands a
+//! snapshot's removed, active, and delete files over as they arrive. Neither
 //! reads Parquet footers; pipe the record to `bytemass` to measure. All Delta
 //! kernel interaction lives in the private `impl` module. The load runs on the
 //! caller's runtime: the kernel's own reads run on a blocking thread, and its
@@ -22,45 +22,20 @@ pub async fn load(lake: &Lake, request: &LoadRequest) -> Result<TableInfo, crate
     super::r#impl::load(lake, request).await
 }
 
-/// Stream the table's commits, newest first.
+/// Stream the files a snapshot removed and still keeps tombstones for (until
+/// the table's deleted-file retention expires them), together with its active
+/// and delete files.
 ///
-/// # Errors
-/// As [`load`]; an error raised after the first commit is a stream item.
-pub async fn stream_commits(
-    lake: &Lake,
-    request: &LoadRequest,
-) -> Result<crate::table::CommitStream<'static>, crate::table::Error> {
-    super::r#impl::stream_commits(lake, request).await
-}
-
-/// Stream the files the requested commits added, in log order.
-///
-/// The read is the commits' own `add` actions, so no snapshot and no
-/// active-file replay is resolved. A version the log no longer holds
-/// contributes no files.
-///
-/// # Errors
-/// As [`load`]; an error raised after the first file is a stream item.
-pub async fn stream_files(
-    lake: &Lake,
-    request: &LoadRequest,
-) -> Result<crate::table::FileStream<'static>, crate::table::Error> {
-    super::r#impl::stream_files(lake, request).await
-}
-
-/// Stream the files the requested snapshot removed and still keeps tombstones
-/// for (until the table's deleted-file retention expires them), together with
-/// its active and delete files, in one pass over the log segment.
-///
-/// A tombstone's file may still be live: a deletion-vector update removes and
-/// re-adds the same path. The variants can arrive in either order, so a caller
-/// that needs removed bytes drops the paths the active files still hold.
+/// `delta_kernel` reconciles the log: a path re-added by a deletion-vector
+/// update is active, not a tombstone, so a caller drops a removed file whose
+/// path an active file still holds.
 ///
 /// # Errors
 /// As [`load`]; an error raised after the first file is a stream item.
 pub(crate) async fn stream_snapshot_files(
     lake: &Lake,
     request: &LoadRequest,
+    include_removed: bool,
 ) -> Result<crate::table::SnapshotStream<'static>, crate::table::Error> {
-    super::r#impl::stream_snapshot_files(lake, request).await
+    super::r#impl::stream_snapshot_files(lake, request, include_removed).await
 }

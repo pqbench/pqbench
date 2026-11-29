@@ -97,29 +97,26 @@ the read resolves the kernel's snapshot without replaying its files, so the load
 reports the snapshot version, schema, partition columns, and properties at O(1)
 in files. `pqb get table` is that caller.
 
-Resolving a snapshot's *active files* reads the log segment's `add` and `remove`
-actions — the checkpoint's and the commits' — newest first, and replays them into
-the live set: the checkpoint and the commits after it are decoded a row group at
-a time, and each file is written before the next batch is read, so memory is one
-batch plus one file however large the table. Reading the raw actions rather than
-the kernel's scan is also what keeps a stored statistics blob from failing a
-read: a payload the reader cannot parse costs that file its statistics, not the
-table. `--last`/`--partition` test the
-file's own logged time as it arrives. Memory also includes the largest
-individual commit;
-human table output buffers rows to align columns. The commit reads take their
-versions from the log's own listing, so no version is probed and nothing below
-retention is asked for, and each
-commit is read as a header prefix, not whole
-(1 KB, then 4 KB, whole only as a last resort), so a commit's add-list is neither
-read nor retained. Reads run a window wide (`available_parallelism * 4`), so
-memory is flat in the log's length rather than growing with every commit's
-header. The library API retains the log and files it reads.
+Resolving a snapshot's *active files* asks `delta_kernel` for the snapshot's
+scan metadata: the kernel replays the log segment — the checkpoint's and the
+commits' `add` and `remove` actions — and reconciles the live set, deletion
+vectors included. Each file is written before the next batch is read, so memory
+is one batch plus one file however large the table. The kernel's own stats
+reader parses `add.stats`: a blob it cannot parse costs that file its statistics,
+not the table. `--last`/`--partition` test the file's own logged time as it
+arrives. Memory also includes the largest individual batch; human table output
+buffers rows to align columns. The library API retains the files it reads.
 
-`list files` reads the snapshot, not a window's commits: the checkpoint and the
-commits after it are scanned as add actions, and the window is applied to each
-file's own logged time as it arrives. A file a later commit removed is absent,
-and nothing below the checkpoint is read.
+`list files` reads the snapshot, not a window's commits: the kernel's scan
+yields the active files, and the window is applied to each file's own logged time
+as it arrives. A file a later commit removed is absent, and nothing below the
+checkpoint is read.
+
+Partition listing also reads the tombstones the retained JSON commits still
+hold: `delta_kernel`'s commit-range reader lists the log from the earliest
+retained version to the snapshot's and projects only the `remove` actions,
+newest first. A table whose commits are all checkpointed away has no tombstone
+to read.
 
 ## Limitations
 

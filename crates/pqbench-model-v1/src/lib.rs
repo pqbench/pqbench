@@ -18,8 +18,8 @@
 //! [`name`] is the one place a name format lives, so changing it (say, to a
 //! URN) is a one-module change.
 //!
-//! The crate is the wire model and nothing else: `serde`, `serde_json`, and
-//! the `Resource` derive. It reads no file and speaks to no service, so a
+//! The crate is the wire model and nothing else: `serde` and the `Resource`
+//! derive. It reads no file and speaks to no service, so a
 //! consumer that only builds or reads records (the driver's state, the CLI's
 //! render) compiles in under a second. `pqbench` re-exports it as
 //! `pqbench::v1`.
@@ -32,13 +32,11 @@ mod catalog;
 mod catalog_type;
 mod column;
 mod column_profile;
-mod commit;
 mod compression_report;
 mod credentials;
 mod declared_column;
 mod experiment_trial;
 mod file_stats;
-mod log_action;
 mod metastore;
 pub mod name;
 mod partition;
@@ -59,13 +57,11 @@ pub use catalog::Catalog;
 pub use catalog_type::CatalogType;
 pub use column::Column;
 pub use column_profile::ColumnProfile;
-pub use commit::Commit;
 pub use compression_report::CompressionReport;
 pub use credentials::Credentials;
 pub use declared_column::DeclaredColumn;
 pub use experiment_trial::ExperimentTrial;
 pub use file_stats::FileStats;
-pub use log_action::LogAction;
 pub use metastore::Metastore;
 pub use partition::Partition;
 pub use partition_price::PartitionPrice;

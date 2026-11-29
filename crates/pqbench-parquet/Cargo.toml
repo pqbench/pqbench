@@ -20,7 +20,7 @@ glob = "0.3"
 bytes = "1"
 # Codecs are enabled so `profile_file` can decode compressed pages; without
 # them parquet-rs fails at runtime (`Disabled feature at compile time`).
-parquet = { version = "59", default-features = false, features = ["snap", "brotli", "lz4", "zstd", "flate2-rust_backend"] }
+parquet = { version = "60", default-features = false, features = ["snap", "brotli", "lz4", "zstd", "flate2-rust_backend"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 # Base64 text and timestamp text are read with the crates `parquet` already

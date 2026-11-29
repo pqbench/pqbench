@@ -524,6 +524,7 @@ fn logical_type_name(logical: &LogicalType) -> String {
         LogicalType::Variant(_) => "VARIANT".to_string(),
         LogicalType::Geometry(_) => "GEOMETRY".to_string(),
         LogicalType::Geography(_) => "GEOGRAPHY".to_string(),
+        LogicalType::File => "FILE".to_string(),
         LogicalType::_Unknown { field_id } => format!("UNKNOWN({field_id})"),
     }
 }
