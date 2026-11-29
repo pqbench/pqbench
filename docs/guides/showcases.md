@@ -38,25 +38,9 @@ Three columns — `url_encoded` (907 KB), `text` (744 KB), `username_encoded`
 (446 KB) — are 99.7% of the 2.10 MB file. The other four together are about
 5 KB. That is the whole triage: four columns are noise, three are the file.
 
-`profile` decodes a row sample to explain *why*:
-
-```console run
-$ pqb profile crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet | pqb fmt
-id                                                           column            kind    values  nulls   ndv
------------------------------------------------------------  ----------------  ------  ------  -----  ----
-crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet  text              string    3000      0  2753
-crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet  label             string    3000      0    32
-crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet  dataType          string    3000      0     2
-crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet  communityName     string    3000      0    32
-crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet  datetime          string    3000      0     1
-crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet  username_encoded  string    3000      0  3000
-crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet  url_encoded       string    3000      0  3000
-```
-
-`url_encoded` and `username_encoded` are unique on every row (NDV 3000) — they
-are hashed ids stored as text, so they compress poorly and cost the most per
-row. `dataType` (2 values) and `datetime` (1 value) are dictionary-perfect and
-free. Optimize the three big columns; leave the rest alone.
+`url_encoded` and `username_encoded` are hashed ids stored as text, so they
+compress poorly and cost the most per row. Optimize the three big columns;
+leave the rest alone.
 
 The same stream draws a treemap, with no server and no build step:
 
@@ -107,8 +91,8 @@ title                                 18488
 
 `context` alone is 8.5 MB of the 14.5 MB file (59%); `context` and `question`
 together are 80%. A nested list column shows up as a dotted **physical** path
-(`answers.text.list.item`), and `diff --depth` sums such prefixes when you
-compare two layouts.
+(`answers.text.list.item`), so a shell can roll such prefixes up when
+comparing two layouts.
 
 A real table with a non-default encoding reads the same way:
 
@@ -208,5 +192,5 @@ size.
   command, its flags, and its output.
 - **The same pipe over Delta, Iceberg, and a catalog** — [Visual demos](demo.md).
 - **Recipes from the facts** — `pqb skill parquet-advisor`
-  ([Agent skills](../reference/cli.md#pqbench-skill)) turns a `bytemass` or `profile` result into a
-  write-path or DDL change.
+  ([Agent skills](../reference/cli.md#pqbench-skill)) turns a `bytemass` or `list suggestions` result
+  into a write-path or DDL change.

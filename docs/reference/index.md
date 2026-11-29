@@ -8,9 +8,6 @@ wheel.
   Generated from the clap command tree; do not edit by hand.
 - [Documents](documents.md) — the records the commands exchange, and which
   command produces and consumes each one.
-- [Profile](profile.md) — the per-column facts `profile` decodes from a row
-  sample.
-- [Diff](diff.md) — comparing two files or saved bytemass streams.
 - [Format](format.md) — rendering a stream as tables, and `ColumnMass` rows as
   a static HTML treemap (`--html`).
 - [Agent skills](skill.md) — the skills bundled into the binary.

@@ -242,8 +242,8 @@ analogy, convention, or precedent:
 - `crates/pqbench-model-v1/` — the wire model: the v1 resources, their name
   grammar (`name`), their JSON. `serde` only; re-exported as `pqbench::v1`.
 - `crates/pqbench-parquet/` — the local half, no network behind it: `lint`,
-  `bytemass` (footer fold), `compression`, `profile`, `codecs`, `lz`, `mass`,
-  `diff`, `bench`, `report`, `stats`, and the `third_party` codec wrappers.
+  `bytemass` (footer fold), `compression`, `codecs`, `lz`, `mass`, `bench`,
+  `report`, `stats`, and the `third_party` codec wrappers.
   Re-exported at the same paths from `pqbench`.
 - `crates/pqbench/` — the rest: the commands that reach storage or walk a
   catalog (`table`, `catalog`, `schema`, `metastore`, `file`, `partition`,

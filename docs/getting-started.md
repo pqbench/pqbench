@@ -44,18 +44,6 @@ id      INT64  UNCOMPRESSED  dict        102          80      12.75       8
 year    INT32  UNCOMPRESSED  dict         68          46       8.50       8
 ```
 
-`profile` decodes a row sample and reports per-column facts (nulls, distinct
-values, entropy, runs). It reads values, so it is the complement of `bytemass`,
-which reads only the footer.
-
-```console run
-$ pqb profile examples/quickstart.parquet | pqb fmt
-id                           column  kind     values  nulls  ndv
----------------------------  ------  -------  ------  -----  ---
-examples/quickstart.parquet  id      integer       8      0    8
-examples/quickstart.parquet  year    integer       8      0    8
-```
-
 ## The metadata walk
 
 A *table* is one snapshot's log and active files. The walk lists a table's
@@ -100,5 +88,6 @@ The page lands at `/tmp/report.html`; open it in a browser. See [format](referen
   bytes, picks a codec, and verifies a layout change, on public datasets.
 - **More walkthroughs** — [Visual demos](guides/demo.md) has Parquet, Delta, Iceberg, and
   catalog pipes with real output.
-- **Tune a layout** — [profile](reference/cli.md#pqbench-profile) reports what is in a sample;
-  [format --html](reference/format.md) shows where an existing table's bytes go.
+- **Tune a layout** — [list suggestions](reference/cli.md#pqbench-list-suggestions)
+  reports rewrite candidates; [format --html](reference/format.md) shows where an
+  existing table's bytes go.

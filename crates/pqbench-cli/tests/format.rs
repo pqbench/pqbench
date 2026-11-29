@@ -110,18 +110,6 @@ fn bytemass_table_format_lists_columns() {
 }
 
 #[test]
-fn profile_table_format_lists_columns() {
-    let stdout = table(&["profile", parquet_fixture(), "--rows", "first:64"]);
-    assert!(stdout.contains("column"), "{stdout}");
-    assert!(stdout.contains("ndv"), "{stdout}");
-    assert!(stdout.contains("url_encoded"), "{stdout}");
-    assert!(
-        !stdout.contains("{\"kind\""),
-        "table must not carry NDJSON: {stdout}"
-    );
-}
-
-#[test]
 fn mass_rows_render_as_a_column_mass_table() {
     let document = concat!(
         r#"{"table":"catalogs/shop/schemas/sales/tables/orders","column":"id","compressed_bytes":8,"value_count":10,"bytes_per_value":0.8,"file_count":1,"storage_classes":["STANDARD"],"storage_costs":[{"storage_class":"STANDARD","dollars_per_gibibyte_per_month":0.023,"cost_per_month":0.0045}]}"#,
@@ -130,39 +118,12 @@ fn mass_rows_render_as_a_column_mass_table() {
         "\n",
         r#"{"table":"catalogs/shop/schemas/sales/tables/orders","column":"total","compressed_bytes":4,"value_count":10,"bytes_per_value":0.4,"file_count":2,"storage_classes":["STANDARD","GLACIER"],"storage_costs":[{"storage_class":"STANDARD","dollars_per_gibibyte_per_month":0.023,"cost_per_month":0.01},{"storage_class":"GLACIER","dollars_per_gibibyte_per_month":0.0036,"cost_per_month":0.02}]}"#,
         "\n",
-        r#"{"column":"id","left_bytes":8,"right_bytes":4}"#,
-        "\n",
     );
     let stdout = format_stream(document.as_bytes());
     assert!(stdout.contains("bytes/value"), "{stdout}");
     assert!(stdout.contains("sales.orders"), "{stdout}");
     assert!(stdout.contains("$0.0045"), "{stdout}");
     assert!(stdout.contains("$0.030"), "classes add: {stdout}");
-    assert!(
-        !stdout.contains("left_bytes"),
-        "a nameless delta is not table data: {stdout}"
-    );
-}
-
-#[test]
-fn diff_deltas_render_as_a_table() {
-    let diff = pqbench()
-        .args(["diff", parquet_fixture(), parquet_fixture()])
-        .output()
-        .unwrap();
-    assert!(
-        diff.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&diff.stderr)
-    );
-    let stdout = format_stream(&diff.stdout);
-    assert!(stdout.contains("column"), "{stdout}");
-    assert!(stdout.contains("delta"), "{stdout}");
-    assert!(stdout.contains("text"), "{stdout}");
-    assert!(
-        !stdout.contains("\"delta_bytes\""),
-        "table must not carry NDJSON: {stdout}"
-    );
 }
 
 #[test]

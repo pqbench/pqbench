@@ -19,7 +19,7 @@ use std::path::Path;
 use futures_util::stream::{self, BoxStream, Stream, StreamExt};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, Stdin};
+use tokio::io::{AsyncBufReadExt, BufReader, Stdin};
 
 use pqbench::mass;
 use pqbench::v1;
@@ -188,25 +188,6 @@ fn decode_lz4(bytes: &[u8]) -> Result<Vec<u8>, CliError> {
     let mut decoded = Vec::new();
     std::io::Read::read_to_end(&mut decoder, &mut decoded)?;
     Ok(decoded)
-}
-
-/// Whether a path is JSON (`{`) or an lz4 frame.
-pub(crate) async fn is_document(path: &Path) -> bool {
-    let Ok(mut file) = tokio::fs::File::open(path).await else {
-        return false;
-    };
-    let mut buf = [0u8; 64];
-    let Ok(n) = file.read(&mut buf).await else {
-        return false;
-    };
-    if n >= 4 && buf[..4] == LZ4_MAGIC {
-        return true;
-    }
-    buf[..n]
-        .iter()
-        .copied()
-        .find(|byte| !byte.is_ascii_whitespace())
-        == Some(b'{')
 }
 
 pub(crate) fn invalid_json(line: usize, column: usize) -> CliError {

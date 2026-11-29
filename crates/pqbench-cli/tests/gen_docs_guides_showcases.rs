@@ -13,37 +13,30 @@ fn where_the_bytes_go() {
 #[rustfmt::skip]
 #[test]
 fn where_the_bytes_go_2() {
-    // where_the_bytes_go_2, from line 43
-    support::run("pqb profile crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet | pqb fmt", 44, Some(&["id                                                           column            kind    values  nulls   ndv", "-----------------------------------------------------------  ----------------  ------  ------  -----  ----", "crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet  text              string    3000      0  2753", "crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet  label             string    3000      0    32", "crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet  dataType          string    3000      0     2", "crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet  communityName     string    3000      0    32", "crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet  datetime          string    3000      0     1", "crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet  username_encoded  string    3000      0  3000", "crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet  url_encoded       string    3000      0  3000"]));
-}
-
-#[rustfmt::skip]
-#[test]
-fn where_the_bytes_go_3() {
-    // where_the_bytes_go_3, from line 63
-    support::run("pqb table-file crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet | pqb list columns | pqb summarize columns | pqb format --html > /tmp/reddit.html", 64, None);
+    // where_the_bytes_go_2, from line 47
+    support::run("pqb table-file crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet | pqb list columns | pqb summarize columns | pqb format --html > /tmp/reddit.html", 48, None);
 }
 
 #[rustfmt::skip]
 #[test]
 fn which_codec() {
-    // which_codec, from line 72
-    support::run("pqb compression crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet --samples 1 --warmup-iterations 0 | pqb fmt", 73, Some(&["codec   level  compress MB/s  decompress MB/s  ratio", "------  -----  -------------  ---------------  -----", "zstd        1           ±458            ±1722   0.56", "gzip        1            ±68             ±270   0.58", "lz4         1           ±897            ±8476   0.81", "snappy      1           ±912            ±2101   0.81"]));
+    // which_codec, from line 56
+    support::run("pqb compression crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet --samples 1 --warmup-iterations 0 | pqb fmt", 57, Some(&["codec   level  compress MB/s  decompress MB/s  ratio", "------  -----  -------------  ---------------  -----", "zstd        1           ±458            ±1722   0.56", "gzip        1            ±68             ±270   0.58", "lz4         1           ±897            ±8476   0.81", "snappy      1           ±912            ±2101   0.81"]));
 }
 
 #[rustfmt::skip]
 #[test]
 fn files_from_the_wild() {
-    // files_from_the_wild, from line 95
+    // files_from_the_wild, from line 79
     support::run(r#"pqb table-file data/samples/squad.parquet \
     | pqb bytemass \
     | jq -r 'select(.mass) | [(.name | capture("/columns/(?<c>[^/]+)$").c), .mass.compressed_bytes] | @tsv' \
-    | sort -k2 -nr"#, 96, Some(&["context                             8490172", "question                            3027096", "answers.text.list.item              1515148", "id                                   709562", "answers.answer_start.list.item       304136", "title                                 18488"]));
+    | sort -k2 -nr"#, 80, Some(&["context                             8490172", "question                            3027096", "answers.text.list.item              1515148", "id                                   709562", "answers.answer_start.list.item       304136", "title                                 18488"]));
 }
 
 #[rustfmt::skip]
 #[test]
 fn files_from_the_wild_2() {
-    // files_from_the_wild_2, from line 115
-    support::run("pqb table-file data/samples/delta_byte_array.parquet | pqb bytemass | pqb fmt", 116, Some(&["column                 type        codec         encoding          bytes  dict bytes  bytes/row  values", "---------------------  ----------  ------------  ----------------  -----  ----------  ---------  ------", "c_customer_id          BYTE_ARRAY  UNCOMPRESSED  DELTA_BYTE_ARRAY   8248           0       8.25    1000", "c_salutation           BYTE_ARRAY  UNCOMPRESSED  DELTA_BYTE_ARRAY   3362           0       3.36    1000", "c_first_name           BYTE_ARRAY  UNCOMPRESSED  DELTA_BYTE_ARRAY   6595           0       6.59    1000", "c_last_name            BYTE_ARRAY  UNCOMPRESSED  DELTA_BYTE_ARRAY   6955           0       6.96    1000", "c_preferred_cust_flag  BYTE_ARRAY  UNCOMPRESSED  DELTA_BYTE_ARRAY   1220           0       1.22    1000", "c_birth_country        BYTE_ARRAY  UNCOMPRESSED  DELTA_BYTE_ARRAY   9599           0       9.60    1000", "c_login                BYTE_ARRAY  UNCOMPRESSED  DELTA_BYTE_ARRAY     42           0       0.04    1000", "c_email_address        BYTE_ARRAY  UNCOMPRESSED  DELTA_BYTE_ARRAY  27763           0      27.76    1000", "c_last_review_date     BYTE_ARRAY  UNCOMPRESSED  DELTA_BYTE_ARRAY   3511           0       3.51    1000"]));
+    // files_from_the_wild_2, from line 99
+    support::run("pqb table-file data/samples/delta_byte_array.parquet | pqb bytemass | pqb fmt", 100, Some(&["column                 type        codec         encoding          bytes  dict bytes  bytes/row  values", "---------------------  ----------  ------------  ----------------  -----  ----------  ---------  ------", "c_customer_id          BYTE_ARRAY  UNCOMPRESSED  DELTA_BYTE_ARRAY   8248           0       8.25    1000", "c_salutation           BYTE_ARRAY  UNCOMPRESSED  DELTA_BYTE_ARRAY   3362           0       3.36    1000", "c_first_name           BYTE_ARRAY  UNCOMPRESSED  DELTA_BYTE_ARRAY   6595           0       6.59    1000", "c_last_name            BYTE_ARRAY  UNCOMPRESSED  DELTA_BYTE_ARRAY   6955           0       6.96    1000", "c_preferred_cust_flag  BYTE_ARRAY  UNCOMPRESSED  DELTA_BYTE_ARRAY   1220           0       1.22    1000", "c_birth_country        BYTE_ARRAY  UNCOMPRESSED  DELTA_BYTE_ARRAY   9599           0       9.60    1000", "c_login                BYTE_ARRAY  UNCOMPRESSED  DELTA_BYTE_ARRAY     42           0       0.04    1000", "c_email_address        BYTE_ARRAY  UNCOMPRESSED  DELTA_BYTE_ARRAY  27763           0      27.76    1000", "c_last_review_date     BYTE_ARRAY  UNCOMPRESSED  DELTA_BYTE_ARRAY   3511           0       3.51    1000"]));
 }

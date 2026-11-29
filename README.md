@@ -105,7 +105,7 @@ username_encoded  BYTE_ARRAY  UNCOMPRESSED  dict      446197      441331     148
 url_encoded       BYTE_ARRAY  UNCOMPRESSED  dict      907117      901963     302.37    3000
 ```
 
-`profile` explains it and `compression` picks the codec. The
+`list suggestions` and `compression` explain it. The
 [Showcases](https://pqbench.github.io/pqbench/guides/showcases/) page walks them end to
 end.
 

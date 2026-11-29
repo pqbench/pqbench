@@ -67,7 +67,6 @@ graph TD
     Partition --> PartitionVersion
     Partition --> Suggestion
     Blob --> Column
-    Column --> ColumnProfile
     Column --> Suggestion
 ```
 
@@ -80,7 +79,7 @@ graph TD
 | `PartitionPrice`, `PartitionVersion` | `Partition` |
 | `PartitionStats` | `Catalog`, `Schema` or `Table` (one pattern each, AIP-122) |
 | `Column` | `Blob` |
-| `ColumnProfile`, `Suggestion` | `Column` |
+| `Suggestion` | `Column` |
 
 `Blob` is the exception: it is storage-rooted (`blobs/{service}/{locator}`), so
 a bare object or a local path names a resource like any other, and it has no
@@ -111,8 +110,7 @@ Two consequences:
   a prefixed enum value, and an `int64`; the Rust type has a plain variant, an
   unsigned quantity, and `serde` spells the wire form back.
 - A quantity that cannot be negative is unsigned. A count is `_count`, never
-  `num_` (AIP-141). The profile's `num_values` is the one documented exception
-  (`aipnaming: allow(aip-141/count-suffix)`). Units are spelled out —
+  `num_` (AIP-141). Units are spelled out —
   `size_bytes`, not `size`.
 - An instant is `_time`, integer milliseconds since the Unix epoch on the wire —
   the unit the logs already store, so a record passes it through, rather than

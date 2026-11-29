@@ -29,9 +29,6 @@ mod catalog;
 #[path = "compression_e2e.rs"]
 mod compression_e2e;
 
-#[path = "diff.rs"]
-mod diff;
-
 #[path = "file.rs"]
 mod file;
 
@@ -58,9 +55,6 @@ mod partition_price;
 
 #[path = "piping.rs"]
 mod piping;
-
-#[path = "profile.rs"]
-mod profile;
 
 #[path = "sample.rs"]
 mod sample;

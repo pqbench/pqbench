@@ -10,7 +10,6 @@ mod catalog;
 mod compression;
 mod config;
 mod credentials;
-mod diff;
 mod document;
 mod emit;
 mod error;
@@ -24,10 +23,8 @@ mod list;
 mod lz;
 mod metastore;
 mod partition;
-mod profile;
 mod proxy;
 mod render;
-mod rows;
 mod sample;
 mod schema;
 mod setup;
@@ -61,7 +58,6 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    Diff(diff::DiffArgs),
     #[command(
         about = help::LZ_ABOUT,
         long_about = help::LZ_LONG_ABOUT,
@@ -122,13 +118,6 @@ enum Command {
         after_long_help = help::SAMPLE_AFTER
     )]
     Sample(sample::SampleArgs),
-    #[command(
-        about = help::PROFILE_ABOUT,
-        long_about = help::PROFILE_LONG_ABOUT,
-        after_help = help::PROFILE_AFTER,
-        after_long_help = help::PROFILE_AFTER
-    )]
-    Profile(profile::ProfileArgs),
     #[command(
         about = help::SUMMARIZE_ABOUT,
         long_about = help::SUMMARIZE_LONG_ABOUT,
@@ -222,18 +211,11 @@ impl Command {
             Command::Compression(args) => compression::run(&args),
             Command::TableFile(args) => table_file::run(&args),
             Command::Sample(args) => sample::run(&args),
-            Command::Profile(args) => profile::run(&args),
             Command::Skill(args) => skill::run(&args),
             Command::Summarize(args) => summarize::run(&args),
             Command::Format(args) => run_future(format::run(&args)),
             Command::List(args) => list::run(config, &args),
             Command::Get(args) => get::run(config, &args),
-            Command::Diff(args) => {
-                run_remote(
-                    config,
-                    |_, lake| async move { diff::run(&lake, &args).await },
-                )
-            }
             Command::Bytemass(args) => run_remote(config, |workspace, lake| async move {
                 bytemass::run(&lake, &workspace, &args).await
             }),
@@ -266,14 +248,12 @@ impl Command {
     /// resource verbs above never reach it.
     fn fixed_name(&self) -> &'static str {
         match self {
-            Command::Diff(_) => "diff",
             Command::Lz(_) => "lz",
             Command::Compression(_) => "compression",
             Command::Bytemass(_) => "bytemass",
             Command::Format(_) => "format",
             Command::TableFile(_) => "table-file",
             Command::Download(_) => "download",
-            Command::Profile(_) => "profile",
             Command::Skill(_) => "skill",
             Command::Setup(_) => "setup",
             Command::Proxy(_) => "proxy",

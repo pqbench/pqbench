@@ -11,7 +11,7 @@ tidyings; this page covers structure.
   speaks to no service, so it compiles in under a second. `pqbench` re-exports
   it as `pqbench::v1`.
 - `crates/pqbench-parquet` — the local work: a footer's byte masses, page
-  compression, the lint rules, a decoded profile. No network, no object store,
+  compression, and the lint rules. No network, no object store,
   no Delta, no Iceberg, so a change to a lint rule rebuilds one small crate.
   `pqbench` re-exports its modules at the same paths.
 - `crates/pqbench` — the library's remote half: command implementations that
@@ -34,8 +34,8 @@ The walk's resource commands (`metastore`, `catalog`, `schema`, `table`,
 `file`) are folders — one per resource, with a subcommand folder per verb. The
 `credentials` folder is the vending implementation a storage level calls, not a
 walk stage. The measurement commands (`bytemass`, `compression`, `lz`) keep an
-`api.rs` and split the implementation across named modules; `profile`, `diff`,
-and `skill` are single modules, and `summarize` is a small folder;
+`api.rs` and split the implementation across named modules; `skill` is a
+single module, and `summarize` is a small folder;
 the library's `viz` renders the HTML page. The shared support (`report`, `mass`, `stats`, `time`, `config`,
 `dialect`, `http`, `capability`, `codecs`) sits at the crate root. The
 CLI adds the credential resolution (`credentials.rs`) and the proxy
@@ -54,7 +54,7 @@ crates/pqbench/src/
     <crate>/impl/<module>.rs
 
 crates/pqbench-parquet/src/
-  lint/, compression/, profile.rs, codecs.rs, mass.rs, diff.rs
+  lint/, compression/, codecs.rs, mass.rs
   footer.rs, pages.rs, bytemass/
 ```
 
@@ -166,8 +166,7 @@ script's whole process group.
 ## Serialization
 
 - The documents commands exchange are the CLI's communication language: the
-  resource types live in `pqbench::v1` (the profile record is
-  `pqbench::profile::ColumnProfile`), and the CLI renders them.
+  resource types live in `pqbench::v1`, and the CLI renders them.
 - Library commands take and return those resources; presentation stays in the
   CLI.
 - The CLI parses an input document, calls one command function, and formats the

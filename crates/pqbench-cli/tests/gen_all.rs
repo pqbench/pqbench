@@ -30,17 +30,11 @@ mod gen_docs_reference_authentication;
 #[path = "gen_docs_reference_configuration.rs"]
 mod gen_docs_reference_configuration;
 
-#[path = "gen_docs_reference_diff.rs"]
-mod gen_docs_reference_diff;
-
 #[path = "gen_docs_reference_documents.rs"]
 mod gen_docs_reference_documents;
 
 #[path = "gen_docs_reference_format.rs"]
 mod gen_docs_reference_format;
-
-#[path = "gen_docs_reference_profile.rs"]
-mod gen_docs_reference_profile;
 
 #[path = "gen_docs_reference_skill.rs"]
 mod gen_docs_reference_skill;

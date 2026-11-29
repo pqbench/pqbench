@@ -12,7 +12,7 @@ fn a_pqbench_record_is_ndjson() {
     assert!(is_ndjson(
         r#"{"kind":"pqbench.bytemass","version":1,"event":"begin"}"#
     ));
-    assert!(is_ndjson(r#"  {"kind":"pqbench.profile","event":"end"}"#));
+    assert!(is_ndjson(r#"  {"kind":"pqbench.bytemass","event":"end"}"#));
 }
 
 #[test]

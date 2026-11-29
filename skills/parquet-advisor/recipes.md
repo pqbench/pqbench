@@ -66,8 +66,8 @@ columns.
 
 ### Representation (ingest-time, not a codec)
 
-These are ingest decisions; confirm the current storage with `profile`
-(`physical_kind`, `length_*`, `top_values`) and `bytemass` mass.
+These are ingest decisions; confirm the current storage with `bytemass` mass,
+encoding, and its first/last values.
 
 | Observation | Ingest change |
 | --- | --- |

@@ -1,4 +1,4 @@
-//! pqbench-parquet: the local Parquet work — measure, compress, lint, profile.
+//! pqbench-parquet: the local Parquet work — measure, compress, lint.
 //!
 //! One file, no network. Everything here reads bytes that are already on the
 //! machine: a footer, a page, a column chunk. The remote half of `pqbench`
@@ -19,14 +19,12 @@ pub mod bench;
 pub mod bytemass;
 pub mod codecs;
 pub mod compression;
-pub mod diff;
 pub mod footer;
 pub mod lint;
 pub mod lz;
 pub mod mass;
 pub mod pages;
 pub mod price;
-pub mod profile;
 pub mod report;
 pub mod stats;
 pub mod text;

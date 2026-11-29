@@ -5,7 +5,6 @@ This document contains the help content for the `pqbench` command-line program.
 **Command Overview:**
 
 * [`pqbench`↴](#pqbench)
-* [`pqbench diff`↴](#pqbench-diff)
 * [`pqbench lz`↴](#pqbench-lz)
 * [`pqbench compression`↴](#pqbench-compression)
 * [`pqbench bytemass`↴](#pqbench-bytemass)
@@ -32,7 +31,6 @@ This document contains the help content for the `pqbench` command-line program.
 * [`pqbench list partition-suggestions`↴](#pqbench-list-partition-suggestions)
 * [`pqbench sample`↴](#pqbench-sample)
 * [`pqbench sample files`↴](#pqbench-sample-files)
-* [`pqbench profile`↴](#pqbench-profile)
 * [`pqbench summarize`↴](#pqbench-summarize)
 * [`pqbench summarize columns`↴](#pqbench-summarize-columns)
 * [`pqbench summarize partition-versions`↴](#pqbench-summarize-partition-versions)
@@ -43,8 +41,8 @@ This document contains the help content for the `pqbench` command-line program.
 ## `pqbench`
 
 pqbench measures how Parquet files spend bytes (bytemass), how well codecs
-compress them (lz, compression), what a Delta or Iceberg table's files hold
-(list files), and what a decoded row sample holds (profile).
+compress them (lz, compression), and what a Delta or Iceberg table's files
+hold (list files).
 Commands compose on pipes: each writes a resource the next command reads.
 
 ```text
@@ -81,7 +79,6 @@ Examples:
   pqbench list tables | pqbench get table
   pqbench lz file.bin -c zstd@3 --samples 10
   pqbench compression data.parquet --per-column
-  pqbench profile data.parquet --columns 'text' --top 5
   pqbench list suggestions data.parquet | pqbench get suggestion data.parquet
   pqbench skill parquet-advisor
   pqbench list catalogs | pqbench format
@@ -100,7 +97,6 @@ Documents:
   Blob                   one file's storage facts (list columns)
   Column                 one file column and its byte mass (list columns)
   ColumnMass             one table column's estimated mass (summarize columns)
-  ColumnProfile          one column's profile (profile | format)
   Suggestion             one storage suggestion (list suggestions / list partition-suggestions / get suggestion)
   pqbench.skill          name + description (pqbench skill with no args)
 ```
@@ -163,7 +159,6 @@ Format skills (read these when the input is Parquet or a table):
 
 ###### **Subcommands:**
 
-* `diff` — Compare compressed column bytes from Parquet files or bytemass streams
 * `lz` — Codec sweep over raw file bytes (lzbench-style)
 * `compression` — Codec sweep over encoded Parquet pages (NONE-compressed input only)
 * `bytemass` — Per-column on-disk bytes from Parquet footers (alias for `list columns`)
@@ -173,7 +168,6 @@ Format skills (read these when the input is Parquet or a table):
 * `download` — Copy a table file's bytes to a local path
 * `list` — List a collection of the walk
 * `sample` — Keep a rate of a table's files, by size
-* `profile` — Per-column facts from a decoded row sample (nulls, NDV, entropy, runs)
 * `summarize` — Fold a stream into totals: column masses, or partition stats
 * `skill` — Print a bundled agent skill (write / DDL / compression recipes)
 * `setup` — Print the walk's environment as shell exports to eval
@@ -187,24 +181,6 @@ Format skills (read these when the input is Parquet or a table):
 * `--client-id <ID>` — service-principal OAuth client id; mints the bearer when no token is set [env: PQB_CLIENT_ID]
 * `--client-secret <SECRET>` — service-principal OAuth client secret [env: PQB_CLIENT_SECRET]
 * `--table-format <FORMAT>` — catalog dialect: unity (the default) or iceberg [env: PQB_TABLE_FORMAT]
-
-
-
-## `pqbench diff`
-
-Compare compressed column bytes from Parquet files or bytemass streams
-
-**Usage:** `pqbench diff [OPTIONS] <LEFT> <RIGHT>`
-
-
-###### **Arguments:**
-
-* `<LEFT>`
-* `<RIGHT>`
-
-###### **Options:**
-
-* `--depth <DEPTH>` — Roll up dotted physical column paths to N components (positive)
 
 
 
@@ -874,52 +850,6 @@ Keep a rate of a table's files, by size
 
 
 
-## `pqbench profile`
-
-Read up to --rows leading rows and decode every value, then report one
-column's nulls, distinct values, entropy, top values, min/max, string
-lengths, runs, and monotonicity. Unlike bytemass (footer only), this
-decodes data and reads row values; integer and number columns compare
-numerically.
-
---columns GLOB is repeatable and matches whole column names; the default
-keeps every column, and a glob matching nothing is an error. --rows is
-`all` or `first:N` (default first:8192). --top bounds top_values per
-column (default 8).
-
-One record per column, as NDJSON.
-
-**Usage:** `pqbench profile [OPTIONS] [INPUTS]...`
-
-```console no-run
-Examples:
-  pqbench profile data.parquet
-  pqbench profile data.parquet --columns 'text' --top 5
-  pqbench profile data.parquet --rows all | pqbench format
-
-See also:
-  pqbench bytemass --help  footer byte masses without decoding rows
-  pqbench compression --help  codec sweep over encoded pages
-  pqbench --help
-  docs/reference/profile.md  docs/reference/cli.md
-```
-
-###### **Arguments:**
-
-* `<INPUTS>` — parquet paths to sample
-
-###### **Options:**
-
-* `--columns <GLOB>` — column name glob, repeatable; default: every column
-* `--rows <METHOD>` — how many leading rows to read: `all` or `first:N`
-
-  Default value: `first:8192`
-* `--top <TOP>` — number of top values per column
-
-  Default value: `8`
-
-
-
 ## `pqbench summarize`
 
 Read a `list columns` stream and write one `ColumnMass` row per table column: the
@@ -993,7 +923,7 @@ document, like `--help`.
                                       write-path, table DDL, codec levels
 ```
 
-The advisor turns bytemass / profile facts into recipes
+The advisor turns bytemass facts into recipes
 (ingest settings, Iceberg/Delta/Spark/DuckDB DDL, compression level
 with pros and cons). It does not measure files.
 
@@ -1006,10 +936,8 @@ Examples:
   pqbench list catalogs | pqbench format
   pqbench skill parquet-advisor recipes
   pqbench table-file data.parquet | pqbench bytemass
-  pqbench profile data.parquet --rows first:8192
 
 See also:
-  pqbench profile --help     cheap column facts
   pqbench --help             documents
   docs/reference/skill.md  docs/reference/cli.md
 ```

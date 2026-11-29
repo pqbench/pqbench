@@ -20,13 +20,11 @@ schema.
 | `PartitionPrice` | `…/partitions/{partition}/price` | [`get partition-price`](cli.md#pqbench-get-partition-price) | humans / scripts |
 | `PartitionVersion` | `…/partitions/{partition}/versions/{etag}` | [`list partition-versions`](cli.md#pqbench-list-partition-versions) (`pqbench-driver`) | `summarize partition-versions` |
 | `PartitionStats` | `{catalog, schema or table}/partitionStats` | [`summarize partition-versions`](cli.md#pqbench-summarize-partition-versions) (`pqbench-driver`) | humans / scripts |
-| `Blob` | `blobs/{service}/{locator}` | [`bytemass`](cli.md#pqbench-bytemass) | `diff` |
-| `Column` | `blobs/{service}/{locator}/columns/{column}` | [`bytemass`](cli.md#pqbench-bytemass) | `summarize columns`, `diff` |
-| `ColumnProfile` | `blobs/{service}/{locator}/columns/{column}/profile` | [`profile`](profile.md) | humans / scripts |
+| `Blob` | `blobs/{service}/{locator}` | [`bytemass`](cli.md#pqbench-bytemass) | humans / scripts |
+| `Column` | `blobs/{service}/{locator}/columns/{column}` | [`bytemass`](cli.md#pqbench-bytemass) | `summarize columns` |
 | `Suggestion` | `blobs/{service}/{locator}/columns/{column}/suggestions/{rule}` | [`list suggestions`](cli.md#pqbench-list-suggestions), [`list partition-suggestions`](cli.md#pqbench-list-partition-suggestions), [`get suggestion`](cli.md#pqbench-get-suggestion) | `get suggestion`, humans / scripts |
 
-`profile` adds the CLI's `id` (the input path) to each `ColumnProfile` row;
-see [Profile](profile.md). The `Bytemass` value is nested in `Column.mass`; it
+The `Bytemass` value is nested in `Column.mass`; it
 has no resource name of its own. Besides the column chunk's own bytes, it
 carries the file's metadata accounting, which costs no extra read:
 `footer_bytes` (the serialized footer plus its eight-byte trailer, from the
@@ -50,13 +48,11 @@ Some commands emit a document that is not a resource: it has no addressable
 | --- | --- | --- |
 | `ReportRow` | [`lz`](cli.md#pqbench-lz), [`compression`](cli.md#pqbench-compression) | `name`, `codec`, `level`, `compress_estimate`, `decompress_estimate`, `compressed_bytes`, `uncompressed_bytes`, `ratio` |
 | `ColumnRow` | [`compression --per-column`](cli.md#pqbench-compression) | `ReportRow` fields plus `column` |
-| `ColumnDelta` | [`diff`](diff.md) | `column`, `left_bytes`, `right_bytes`, `delta_bytes`, `change_percent`, `left_values`, `right_values`, `left_bytes_per_value`, `right_bytes_per_value` |
 | `ColumnMass` | [`summarize columns`](cli.md#pqbench-summarize-columns) | `table`, `column`, `compressed_bytes`, `uncompressed_bytes`, `footer_bytes`, `unaccounted_bytes`, `value_count`, `bytes_per_value`, `compression_ratio`, `file_count`, `storage_classes`, `storage_costs` |
 | `Skill` | [`skill`](skill.md) (no arguments) | `kind: "pqbench.skill"`, `version`, `name`, `description`, `documents` |
 
-`ColumnDelta` has no `name`, so `pqb fmt` cannot place it in a table; pipe it
-to `jq` or read the JSON. A `ColumnMass` row has no name either, but its shape
-is recognized, so `pqb fmt` renders it as a table and `format --html` draws it.
+A `ColumnMass` row has no name, but its shape is recognized, so `pqb fmt`
+renders it as a table and `format --html` draws it.
 `Skill` is the one document that keeps an explicit `kind` and `version`: it is
 a listing, not a resource stream.
 
