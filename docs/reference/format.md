@@ -1,39 +1,27 @@
 # Format
 
 `format` reads an NDJSON stream on standard input. By default it renders one
-table per record kind; `--html` draws a `summarize columns` stream as a static
-treemap page on standard output. No other input is supported for `--html`.
+table per record kind; `--html` draws one file's `bytemass` (`list columns`)
+stream as a static column treemap page on standard output.
 
 ```console run delta
-$ pqb table-file examples/quickstart.parquet \
->   | pqb list columns \
->   | pqb summarize columns \
->   | pqb fmt
-table                     column  bytes  values  bytes/value  ratio  files  class  $/month
-------------------------  ------  -----  ------  -----------  -----  -----  -----  -------
-local.quickstart.parquet  id        102       8        12.75   1.00      1
-local.quickstart.parquet  year       68       8         8.50   1.00      1
-$ pqb table-file examples/quickstart.parquet \
->   | pqb list columns \
->   | pqb summarize columns \
->   | pqb format --html > /tmp/report.html
-$ cat docker/e2e-lakehouse/table.ndjson \
->   | pqb list files \
->   | pqb list columns \
->   | pqb summarize columns \
->   | pqb format --html > /tmp/report.html
+$ pqb table-file examples/quickstart.parquet | pqb bytemass | pqb format
+column  type   codec         encoding  bytes  dict bytes  bytes/row  values
+------  -----  ------------  --------  -----  ----------  ---------  ------
+id      INT64  UNCOMPRESSED  dict        102          80      12.75       8
+year    INT32  UNCOMPRESSED  dict         68          46       8.50       8
+$ pqb table-file data/samples/delta_byte_array.parquet | pqb bytemass | pqb format --html > /tmp/report.html
+$ cat docker/e2e-lakehouse/table.ndjson | pqb ls files | pqb bytemass | pqb format --html > /tmp/report.html
 ```
 
 Open `/tmp/report.html` in a browser; no server is needed. The page embeds the
-rows and loads the d3 modules it uses from a CDN.
+file's records and loads the d3 modules it uses from a CDN.
 
 ```mermaid
 flowchart LR
-    files[Parquet / table files] --> columns[pqb list columns]
-    columns --> stream["Blob + Column lines"]
-    stream --> summarize[pqb summarize columns]
-    summarize --> rows["ColumnMass rows"]
-    rows --> format[pqb format --html]
+    file[Parquet / TableFile] --> bytemass[pqb bytemass]
+    bytemass --> stream["Blob + Column lines"]
+    stream --> format[pqb format --html]
     format --> html[report.html]
 ```
 
@@ -41,10 +29,9 @@ flowchart LR
 
 Without `--html`, the stream becomes tables: one section per record kind,
 columns from the curated type, and any record the type cannot hold rendered
-from its own keys. A `ColumnMass` row has no `name`, so its shape places it in
-a column-mass table: the table, the column, its bytes and values, bytes per
-value, compression ratio, files, storage class, and monthly cost. A record with
-no name and no summarized columns is not table data.
+from its own keys. A record without a string `name` is skipped. A `Blob` record
+is structural — it exists so the next stage can read storage — so it is not a
+table row; its `Column` records are.
 
 ```console run
 $ pqb table-file examples/quickstart.parquet | pqb list columns | pqb format
@@ -56,50 +43,40 @@ year    INT32  UNCOMPRESSED  dict         68          46       8.50       8
 
 ## HTML
 
-The page opens one level at a time:
+`--html` reads one file's `bytemass` stream: a `Blob` record and its `Column`
+records. It draws a flat column treemap — one cell per column, sized by its
+on-disk bytes. The heading shows how many columns the file has, their total
+compressed bytes, the file's compression ratio when every column reported
+uncompressed bytes, and its row count. A cell's label shows the column name and
+`humanBytes · ratio · B/row`; hovering shows the column's codec, physical type,
+and value count. There is no drilldown: the page is one file.
 
-1. catalogs, sized by the on-disk bytes of their tables;
-2. a catalog's schemas;
-3. a schema's tables;
-4. a table's columns, also labelled with bytes per row.
-
-Every level's cell shows its compression ratio, uncompressed bytes over
-compressed bytes (7.5×, not the compressed fraction the codec benchmarks
-report), summed over the rows below it. The table cell counts the files of its
-widest column; a row cannot carry the table's distinct file count, and the files
-themselves are not drawn, because one table can carry thousands.
-
-Click a cell to descend; the breadcrumb walks back up, and the hash keeps the
-level, so a link can point at one. When a row carries a storage class, each
-cell shows the estimated monthly S3 storage cost next to its bytes: an absent
-class on S3 is STANDARD, a row's classes add, Intelligent-Tiering is a range
-over its access sub-tiers, and local files are not priced. No build step, no npm, no local
-server.
+A stream that names more than one file, carries a record that is not a `Blob`
+or `Column`, or has no columns fails before a page is written, so a pipeline
+that skipped `bytemass` is told what to run.
 
 ## Whole metastore
 
-`make dbx-walk` runs the walk twice against the live workspace and ends here:
-once through Unity Catalog, once through Iceberg REST for the same catalog. The
-catalog levels cover every catalog; the table levels cover the one catalog the
-principal may read outside compute (`PQB_WALK_CATALOG`, default `pqbench_ext`).
-Both passes must fold to the same rows, and the script fails when the two
-summaries differ.
+`make dbx-walk` runs the walk against the live workspace and ends with the
+column table and one file's treemap page: once through Unity Catalog, once
+through Iceberg REST for the same catalog. The catalog levels cover every
+catalog; the table levels cover the one catalog the principal may read outside
+compute (`PQB_WALK_CATALOG`, default `pqbench_ext`). Both passes must emit the
+same measured columns, and the script fails when they differ.
 
 ```console no-run
 $ pqb list catalogs \
 >   | pqb list schemas \
 >   | pqb list tables \
 >   | jq -c 'select(.name | startswith("catalogs/pqbench_ext/"))' \
->   | pqb get table | pqb list files | pqb list columns \
->   | pqb summarize columns | pqb format --html > /tmp/metastore.html
+>   | pqb get table | pqb ls files | pqb list columns | pqb format
 ```
 
 One live run: 5 catalogs and 36 schemas (412 table refs); the `pqbench_ext`
 refs (120) narrowed by the `jq` filter to 91 tables in 11 schemas, 224 files,
-and 12,995 `Blob` and `Column` records folded into 1,726 `ColumnMass` rows on a
-434 KB page. The rows total 19,647,713,732 bytes against
-19,651,902,193 on disk; the difference is Parquet footer and metadata, which no
-column owns.
+and 12,995 `Blob` and `Column` records rendered as one table. The columns
+total 19,647,713,732 bytes against 19,651,902,193 on disk; the difference is
+Parquet footer and metadata, which no column owns.
 
 The other catalogs stop before storage: `samples` refuses `EXTERNAL USE SCHEMA`
 to the walk's principal, `dbx_samples` is Databricks default storage, and

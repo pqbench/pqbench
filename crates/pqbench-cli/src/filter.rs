@@ -1,4 +1,4 @@
-//! Synchronous Unix filters: `parents`, `map`, and `drive`.
+//! Synchronous Unix filters: `values`, `parents`, `map`, and `drive`.
 //!
 //! Commands that read no network run directly on standard input's lines and
 //! standard output's buffer, with no Tokio streams or tasks.
@@ -11,6 +11,26 @@ use serde_json::Value;
 use crate::emit::Emitter;
 use crate::stdin::is_stream;
 use crate::CliError;
+
+/// Standard input's NDJSON values, failing immediately when stdin is not a
+/// stream. A blank line says nothing and is skipped.
+pub(crate) fn values(
+    command: &'static str,
+) -> Result<impl Iterator<Item = Result<Value, CliError>>, CliError> {
+    if !is_stream() {
+        return Err(format!("{command} reads NDJSON records on standard input").into());
+    }
+    Ok(BufReader::new(io::stdin())
+        .lines()
+        .filter_map(move |line| match line {
+            Ok(line) if line.trim().is_empty() => None,
+            Ok(line) => Some(
+                serde_json::from_str::<Value>(&line)
+                    .map_err(|error| format!("{command} reads NDJSON records: {error}").into()),
+            ),
+            Err(error) => Some(Err(error.into())),
+        }))
+}
 
 /// Read `M` records from standard input, failing immediately when stdin is not
 /// a stream.

@@ -10,7 +10,6 @@ mod catalog;
 mod compression;
 mod config;
 mod credentials;
-mod document;
 mod emit;
 mod error;
 mod file;
@@ -205,7 +204,7 @@ impl Command {
             Command::Sample(args) => sample::run(&args),
             Command::Skill(args) => skill::run(&args),
             Command::Summarize(args) => summarize::run(&args),
-            Command::Format(args) => run_future(format::run(&args)),
+            Command::Format(args) => format::run(&args),
             Command::List(args) => list::run(config, &args),
             Command::Get(args) => get::run(config, &args),
             Command::Bytemass(args) => run_remote(config, |workspace, lake| async move {

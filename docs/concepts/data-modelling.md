@@ -22,7 +22,7 @@ A resource is addressable: it has a `name`, one canonical parent, and
 `Get`/`List`. A value type has no identity and is carried inside a resource —
 `FileStats` in a `TableFile`, `DeclaredColumn` in a
 `Table`. A document is neither: it is the body of a custom method's request or
-response, such as a `ReportRow` or a `ColumnMass`.
+response, such as a `ReportRow` or a `ColumnRow`.
 
 ## Names
 

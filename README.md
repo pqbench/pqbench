@@ -51,8 +51,7 @@ $ pqb ls catalogs \
     | pqb get table \
     | pqb ls files \
     | pqb bytemass \
-    | pqb summarize columns \
-    | pqb format --html > /tmp/report.html
+    | pqb fmt
 ```
 
 Read it left to right:
@@ -77,8 +76,11 @@ Read it left to right:
   resolves each snapshot and writes its active files, one `TableFile` per line.
 - `bytemass` reads each file's footer and prints the on-disk bytes per column,
   the table in [bytemass](#bytemass). In a pipe it streams
-  `Blob` and `Column` NDJSON instead; `pqb summarize columns` estimates each
-  table column's mass and `pqb format --html` draws that as a treemap.
+  `Blob` and `Column` NDJSON instead; `pqb fmt` renders the columns as a table
+  and `pqb format --html` draws one file's stream as a treemap. For a whole
+  warehouse, `pqbench-driver` writes one result per partition and
+  `summarize partition-versions` rolls them up across catalogs, schemas, and
+  tables.
 
 A ref the catalog will not vend a lease for — a view, a system table, a table on
 Databricks default storage — is dropped with the cause on standard error, and
@@ -292,35 +294,14 @@ vended lease on the file record) supplies storage access:
 $ pqb table-file s3://bucket/table/part-0.parquet | AWS_PROFILE=analytics pqb bytemass | pqb fmt
 ```
 
-### summarize columns
-
-Fold the `list columns` stream into one `ColumnMass` row per table column: weighted
-bytes, values, file count, storage classes, and the monthly S3 cost.
-
-```console no-run
-$ pqb table-file data/samples/delta_byte_array.parquet | pqb list columns | pqb summarize columns
-```
-
 ### format --html
 
-Draw a `summarize columns` document as a static HTML treemap — no server, no
-build step.
+Draw one file's `bytemass` (`list columns`) stream as a static HTML column
+treemap — no server, no build step.
 
 ```console run delta
-$ pqb table-file data/samples/delta_byte_array.parquet | pqb list columns | pqb summarize columns | pqb fmt
-table                           column                 bytes  values  bytes/value  ratio  files  class  $/month
-------------------------------  ---------------------  -----  ------  -----------  -----  -----  -----  -------
-local.delta_byte_array.parquet  c_birth_country         9599    1000         9.60   1.00      1
-local.delta_byte_array.parquet  c_customer_id           8248    1000         8.25   1.00      1
-local.delta_byte_array.parquet  c_email_address        27763    1000        27.76   1.00      1
-local.delta_byte_array.parquet  c_first_name            6595    1000         6.59   1.00      1
-local.delta_byte_array.parquet  c_last_name             6955    1000         6.96   1.00      1
-local.delta_byte_array.parquet  c_last_review_date      3511    1000         3.51   1.00      1
-local.delta_byte_array.parquet  c_login                   42    1000         0.04   1.00      1
-local.delta_byte_array.parquet  c_preferred_cust_flag   1220    1000         1.22   1.00      1
-local.delta_byte_array.parquet  c_salutation            3362    1000         3.36   1.00      1
-$ pqb table-file data/samples/delta_byte_array.parquet | pqb list columns | pqb summarize columns | pqb format --html > /tmp/report.html
-$ cat docker/e2e-lakehouse/table.ndjson | pqb ls files | pqb list columns | pqb summarize columns | pqb format --html > /tmp/report.html
+$ pqb table-file data/samples/delta_byte_array.parquet | pqb bytemass | pqb format --html > /tmp/report.html
+$ cat docker/e2e-lakehouse/table.ndjson | pqb ls files | pqb bytemass | pqb format --html > /tmp/report.html
 ```
 
 The page lands at `/tmp/report.html`. Open it in a browser.

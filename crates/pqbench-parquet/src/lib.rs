@@ -22,7 +22,6 @@ pub mod compression;
 pub mod footer;
 pub mod lint;
 pub mod lz;
-pub mod mass;
 pub mod pages;
 pub mod price;
 pub mod report;

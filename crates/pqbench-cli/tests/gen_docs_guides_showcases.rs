@@ -14,7 +14,7 @@ fn where_the_bytes_go() {
 #[test]
 fn where_the_bytes_go_2() {
     // where_the_bytes_go_2, from line 47
-    support::run("pqb table-file crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet | pqb list columns | pqb summarize columns | pqb format --html > /tmp/reddit.html", 48, None);
+    support::run("pqb table-file crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet | pqb bytemass | pqb format --html > /tmp/reddit.html", 48, None);
 }
 
 #[rustfmt::skip]

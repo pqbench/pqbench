@@ -16,8 +16,7 @@ $ pqb ls catalogs \
     | pqb get table \
     | pqb ls files \
     | pqb list columns \
-    | pqb summarize columns \
-    | pqb format --html > page.html
+    | pqb format > columns.txt
 ```
 
 The walk narrows to a catalog whose tables are externally readable. A ref the
@@ -44,7 +43,8 @@ fixture: `pqbench_ext`, whose external Delta tables on customer S3 are the
 synthetic `events`/`sales`/`reference` plus real sample data copied server-side
 from `dbx_samples` (`scripts/dbx-ext/`). `scripts/dbx-walk.sh` runs the whole
 walk through Unity Catalog and again through Iceberg REST, prints each level's
-record count, checks that both summaries agree, and ends with the treemap page
+record count, checks that both dialects agree on the measured columns, and ends
+with the column table and one file's treemap page
 (the `dbx-walk` CI job); `make dbx-e2e`
 runs the live correctness e2e from Python (`scripts/dbx_e2e.py`), and
 `make lakehouse` drives the compose stand for the file-level commands.
