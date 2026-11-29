@@ -24,7 +24,7 @@ pub(crate) struct ProfileArgs {
     top: u32,
 }
 
-pub(crate) async fn run(args: &ProfileArgs) -> Result<(), CliError> {
+pub(crate) fn run(args: &ProfileArgs) -> Result<(), CliError> {
     if args.inputs.is_empty() {
         return Err("profile needs parquet files".into());
     }
@@ -43,13 +43,12 @@ pub(crate) async fn run(args: &ProfileArgs) -> Result<(), CliError> {
                     name: format!("{blob}/columns/{}/profile", column.column),
                     id: input.clone(),
                     profile: column.clone(),
-                })
-                .await?
+                })?
                 .is_break()
             {
                 break 'inputs;
             }
         }
     }
-    emit.finish().await
+    emit.finish()
 }

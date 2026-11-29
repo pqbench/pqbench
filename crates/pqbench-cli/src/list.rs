@@ -28,43 +28,64 @@ enum ListCollection {
     PartitionVersions(crate::partition::version::ListArgs),
     /// List a file's columns and their byte masses (Table-file refs on stdin)
     Columns(crate::bytemass::BytemassArgs),
-    /// List potential storage suggestions for each local blob (PATHs, or Table-file refs on stdin)
+    /// List potential storage suggestions for one local Parquet file
     Suggestions(crate::lint::SuggestionsArgs),
+    /// List storage suggestions from each partition's metadata (Partition records on stdin)
+    PartitionSuggestions,
 }
 
 /// List a collection: the walk's list verb.
-pub(crate) async fn run(
-    workspace: &pqbench::Workspace,
-    lake: &pqbench::Lake,
-    args: &ListArgs,
-) -> Result<(), CliError> {
+pub(crate) fn run(config: pqbench::Config, args: &ListArgs) -> Result<(), CliError> {
     match &args.collection {
-        ListCollection::Catalogs(args) => crate::catalog::list::run(workspace, args).await,
-        ListCollection::Schemas(args) => crate::schema::list::run(workspace, args).await,
-        ListCollection::Tables(args) => crate::table::list::run(workspace, args).await,
-        ListCollection::Files(args) => crate::file::list::run(lake, workspace, args).await,
+        ListCollection::Suggestions(args) => crate::lint::run(args),
+        ListCollection::PartitionSuggestions => crate::lint::partition_suggestions(),
+        ListCollection::Catalogs(args) => crate::run_remote(config, |workspace, _| async move {
+            crate::catalog::list::run(&workspace, args).await
+        }),
+        ListCollection::Schemas(args) => crate::run_remote(config, |workspace, _| async move {
+            crate::schema::list::run(&workspace, args).await
+        }),
+        ListCollection::Tables(args) => crate::run_remote(config, |workspace, _| async move {
+            crate::table::list::run(&workspace, args).await
+        }),
+        ListCollection::Files(args) => crate::run_remote(config, |workspace, lake| async move {
+            crate::file::list::run(&lake, &workspace, args).await
+        }),
         ListCollection::Partitions(args) => {
-            crate::partition::list::run(lake, workspace, args).await
+            crate::run_remote(config, |workspace, lake| async move {
+                crate::partition::list::run(&lake, &workspace, args).await
+            })
         }
-        ListCollection::PartitionVersions(args) => crate::partition::version::run(args).await,
-        ListCollection::Columns(args) => crate::bytemass::run(lake, workspace, args).await,
-        ListCollection::Suggestions(args) => crate::lint::run(args).await,
+        ListCollection::PartitionVersions(args) => crate::run_remote(config, |_, _| async move {
+            crate::partition::version::run(args).await
+        }),
+        ListCollection::Columns(args) => crate::run_remote(config, |workspace, lake| async move {
+            crate::bytemass::run(&lake, &workspace, args).await
+        }),
+    }
+}
+
+impl ListCollection {
+    /// The collection's name, used in configuration errors.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Catalogs(_) => "list catalogs",
+            Self::Schemas(_) => "list schemas",
+            Self::Tables(_) => "list tables",
+            Self::Files(_) => "list files",
+            Self::Partitions(_) => "list partitions",
+            Self::PartitionVersions(_) => "list partition-versions",
+            Self::Columns(_) => "list columns",
+            Self::Suggestions(_) => "list suggestions",
+            Self::PartitionSuggestions => "list partition-suggestions",
+        }
     }
 }
 
 impl ListArgs {
     /// The command's name, used in configuration errors.
     pub(crate) fn name(&self) -> &'static str {
-        match self.collection {
-            ListCollection::Catalogs(_) => "list catalogs",
-            ListCollection::Schemas(_) => "list schemas",
-            ListCollection::Tables(_) => "list tables",
-            ListCollection::Files(_) => "list files",
-            ListCollection::Partitions(_) => "list partitions",
-            ListCollection::PartitionVersions(_) => "list partition-versions",
-            ListCollection::Columns(_) => "list columns",
-            ListCollection::Suggestions(_) => "list suggestions",
-        }
+        self.collection.name()
     }
 
     /// Whether the collection reads a catalog: the storage-only level

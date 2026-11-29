@@ -1,27 +1,27 @@
-//! `lint::decode`: the raw Parquet mechanism behind a lint sample.
+//! `lint::decode`: the in-memory Parquet sample behind a lint run.
 //!
-//! This module reads one file's footer and its representative row group; it
-//! decodes cells for every physical type a rule prices, and page-reading rules
-//! reread the raw pages from here. It decides nothing about what a column
-//! should be: the rules ([`super::RULES`]) and the suggestion policy
-//! ([`super::suggestions`], [`super::verify`]) work on the sample this module
-//! reports.
+//! This module parses one in-memory Parquet file's footer and optional offset
+//! index once, then decodes individual column chunks or raw pages from its
+//! representative row group on demand. It decides nothing about what a column
+//! should be: the rules ([`super::RULES`]) and [`super::Linter`] work on the
+//! sample this module reports.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::sync::Arc;
 
+use bytes::Bytes;
 use parquet::basic::Encoding;
 use parquet::column::reader::ColumnReader;
 use parquet::data_type::{ByteArray, FixedLenByteArrayType};
-use parquet::file::metadata::{
-    ColumnChunkMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader,
-};
-use parquet::file::reader::{FileReader, RowGroupReader, SerializedFileReader};
+use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
+use parquet::file::properties::ReaderProperties;
+use parquet::file::reader::RowGroupReader;
+use parquet::file::serialized_reader::SerializedRowGroupReader;
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::ColumnDescriptor;
 
 use crate::column::read_cells;
-use crate::footer::{chunk_dictionary, read_options, ChunkDictionary, Error as ParquetError};
+use crate::footer::{chunk_dictionary, parse_bytes, ChunkDictionary};
 
 use super::{ColumnValues, Error};
 
@@ -51,7 +51,7 @@ pub(super) enum DecodedCells {
 
 impl DecodedCells {
     /// The cells in the shape the rules read.
-    fn values(&self) -> ColumnValues<'_> {
+    pub(super) fn values(&self) -> ColumnValues<'_> {
         match self {
             Self::None => ColumnValues::None,
             Self::Bytes(cells) => ColumnValues::ByteArray(cells),
@@ -59,6 +59,19 @@ impl DecodedCells {
             Self::Int64(cells) => ColumnValues::Int64(cells),
             Self::Float(cells) => ColumnValues::Float(cells),
             Self::Double(cells) => ColumnValues::Double(cells),
+        }
+    }
+
+    /// The cells `values` holds, owned: how a rule test builds a sample.
+    #[cfg(test)]
+    pub(super) fn from_values(values: ColumnValues<'_>) -> Self {
+        match values {
+            ColumnValues::None => Self::None,
+            ColumnValues::ByteArray(cells) => Self::Bytes(cells.to_vec()),
+            ColumnValues::Int32(cells) => Self::Int32(cells.to_vec()),
+            ColumnValues::Int64(cells) => Self::Int64(cells.to_vec()),
+            ColumnValues::Float(cells) => Self::Float(cells.to_vec()),
+            ColumnValues::Double(cells) => Self::Double(cells.to_vec()),
         }
     }
 
@@ -71,7 +84,7 @@ impl DecodedCells {
     }
 }
 
-/// One requested column's representative row group chunk.
+/// One column's representative row group chunk.
 #[derive(Default)]
 pub(super) struct DecodedColumn {
     /// One cell per row of the group, in the leaf's physical shape.
@@ -100,54 +113,107 @@ impl DecodedColumn {
     }
 }
 
-/// The representative row group's whole chunks for the requested scalar leaves.
-pub(super) struct DecodedLeaves {
-    /// Per requested column: its chunk from the representative row group.
-    pub(super) columns: Vec<DecodedColumn>,
-    pub(super) coverage: Coverage,
-    /// The representative row group's index, or zero when the file has none.
-    pub(super) row_group: usize,
+/// One in-memory Parquet file, with its footer and optional offset index parsed
+/// once and its representative row group selected.
+pub(crate) struct ParquetSample {
+    bytes: Arc<Bytes>,
+    metadata: ParquetMetaData,
+    reader_properties: Arc<ReaderProperties>,
+    leaf_index: HashMap<String, usize>,
+    row_group: Option<usize>,
+    coverage: Coverage,
 }
 
-/// Decode the file's one representative row group for the requested leaf
-/// columns, directly from their column chunks. Values are decoded for every
-/// physical type a rule prices (`BOOLEAN` and `INT96` excluded: no rule
-/// re-encodes them from this sample), and only for scalar leaves: a repeated
-/// leaf's page and footer facts are recorded without decoding its nested
-/// values, because the rules that read those facts (a codec, a footer bound)
-/// need only the chunk's bytes. Unselected columns are never read.
-pub(super) fn decode_leaves(path: &Path, leaves: &[String]) -> Result<DecodedLeaves, Error> {
-    let file = std::fs::File::open(path).map_err(ParquetError::Io)?;
-    let reader = SerializedFileReader::new_with_options(file, read_options())?;
-    let metadata = reader.metadata();
-    let schema = metadata.file_metadata().schema_descr();
-    let leaf_index: HashMap<String, usize> = schema
-        .columns()
-        .iter()
-        .enumerate()
-        .map(|(at, descr)| (descr.path().string(), at))
-        .collect();
-    let Some(row_group) = representative_row_group(metadata) else {
-        return Ok(DecodedLeaves {
-            columns: leaves.iter().map(|_| DecodedColumn::default()).collect(),
-            coverage: Coverage::default(),
-            row_group: 0,
-        });
-    };
-    let group = reader.get_row_group(row_group)?;
-    let row_count = usize::try_from(group.metadata().num_rows()).unwrap_or(0);
-    let mut columns = Vec::with_capacity(leaves.len());
-    for leaf in leaves {
-        let Some(col_idx) = leaf_index.get(leaf).copied() else {
-            columns.push(DecodedColumn::default());
-            continue;
+impl ParquetSample {
+    /// Parse `bytes` once and select the representative row group. Returns the
+    /// sample and the serialized footer's byte length.
+    pub(super) fn new(bytes: Bytes) -> Result<(Self, u64), Error> {
+        let (metadata, footer_bytes) = parse_bytes(&bytes)?;
+        let schema = metadata.file_metadata().schema_descr();
+        let leaf_index: HashMap<String, usize> = schema
+            .columns()
+            .iter()
+            .enumerate()
+            .map(|(at, descr)| (descr.path().string(), at))
+            .collect();
+        let row_group = representative_row_group(&metadata);
+        let coverage = match row_group {
+            Some(at) => Coverage {
+                row_count: u64::try_from(metadata.row_group(at).num_rows()).unwrap_or(0),
+                row_group_count: 1,
+            },
+            None => Coverage::default(),
         };
+        let reader_properties = Arc::new(ReaderProperties::builder().build());
+        Ok((
+            Self {
+                bytes: Arc::new(bytes),
+                metadata,
+                reader_properties,
+                leaf_index,
+                row_group,
+                coverage,
+            },
+            footer_bytes,
+        ))
+    }
+
+    pub(super) fn metadata(&self) -> &ParquetMetaData {
+        &self.metadata
+    }
+
+    pub(super) fn coverage(&self) -> Coverage {
+        self.coverage
+    }
+
+    /// The schema leaf `leaf` names, spelled as the sample's own map spells
+    /// it, so a caller can hold it as long as the sample.
+    pub(super) fn leaf(&self, leaf: &str) -> Option<&str> {
+        self.leaf_index
+            .get_key_value(leaf)
+            .map(|(spelled, _)| spelled.as_str())
+    }
+
+    /// The schema position of the leaf named `leaf`.
+    pub(super) fn column_index(&self, leaf: &str) -> Option<usize> {
+        self.leaf_index.get(leaf).copied()
+    }
+
+    fn row_group_reader(
+        &self,
+        row_group: usize,
+    ) -> Result<SerializedRowGroupReader<'_, Bytes>, Error> {
+        SerializedRowGroupReader::new(
+            Arc::clone(&self.bytes),
+            self.metadata.row_group(row_group),
+            self.metadata.page_index_for_row_group(row_group),
+            Arc::clone(&self.reader_properties),
+        )
+        .map_err(Error::from)
+    }
+
+    /// Decode one leaf column's chunk from the representative row group.
+    ///
+    /// When `decode_cells` is `false` or the leaf is repeated, only the chunk's
+    /// footer facts are collected and no values are decoded. Returns `None`
+    /// when `leaf` is not in the file schema.
+    pub(super) fn decode_column(
+        &self,
+        leaf: &str,
+        decode_cells: bool,
+    ) -> Result<Option<DecodedColumn>, Error> {
+        let Some(col_idx) = self.leaf_index.get(leaf).copied() else {
+            return Ok(None);
+        };
+        let Some(row_group) = self.row_group else {
+            return Ok(Some(DecodedColumn::default()));
+        };
+        let group = self.row_group_reader(row_group)?;
+        let row_count = usize::try_from(group.metadata().num_rows()).unwrap_or(0);
         let meta = group.metadata().column(col_idx);
-        let descr = schema.column(col_idx);
-        // A repeated leaf's values are nested, so no rule prices them: its
-        // chunk keeps only the footer and page facts the window rules read.
-        let mut column = if descr.max_rep_level() == 0 {
-            decode_values(group.as_ref(), col_idx, &descr, row_count)?
+        let descr = self.metadata.file_metadata().schema_descr().column(col_idx);
+        let mut column = if decode_cells && descr.max_rep_level() == 0 {
+            decode_values(&group, col_idx, &descr, row_count)?
         } else {
             DecodedColumn::default()
         };
@@ -160,16 +226,93 @@ pub(super) fn decode_leaves(path: &Path, leaves: &[String]) -> Result<DecodedLea
         column.column_index = col_idx;
         column.fixed_len = fixed_len(&descr);
         column.stats_excess_bytes = stats_excess_bytes(meta);
-        columns.push(column);
+        Ok(Some(column))
     }
-    Ok(DecodedLeaves {
-        columns,
-        coverage: Coverage {
-            row_count: row_count as u64,
-            row_group_count: 1,
-        },
-        row_group,
-    })
+
+    /// The sample chunk's pages, read straight from the in-memory bytes without
+    /// decoding values.
+    pub(crate) fn chunk_pages(&self, column_index: usize) -> Result<Vec<ChunkPage>, Error> {
+        let Some(row_group) = self.row_group else {
+            return Ok(Vec::new());
+        };
+        let recorded_bytes = self.chunk_page_compressed_bytes(row_group, column_index);
+        let group = self.row_group_reader(row_group)?;
+        let mut pages = group.get_column_page_reader(column_index)?;
+        let mut read_pages = Vec::new();
+        let mut data_at = 0;
+        for page in &mut pages {
+            let page = page?;
+            let data = page.is_data_page();
+            // The offset index lists the chunk's data pages only, in file order.
+            let compressed_page_size = if data {
+                let bytes = recorded_bytes.get(data_at).copied().flatten();
+                data_at += 1;
+                bytes
+            } else {
+                None
+            };
+            read_pages.push(ChunkPage {
+                payload: page.buffer().to_vec(),
+                compressed_page_size,
+                encoding: page.encoding(),
+                data,
+            });
+        }
+        Ok(read_pages)
+    }
+
+    /// Open a typed column reader on the representative row group.
+    pub(crate) fn column_reader(&self, column_index: usize) -> Result<Option<ColumnReader>, Error> {
+        let Some(row_group) = self.row_group else {
+            return Ok(None);
+        };
+        let group = self.row_group_reader(row_group)?;
+        Ok(Some(group.get_column_reader(column_index)?))
+    }
+
+    /// Whether a chunk's own data pages fell back to `PLAIN` beside a
+    /// dictionary, when the footer records no page encoding stats to say so.
+    pub(super) fn pages_fell_back(
+        &self,
+        column_index: usize,
+        has_dictionary: bool,
+    ) -> Option<bool> {
+        if !has_dictionary {
+            return Some(false);
+        }
+        let pages = self.chunk_pages(column_index).ok()?;
+        let mut plain = false;
+        let mut dictionary = false;
+        for page in pages.iter().filter(|page| page.data) {
+            match page.encoding {
+                Encoding::PLAIN => plain = true,
+                Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => dictionary = true,
+                _ => {}
+            }
+        }
+        Some(plain && dictionary)
+    }
+
+    /// The sample chunk's data pages' on-disk bytes, page header included, as
+    /// the parsed offset index records them.
+    fn chunk_page_compressed_bytes(
+        &self,
+        row_group: usize,
+        column_index: usize,
+    ) -> Vec<Option<u64>> {
+        let Some(index) = self
+            .metadata
+            .page_index()
+            .and_then(|pages| pages.offset_index(row_group, column_index))
+        else {
+            return Vec::new();
+        };
+        index
+            .page_locations()
+            .iter()
+            .map(|location| u64::try_from(location.compressed_page_size).ok())
+            .collect()
+    }
 }
 
 /// A `FIXED_LEN_BYTE_ARRAY` leaf's value width.
@@ -193,10 +336,6 @@ fn chunk_non_null(meta: &ColumnChunkMetaData) -> u64 {
 
 /// The bytes a chunk's recorded `min_value` and `max_value` hold beyond the
 /// 64-byte length a truncating writer stops at.
-///
-/// Only variable- and fixed-length statistics can grow: an `INT32`, `INT64`,
-/// `FLOAT`, or `DOUBLE` bound is its fixed physical width. A footer without
-/// both bounds has nothing to truncate, so it reports none.
 fn stats_excess_bytes(meta: &ColumnChunkMetaData) -> u64 {
     let Some(statistics) = meta.statistics() else {
         return 0;
@@ -221,10 +360,6 @@ fn excess(len: usize) -> u64 {
 
 /// The row group whose row count is closest to the file's average, breaking
 /// ties by the lowest index.
-///
-/// One average-sized group prices a codec decision on whole values, while a
-/// short leading group or a short trailing tail group would not stand for the
-/// rest of the file.
 pub(super) fn representative_row_group(metadata: &ParquetMetaData) -> Option<usize> {
     let group_count = metadata.num_row_groups();
     if group_count == 0 {
@@ -297,123 +432,10 @@ pub(crate) struct ChunkPage {
     /// The page's on-disk size, page header included; `None` when the file
     /// records no offset index.
     pub(crate) compressed_page_size: Option<u64>,
-    /// The encoding the page's values use. A dictionary page's values are
-    /// `PLAIN`; a data page's encoding is what tells a writer's fallback from a
-    /// dictionary-encoded chunk.
+    /// The encoding the page's values use.
     pub(crate) encoding: Encoding,
     /// The page holds values: a data page, not the chunk's dictionary page.
     pub(crate) data: bool,
-}
-
-/// The sample chunk's pages, read straight from the file: the bytes a codec
-/// compresses, without decoding values.
-pub(crate) fn chunk_pages(
-    path: &Path,
-    row_group: usize,
-    column_index: usize,
-) -> Result<Vec<ChunkPage>, Error> {
-    let file = std::fs::File::open(path).map_err(ParquetError::Io)?;
-    let reader = SerializedFileReader::new(file)?;
-    let recorded_bytes =
-        chunk_page_compressed_bytes(path, reader.metadata(), row_group, column_index)?;
-    let group = reader.get_row_group(row_group)?;
-    let mut pages = group.get_column_page_reader(column_index)?;
-    let mut read_pages = Vec::new();
-    let mut data_at = 0;
-    for page in &mut pages {
-        let page = page?;
-        let data = page.is_data_page();
-        // The offset index lists the chunk's data pages only, in file order.
-        let compressed_page_size = if data {
-            let bytes = recorded_bytes.get(data_at).copied().flatten();
-            data_at += 1;
-            bytes
-        } else {
-            None
-        };
-        read_pages.push(ChunkPage {
-            payload: page.buffer().to_vec(),
-            compressed_page_size,
-            encoding: page.encoding(),
-            data,
-        });
-    }
-    Ok(read_pages)
-}
-
-/// Whether a chunk's own data pages fell back to `PLAIN` beside a dictionary,
-/// when the footer records no page encoding stats to say so.
-///
-/// A chunk with a dictionary page whose data pages include both a dictionary
-/// encoding and `PLAIN` fell back; a chunk whose data pages use only the
-/// dictionary encoding did not. `None` when the chunk has no dictionary page or
-/// its pages cannot be read.
-pub(super) fn pages_fell_back(
-    path: &Path,
-    row_group: usize,
-    column_index: usize,
-    has_dictionary: bool,
-) -> Option<bool> {
-    if !has_dictionary {
-        return Some(false);
-    }
-    let pages = chunk_pages(path, row_group, column_index).ok()?;
-    let mut plain = false;
-    let mut dictionary = false;
-    for page in pages.iter().filter(|page| page.data) {
-        match page.encoding {
-            Encoding::PLAIN => plain = true,
-            Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => dictionary = true,
-            _ => {}
-        }
-    }
-    Some(plain && dictionary)
-}
-
-/// The sample chunk's data pages' on-disk bytes, page header included, as the
-/// file's offset index records them: one entry per data page, in file order.
-///
-/// A `Page` hands back a decompressed buffer and no size of its own, and a
-/// `PageMetadata` carries no size either, so the offset index is the public
-/// source for a single page's on-disk bytes. A file that records no offset
-/// index returns an empty list: its chunk's footer bytes are then the only
-/// on-disk number known.
-fn chunk_page_compressed_bytes(
-    path: &Path,
-    metadata: &ParquetMetaData,
-    row_group: usize,
-    column_index: usize,
-) -> Result<Vec<Option<u64>>, Error> {
-    let Some(chunk) = metadata
-        .row_groups()
-        .get(row_group)
-        .and_then(|group| group.columns().get(column_index))
-    else {
-        return Ok(Vec::new());
-    };
-    if chunk.offset_index_offset().is_none() {
-        return Ok(Vec::new());
-    }
-    let file = std::fs::File::open(path).map_err(ParquetError::Io)?;
-    // A footer whose offset index cannot be read costs the page granularity,
-    // not the measurement: whole-chunk pricing stays exact.
-    let Ok(indexed) = ParquetMetaDataReader::new()
-        .with_offset_index_policy(PageIndexPolicy::Optional)
-        .parse_and_finish(&file)
-    else {
-        return Ok(Vec::new());
-    };
-    let Some(index) = indexed
-        .page_index()
-        .and_then(|pages| pages.offset_index(row_group, column_index))
-    else {
-        return Ok(Vec::new());
-    };
-    Ok(index
-        .page_locations()
-        .iter()
-        .map(|location| u64::try_from(location.compressed_page_size).ok())
-        .collect())
 }
 
 #[cfg(test)]

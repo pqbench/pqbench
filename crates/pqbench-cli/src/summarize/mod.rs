@@ -27,11 +27,15 @@ enum SummarizeCollection {
     PartitionVersions,
 }
 
-/// Summarize a collection: the walk's summary verb.
-pub(crate) async fn run(args: &SummarizeArgs) -> Result<(), CliError> {
+/// Summarize a collection: the walk's summary verb. Partition versions are
+/// folded synchronously; the column summary reads a document and needs a
+/// runtime.
+pub(crate) fn run(args: &SummarizeArgs) -> Result<(), CliError> {
     match &args.collection {
-        SummarizeCollection::Columns(args) => crate::summarize::columns::run(args).await,
-        SummarizeCollection::PartitionVersions => crate::summarize::partition_versions::run().await,
+        SummarizeCollection::Columns(args) => {
+            crate::run_future(crate::summarize::columns::run(args))
+        }
+        SummarizeCollection::PartitionVersions => crate::summarize::partition_versions::run(),
     }
 }
 

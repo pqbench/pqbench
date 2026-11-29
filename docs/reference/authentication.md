@@ -38,10 +38,11 @@ has finished (`GLACIER_IR` and GCS `ARCHIVE` are online and always readable).
 `get partition-price` HEADs the files it samples without reading them, so it
 still prices an archived partition; its `restore_required` field records
 whether any sampled file needs a restore, and a completed restore clears it.
-A command that would read the body — `bytemass`, `download`, `list
-suggestions` — fails early with an error naming the storage class and the need
-to restore, instead of paying a storage request that can only fail. An absent
-or unknown class is read as usual.
+A command that would read the body — `bytemass`, `download` — fails early with
+an error naming the storage class and the need to restore, instead of paying a
+storage request that can only fail. An absent or unknown class is read as
+usual; `list suggestions` and `get suggestion` lint a local copy, so they never
+read an archived object.
 
 ## Catalog config (Unity / Databricks / Iceberg REST)
 
@@ -278,8 +279,9 @@ The result directories are the state, and `PQB_DRIVER_STORE` points
   `{DIR}/_last_walk_time` is fresh; without it every run walks.
 - **Each partition** runs `process-partition.sh DIR PARTITION_JSON
   SAMPLE_JSON ETAG` in its own process group: it prices the partition
-  (`get partition-price`), lists its potential suggestions, then downloads the
-  sample file and runs `bytemass` and `get suggestion --local` on that copy.
+  (`get partition-price`), lists its metadata suggestions
+  (`list partition-suggestions`), then downloads the sample file and runs
+  `bytemass`, `list suggestions` and `get suggestion` on that copy.
   The three partition rules that need no file — `tombstones`, `small-files`,
   and `delete-files` — are added to the same `suggestions.ndjson`. A version
   with no live file, or whose files need a restore, stops after its price.

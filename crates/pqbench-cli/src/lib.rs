@@ -15,15 +15,14 @@ mod document;
 mod emit;
 mod error;
 mod file;
+mod filter;
 mod format;
 mod get;
 mod help;
 mod lint;
 mod list;
 mod lz;
-mod measure;
 mod metastore;
-mod parse;
 mod partition;
 mod profile;
 mod proxy;
@@ -163,11 +162,11 @@ enum Command {
 /// Parse the command line, resolve the shared configuration, and run one
 /// command.
 ///
-/// The entry point defaults `AWS_EC2_METADATA_DISABLED` before it starts the
-/// runtime (see `main.rs`); a caller that runs this itself must do the same.
-pub async fn run() -> ExitCode {
+/// The entry point defaults `AWS_EC2_METADATA_DISABLED` before a runtime starts
+/// (see `main.rs`); a caller that runs this itself must do the same.
+pub fn run() -> ExitCode {
     let cli = Cli::parse();
-    match dispatch(cli).await {
+    match dispatch(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             if e.downcast_ref::<error::Partial>().is_none() {
@@ -178,57 +177,78 @@ pub async fn run() -> ExitCode {
     }
 }
 
-/// Resolve the shared configuration and context once, then run the command.
-async fn dispatch(cli: Cli) -> Result<(), CliError> {
+/// Resolve the shared configuration once, then dispatch the command to what it
+/// needs: a local filter runs directly, a command that reads a catalog or an
+/// object store gets a new current-thread runtime.
+fn dispatch(cli: Cli) -> Result<(), CliError> {
     let config = config::resolve(
         cli.command.name(),
         &cli.config,
         cli.command.requires_endpoint(),
     )?;
-    let workspace = pqbench::Workspace::new(config)?;
-    let lake = pqbench::Lake::new(&workspace);
-    run_command(&cli.command, &workspace, &lake).await
+    cli.command.run(config)
 }
 
-/// Run one command: the levels that read only local bytes or standard input
-/// need no workspace, so they are their own group.
-async fn run_command(
-    command: &Command,
-    workspace: &pqbench::Workspace,
-    lake: &pqbench::Lake,
-) -> Result<(), CliError> {
-    match command {
-        Command::Diff(args) => diff::run(lake, args).await,
-        Command::Lz(args) => lz::run(args).await,
-        Command::Compression(args) => compression::run(args).await,
-        Command::Bytemass(args) => bytemass::run(lake, workspace, args).await,
-        Command::Format(args) => format::run(args).await,
-        Command::TableFile(args) => table_file::run(args).await,
-        Command::Sample(args) => sample::run(args).await,
-        Command::Profile(args) => profile::run(args).await,
-        Command::Summarize(args) => summarize::run(args).await,
-        Command::Skill(args) => skill::run(args),
-        catalog => run_catalog(catalog, workspace, lake).await,
-    }
+/// Run a command that reads a catalog or an object store: one new
+/// current-thread runtime, one workspace and lake, then `task`.
+pub(crate) fn run_remote<F, Fut>(config: pqbench::Config, task: F) -> Result<(), CliError>
+where
+    F: FnOnce(pqbench::Workspace, pqbench::Lake) -> Fut,
+    Fut: std::future::Future<Output = Result<(), CliError>>,
+{
+    run_future(async move {
+        let workspace = pqbench::Workspace::new(config)?;
+        let lake = pqbench::Lake::new(&workspace);
+        task(workspace, lake).await
+    })
 }
 
-/// Run a command that reads the catalog or the endpoint.
-async fn run_catalog(
-    command: &Command,
-    workspace: &pqbench::Workspace,
-    lake: &pqbench::Lake,
+/// Run one command future on a new current-thread runtime.
+pub(crate) fn run_future<F: std::future::Future<Output = Result<(), CliError>>>(
+    future: F,
 ) -> Result<(), CliError> {
-    match command {
-        Command::Get(args) => get::run(workspace, lake, args).await,
-        Command::Download(args) => file::download::run(lake, workspace, args).await,
-        Command::List(args) => list::run(workspace, lake, args).await,
-        Command::Setup(args) => setup::run(workspace, args).await,
-        Command::Proxy(args) => proxy::run(workspace, args).await,
-        local => unreachable!("{} reads no catalog", local.name()),
-    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(future)
 }
 
 impl Command {
+    /// Run the command: a local filter runs directly, a remote command gets a
+    /// current-thread runtime and a workspace.
+    fn run(self, config: pqbench::Config) -> Result<(), CliError> {
+        match self {
+            Command::Lz(args) => lz::run(&args),
+            Command::Compression(args) => compression::run(&args),
+            Command::TableFile(args) => table_file::run(&args),
+            Command::Sample(args) => sample::run(&args),
+            Command::Profile(args) => profile::run(&args),
+            Command::Skill(args) => skill::run(&args),
+            Command::Summarize(args) => summarize::run(&args),
+            Command::Format(args) => run_future(format::run(&args)),
+            Command::List(args) => list::run(config, &args),
+            Command::Get(args) => get::run(config, &args),
+            Command::Diff(args) => {
+                run_remote(
+                    config,
+                    |_, lake| async move { diff::run(&lake, &args).await },
+                )
+            }
+            Command::Bytemass(args) => run_remote(config, |workspace, lake| async move {
+                bytemass::run(&lake, &workspace, &args).await
+            }),
+            Command::Download(args) => run_remote(config, |workspace, lake| async move {
+                file::download::run(&lake, &workspace, &args).await
+            }),
+            Command::Setup(args) => run_remote(config, |workspace, _| async move {
+                setup::run(&workspace, &args).await
+            }),
+            Command::Proxy(args) => run_remote(config, |workspace, _| async move {
+                proxy::run(&workspace, &args).await
+            }),
+        }
+    }
+
     /// The command's name, used in configuration errors. The four resource
     /// verbs name the resource they read (`get table`), so they answer for
     /// themselves; every other subcommand's name is fixed.

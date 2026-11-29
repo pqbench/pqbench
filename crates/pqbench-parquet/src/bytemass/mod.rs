@@ -12,6 +12,7 @@
 
 mod collection;
 
+pub(crate) use collection::measure_metadata;
 pub use collection::{decode_tail, measure_footer, measure_stat, TailStep};
 
 use std::fmt;

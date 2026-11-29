@@ -1,10 +1,9 @@
 //! `table-file`: name storage paths as the file records the walk consumes.
 
 use clap::Args;
-use futures_util::stream::{self, StreamExt};
 use pqbench::v1;
 
-use crate::source::{drive, Records};
+use crate::filter::drive;
 use crate::CliError;
 
 /// Arguments for `table-file`.
@@ -16,14 +15,12 @@ pub(crate) struct TableFileArgs {
 }
 
 /// Emit one table-file record per path, under the `local` catalog.
-pub(crate) async fn run(args: &TableFileArgs) -> Result<(), CliError> {
-    let rows: Records<'_, v1::TableFile> =
-        stream::iter(args.paths.iter().map(|path| Ok(table_file(path)))).boxed_local();
-    drive(rows).await
+pub(crate) fn run(args: &TableFileArgs) -> Result<(), CliError> {
+    drive(args.paths.iter().map(|path| Ok(table_file(path))))
 }
 
 /// The table-file a path names: its file id, and its blob.
-pub(crate) fn table_file(path: &str) -> v1::TableFile {
+fn table_file(path: &str) -> v1::TableFile {
     let file = path
         .rsplit('/')
         .find(|segment| !segment.is_empty())

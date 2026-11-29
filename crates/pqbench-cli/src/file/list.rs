@@ -4,9 +4,9 @@ use clap::Args;
 use futures_util::TryStreamExt;
 use pqbench::v1;
 
-use crate::source::{drive, flat_map};
+use crate::source::{drive, flat_map, parents};
 use crate::time::WindowArgs;
-use crate::{parse, CliError};
+use crate::CliError;
 
 /// Arguments for `list files`.
 #[derive(Args)]
@@ -33,7 +33,7 @@ pub(crate) async fn run(
     workspace: &pqbench::Workspace,
     args: &ListArgs,
 ) -> Result<(), CliError> {
-    let parents = parse::parents::<v1::Table>("list files").await?;
+    let parents = parents::<v1::Table>("list files")?;
     let window = args.window.window();
     drive(flat_map(parents, args.fan_out, move |table: v1::Table| {
         async move {

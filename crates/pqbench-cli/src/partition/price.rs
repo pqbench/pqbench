@@ -3,8 +3,8 @@
 use clap::Args;
 use pqbench::v1;
 
-use crate::source::{drive, map};
-use crate::{parse, CliError};
+use crate::source::{drive, map, parents};
+use crate::CliError;
 
 /// Arguments for `get partition-price`.
 #[derive(Args)]
@@ -27,7 +27,7 @@ pub(crate) async fn run(
     workspace: &pqbench::Workspace,
     args: &PriceArgs,
 ) -> Result<(), CliError> {
-    let parents = parse::parents::<v1::Partition>("get partition-price").await?;
+    let parents = parents::<v1::Partition>("get partition-price")?;
     drive(map(
         parents,
         args.fan_out,

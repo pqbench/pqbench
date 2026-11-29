@@ -40,11 +40,11 @@ pub(crate) async fn run(args: &ColumnsArgs) -> Result<(), CliError> {
     }
     let mut out = Emitter::open();
     for row in &rows {
-        if out.write(row).await?.is_break() {
+        if out.write(row)?.is_break() {
             break;
         }
     }
-    out.finish().await
+    out.finish()
 }
 
 /// The column rows of the stream; a blob is structural, not a measurement.

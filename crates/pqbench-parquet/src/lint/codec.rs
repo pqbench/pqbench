@@ -10,7 +10,7 @@ use crate::codecs::Codec;
 use crate::v1;
 
 use super::control::{self, Measurement};
-use super::decode::{chunk_pages, ChunkPage};
+use super::decode::ChunkPage;
 use super::writer::Writer;
 use super::{remedy_table, ColumnSample, Error, Finding, RemedyAdvice};
 
@@ -55,7 +55,7 @@ pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
 /// Recompress the sample chunk's representative data page with zstd levels 1
 /// and 3 and price the result against the bytes that page occupies on disk.
 fn measure(sample: &ColumnSample<'_>) -> Result<Option<Measurement>, Error> {
-    let pages = chunk_pages(sample.path, sample.row_group, sample.column_index)?;
+    let pages = sample.chunk_pages()?;
     zstd_measurement(sample.chunk_compressed_bytes, &pages)
 }
 

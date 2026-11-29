@@ -27,22 +27,29 @@ enum GetResource {
     /// Read each partition's storage classes and cost (Partition records on stdin)
     #[command(long_about = crate::help::GET_PARTITION_PRICE_LONG_ABOUT)]
     PartitionPrice(crate::partition::price::PriceArgs),
-    /// Verify one column's potential suggestion (Suggestion refs on stdin)
+    /// Verify potential suggestions against one local Parquet file (Suggestion refs on stdin)
     Suggestion(crate::lint::VerifyArgs),
+}
+
+impl GetResource {
+    /// The resource's name, used in configuration errors.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Metastore(_) => "get metastore",
+            Self::Catalog(_) => "get catalog",
+            Self::Schema(_) => "get schema",
+            Self::Table(_) => "get table",
+            Self::PartitionVersion(_) => "get partition-version",
+            Self::PartitionPrice(_) => "get partition-price",
+            Self::Suggestion(_) => "get suggestion",
+        }
+    }
 }
 
 impl GetArgs {
     /// The command's name, used in configuration errors.
     pub(crate) fn name(&self) -> &'static str {
-        match self.resource {
-            GetResource::Metastore(_) => "get metastore",
-            GetResource::Catalog(_) => "get catalog",
-            GetResource::Schema(_) => "get schema",
-            GetResource::Table(_) => "get table",
-            GetResource::PartitionVersion(_) => "get partition-version",
-            GetResource::PartitionPrice(_) => "get partition-price",
-            GetResource::Suggestion(_) => "get suggestion",
-        }
+        self.resource.name()
     }
 
     /// Whether the resource needs `PQB_ENDPOINT`. Suggestions measure a local
@@ -58,20 +65,28 @@ impl GetArgs {
 }
 
 /// Read one resource: the walk's read verb.
-pub(crate) async fn run(
-    workspace: &pqbench::Workspace,
-    lake: &pqbench::Lake,
-    args: &GetArgs,
-) -> Result<(), CliError> {
+pub(crate) fn run(config: pqbench::Config, args: &GetArgs) -> Result<(), CliError> {
     match &args.resource {
-        GetResource::Metastore(args) => crate::metastore::get::run(workspace, args).await,
-        GetResource::Catalog(args) => crate::catalog::get::run(workspace, args).await,
-        GetResource::Schema(args) => crate::schema::get::run(workspace, args).await,
-        GetResource::Table(args) => crate::table::get::run(workspace, lake, args).await,
-        GetResource::PartitionVersion(args) => crate::partition::version::get(args).await,
+        GetResource::Suggestion(args) => crate::lint::verify(args),
+        GetResource::Metastore(_) => crate::run_remote(config, |workspace, _| async move {
+            crate::metastore::get::run(&workspace).await
+        }),
+        GetResource::Catalog(args) => crate::run_remote(config, |workspace, _| async move {
+            crate::catalog::get::run(&workspace, args).await
+        }),
+        GetResource::Schema(args) => crate::run_remote(config, |workspace, _| async move {
+            crate::schema::get::run(&workspace, args).await
+        }),
+        GetResource::Table(args) => crate::run_remote(config, |workspace, lake| async move {
+            crate::table::get::run(&workspace, &lake, args).await
+        }),
+        GetResource::PartitionVersion(args) => crate::run_remote(config, |_, _| async move {
+            crate::partition::version::get(args).await
+        }),
         GetResource::PartitionPrice(args) => {
-            crate::partition::price::run(lake, workspace, args).await
+            crate::run_remote(config, |workspace, lake| async move {
+                crate::partition::price::run(&lake, &workspace, args).await
+            })
         }
-        GetResource::Suggestion(args) => crate::lint::verify(args).await,
     }
 }

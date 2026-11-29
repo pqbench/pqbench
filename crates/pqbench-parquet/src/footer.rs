@@ -16,7 +16,6 @@ use parquet::file::metadata::{
     ColumnChunkMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataOptions,
     ParquetMetaDataReader,
 };
-use parquet::file::serialized_reader::{ReadOptions, ReadOptionsBuilder};
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::ColumnDescriptor;
 
@@ -86,13 +85,23 @@ fn metadata_reader() -> ParquetMetaDataReader {
         .with_metadata_options(Some(metadata_options()))
 }
 
-/// Read options for a file reader, with the same metadata decode as the footer
-/// reads above.
-pub(crate) fn read_options() -> ReadOptions {
-    let options = metadata_options();
-    ReadOptionsBuilder::new()
-        .with_encoding_stats_as_mask(options.encoding_stats_as_mask())
-        .build()
+/// An in-memory Parquet file's parsed footer (and optional offset index), with
+/// the footer's own length.
+pub(crate) fn parse_bytes(bytes: &Bytes) -> Result<(ParquetMetaData, u64), Error> {
+    let mut reader = metadata_reader();
+    reader.try_parse(bytes)?;
+    let footer_bytes = reader.metadata_size().unwrap_or(0) as u64;
+    let mut metadata = reader.finish()?;
+    // A footer whose offset index cannot be read costs page granularity, not
+    // the measurement: keep the parsed footer when the index fails.
+    let mut indexed = ParquetMetaDataReader::new_with_metadata(metadata.clone())
+        .with_offset_index_policy(PageIndexPolicy::Optional);
+    if indexed.read_page_indexes(bytes).is_ok() {
+        if let Ok(with_index) = indexed.finish() {
+            metadata = with_index;
+        }
+    }
+    Ok((metadata, footer_bytes))
 }
 
 /// A local file's parsed footer, with the file's size in bytes and the footer's

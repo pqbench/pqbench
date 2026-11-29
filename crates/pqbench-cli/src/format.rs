@@ -92,8 +92,7 @@ async fn html() -> Result<(), CliError> {
 /// The default: one table per record kind.
 async fn tables() -> Result<(), CliError> {
     const COMMAND: &str = "format";
-    let input = source::read_input(COMMAND).await?;
-    let mut records = source::records(COMMAND, input.first, input.lines);
+    let mut records = source::values(COMMAND)?;
     let mut sections: Vec<(Class, Section)> = Vec::new();
     while let Some(record) = records.next().await {
         let record = record?;

@@ -18,7 +18,7 @@ pub(crate) struct CompressionArgs {
     per_column: bool,
 }
 
-pub(crate) async fn run(args: &CompressionArgs) -> Result<(), CliError> {
+pub(crate) fn run(args: &CompressionArgs) -> Result<(), CliError> {
     let request = CompressionRequest {
         file: args.bench.file.clone(),
         codec_specs: args.bench.codec_specs.clone(),
@@ -35,11 +35,10 @@ pub(crate) async fn run(args: &CompressionArgs) -> Result<(), CliError> {
             .write(&crate::render::SweepRow {
                 name: format!("{blob}/compression/{}-{}", row.codec, row.level),
                 row: row.clone(),
-            })
-            .await?
+            })?
             .is_break()
         {
-            return emit.finish().await;
+            return emit.finish();
         }
     }
     for row in &report.columns {
@@ -50,12 +49,11 @@ pub(crate) async fn run(args: &CompressionArgs) -> Result<(), CliError> {
                     row.codec, row.level, row.column
                 ),
                 row: row.clone(),
-            })
-            .await?
+            })?
             .is_break()
         {
             break;
         }
     }
-    emit.finish().await
+    emit.finish()
 }
