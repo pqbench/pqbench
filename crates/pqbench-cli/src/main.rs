@@ -7,11 +7,7 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     disable_instance_metadata();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the Tokio runtime builds");
-    runtime.block_on(pqbench_cli::run())
+    pqbench_cli::run()
 }
 
 /// Keep the AWS SDK's config chain off the EC2 instance metadata endpoint.

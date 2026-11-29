@@ -24,9 +24,9 @@ enum SampleCollection {
 }
 
 /// Sample a collection: the walk's sample verb.
-pub(crate) async fn run(args: &SampleArgs) -> Result<(), CliError> {
+pub(crate) fn run(args: &SampleArgs) -> Result<(), CliError> {
     match &args.collection {
-        SampleCollection::Files(args) => crate::sample::files::run(args).await,
+        SampleCollection::Files(args) => crate::sample::files::run(args),
     }
 }
 

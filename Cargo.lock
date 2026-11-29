@@ -2231,7 +2231,6 @@ dependencies = [
  "bytes",
  "chrono",
  "flate2",
- "futures-util",
  "glob",
  "lz4",
  "parquet",

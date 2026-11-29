@@ -33,7 +33,7 @@ trap 'rm -rf "$STAGE"' EXIT
 
 cp "$PART_JSON" "$STAGE/list-partitions.ndjson"
 "$PQB_BIN" get partition-price < "$PART_JSON" > "$STAGE/price.ndjson"
-"$PQB_BIN" list suggestions < "$PART_JSON" > "$STAGE/suggestions.ndjson"
+"$PQB_BIN" list partition-suggestions < "$PART_JSON" > "$STAGE/suggestions.ndjson"
 
 if [ "$FILE_COUNT" -gt 0 ] || [ -n "$SAMPLE_JSON" ]; then
   if [ -z "$SAMPLE_JSON" ] || [ ! -s "$SAMPLE_JSON" ]; then
@@ -46,8 +46,9 @@ if [ "$FILE_COUNT" -gt 0 ] || [ -n "$SAMPLE_JSON" ]; then
     else
       "$PQB_BIN" download --output "$STAGE/sample.parquet" < "$SAMPLE_JSON"
       "$PQB_BIN" bytemass --local "$STAGE/sample.parquet" < "$SAMPLE_JSON" > "$STAGE/bytemass.ndjson"
-      "$PQB_BIN" list suggestions --local "$STAGE/sample.parquet" < "$SAMPLE_JSON" \
-        | "$PQB_BIN" get suggestion --local "$STAGE/sample.parquet" >> "$STAGE/suggestions.ndjson"
+      SAMPLE_BLOB=$(sed -n 's/.*"blob"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$SAMPLE_JSON")
+      "$PQB_BIN" list suggestions "$STAGE/sample.parquet" ${SAMPLE_BLOB:+--blob "$SAMPLE_BLOB"} \
+        | "$PQB_BIN" get suggestion "$STAGE/sample.parquet" >> "$STAGE/suggestions.ndjson"
       rm -f "$STAGE/sample.parquet"
     fi
   fi

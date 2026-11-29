@@ -187,7 +187,7 @@ footer and a representative row group make plausible, each with the change that
 recovers the bytes:
 
 ```console run
-$ pqb table-file crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet | pqb list suggestions | pqb fmt
+$ pqb list suggestions crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet | pqb fmt
 COLUMN            RULE        VERIFIED  SAVINGS  REMEDY                                                                               MESSAGE
 ----------------  ----------  --------  -------  -----------------------------------------------------------------------------------  ------------------------------
 url_encoded       codec-zstd  -                  compression={'url_encoded': 'zstd'}, compression_level={'url_encoded': 3}            uncompressed at 302.37 B/value
@@ -231,8 +231,8 @@ re-encode a leaf's values, so they measure scalar leaves only. `codec-zstd` and
 `stats-truncated` read page headers, page bytes, and footer facts, so they
 measure any leaf, nested `list<struct>` columns included.
 
-Three more decide from `list partitions` totals, so they read no file and hold
-for partitions a host never copies:
+Three more decide from `list partitions` totals (`pqb list partition-suggestions`),
+so they read no file and hold for partitions a host never copies:
 
 | Rule | What it finds | Remedy |
 | --- | --- | --- |

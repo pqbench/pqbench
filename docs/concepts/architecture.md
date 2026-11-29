@@ -113,7 +113,7 @@ flowchart TD
     D -- yes --> E[instant no-op]
     D -- no --> F[store/process-partition.sh<br/>DIR PARTITION SAMPLE ETAG]
     F --> G[DIR.stage.pid]
-    G --> H[get partition-price<br/>list suggestions<br/>download / bytemass / get suggestion]
+    G --> H[get partition-price<br/>list partition-suggestions<br/>download / bytemass / list suggestions / get suggestion]
     H --> I[write _etag and _last_processed_time]
     I --> J[atomic mv DIR.stage.pid to DIR]
     J --> K[results/partition/etag]

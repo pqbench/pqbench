@@ -44,7 +44,7 @@ Examples:
   pqbench lz file.bin -c zstd@3 --samples 10
   pqbench compression data.parquet --per-column
   pqbench profile data.parquet --columns 'text' --top 5
-  pqbench table-file data.parquet | pqbench list suggestions | pqbench get suggestion
+  pqbench list suggestions data.parquet | pqbench get suggestion data.parquet
   pqbench skill parquet-advisor
   pqbench list catalogs | pqbench format
 
@@ -63,7 +63,7 @@ Documents:
   Column                 one file column and its byte mass (list columns)
   ColumnMass             one table column's estimated mass (summarize columns)
   ColumnProfile          one column's profile (profile | format)
-  Suggestion             one storage suggestion (list suggestions / get suggestion)
+  Suggestion             one storage suggestion (list suggestions / list partition-suggestions / get suggestion)
   pqbench.skill          name + description (pqbench skill with no args)
 
 Features: delta / iceberg to load those logs; aws / delta-s3 / iceberg-s3
@@ -168,8 +168,8 @@ Read one resource of the walk, by type:
              of its oldest, sample and newest files, and its bytes and removed
              bytes at each class's S3 list price (us-east-1), from a Partition
              record (from `list partitions`; no endpoint)
-  suggestion one potential suggestion measured against its control, from a
-             Suggestion ref (a local file, no endpoint)
+  suggestion one potential suggestion measured against its control on PATH,
+             from a Suggestion ref (a local file, no endpoint)
 
 The endpoint, bearer, and dialect come from PQB_ENDPOINT / PQB_TOKEN /
 PQB_TABLE_FORMAT; the catalog resources need an endpoint, while `get
@@ -204,7 +204,7 @@ Examples:
   pqbench list schemas | pqbench get schema
   pqbench list tables | pqbench get table
   cat table.ndjson | pqbench list partitions | pqbench get partition-price
-  pqbench table-file data.parquet | pqbench list suggestions | pqbench get suggestion
+  pqbench list suggestions data.parquet | pqbench get suggestion data.parquet
 
 See also:
   pqbench list --help      the walk's collections
@@ -229,9 +229,11 @@ List a collection of the walk, by name:
               removed bytes, etag, and the oldest, newest and sample file
   columns     a file's columns and their byte masses (TableFile refs on
               standard input), one Column line each
-  suggestions the storage each local blob's values may not need (PATHs, or
-              TableFile refs on standard input), one Suggestion line each;
-              `get suggestion` measures them
+  suggestions the storage one local Parquet file's values may not need (PATH),
+              one Suggestion line each; `get suggestion PATH` measures them
+  partition-suggestions
+              the storage suggestions a partition's metadata alone supports
+              (Partition records on standard input), one Suggestion line each
 
 Unity REST serves /catalogs, /schemas, and /tables. Under
 PQB_TABLE_FORMAT=iceberg the schema and table levels speak Iceberg REST
@@ -289,8 +291,8 @@ Examples:
   echo '\"dbx_samples.nyctaxi\"' | pqbench list tables
   cat docker/e2e-lakehouse/table.ndjson | pqbench list files | pqbench list columns
   cat docker/e2e-lakehouse/table.ndjson | pqbench list files --last 1d | pqbench list columns
-  pqbench table-file data.parquet | pqbench list suggestions | pqbench get suggestion
-  pqbench list suggestions data.parquet | pqbench get suggestion | pqbench format
+  pqbench list suggestions data.parquet | pqbench get suggestion data.parquet | pqbench format
+  cat table.ndjson | pqbench list partitions | pqbench list partition-suggestions
   pqbench list partition-versions | pqbench summarize partition-versions
 
 See also:
@@ -350,18 +352,18 @@ pub const DOWNLOAD_ABOUT: &str = "Copy a table file's bytes to a local path";
 pub const DOWNLOAD_LONG_ABOUT: &str = "\
 Read one TableFile record on standard input (`list files` names them) and copy
 its blob to --output, in pieces, so a large file costs bounded memory and the
-blob is read once. `bytemass`, `list suggestions` and `get suggestion` read
-such a copy with --local and keep the record's blob name, so their records
-name the object, not the copy.";
+blob is read once. `bytemass` reads such a copy with --local, and `list
+suggestions` takes --blob so its records name the remote object rather than the
+copy.";
 
 pub const DOWNLOAD_AFTER: &str = "\
 Examples:
   pqbench table-file data.parquet | pqbench download --output copy.parquet
-  pqbench table-file data.parquet | pqbench list suggestions --local copy.parquet
+  pqbench list suggestions copy.parquet --blob blobs/s3/bucket%2Fdata.parquet | pqbench get suggestion copy.parquet
 
 See also:
   pqbench table-file --help        name a path as a table-file record
-  pqbench list suggestions --help  read a copy with --local";
+  pqbench list suggestions --help  name the remote blob with --blob";
 
 pub const SUMMARIZE_ABOUT: &str = "Fold a stream into totals: column masses, or partition stats";
 

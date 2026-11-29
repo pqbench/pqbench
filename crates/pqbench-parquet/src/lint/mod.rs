@@ -57,19 +57,21 @@ mod text_timestamp;
 mod uuid;
 mod writer;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
 use std::path::Path;
 
+use bytes::Bytes;
 use parquet::basic::Encoding;
+use parquet::column::reader::ColumnReader;
 use parquet::data_type::ByteArray;
 
 use crate::footer::Error as ParquetError;
 use crate::v1;
 
 use self::control::Measurement;
-use self::decode::{decode_leaves, pages_fell_back, Coverage, DecodedLeaves};
+use self::decode::{ChunkPage, Coverage, DecodedColumn, ParquetSample};
 use self::price::{Settings, Values};
 use self::writer::Writer;
 
@@ -219,10 +221,9 @@ pub(crate) struct ColumnSample<'a> {
     leaf: &'a str,
     column: &'a v1::Column,
     mass: &'a v1::Bytemass,
-    /// The file the sample was decoded from, so a rule can read raw pages.
-    path: &'a Path,
-    /// The sample's row group index in that file.
-    row_group: usize,
+    /// The in-memory Parquet sample, so a rule can read raw pages or typed
+    /// column readers without touching disk.
+    parquet: Option<&'a ParquetSample>,
     /// The sample's leaf index in that file's schema.
     column_index: usize,
     /// The representative row group's whole chunk, one cell per row, in the
@@ -254,16 +255,14 @@ impl<'a> ColumnSample<'a> {
     /// The sample a rule reads, or `None` when the footer lacks the counts or
     /// the sample has no non-null value.
     fn new(
-        path: &'a Path,
+        parquet: &'a ParquetSample,
         blob: &'a str,
         leaf: &'a str,
         column: &'a v1::Column,
-        decoded: &'a DecodedLeaves,
-        at: usize,
+        chunk: &'a DecodedColumn,
         writer: Option<&'a str>,
     ) -> Option<Self> {
         let mass = column.mass.as_ref()?;
-        let chunk = decoded.columns.get(at)?;
         let non_null = chunk.non_null_value_count;
         if non_null == 0 {
             return None;
@@ -296,8 +295,7 @@ impl<'a> ColumnSample<'a> {
             leaf,
             column,
             mass,
-            path,
-            row_group: decoded.row_group,
+            parquet: Some(parquet),
             column_index: chunk.column_index,
             values: chunk.values(),
             fixed_len: chunk.fixed_len,
@@ -310,7 +308,7 @@ impl<'a> ColumnSample<'a> {
             chunk_fell_back: chunk.dictionary.fell_back,
             stats_excess_bytes: chunk.stats_excess_bytes,
             writer,
-            coverage: decoded.coverage,
+            coverage: parquet.coverage(),
             text_bpv,
         })
     }
@@ -388,6 +386,22 @@ impl<'a> ColumnSample<'a> {
         self.values.distinct_fraction()
     }
 
+    /// The sample chunk's pages, read from the in-memory Parquet buffer.
+    pub(super) fn chunk_pages(&self) -> Result<Vec<ChunkPage>, Error> {
+        match self.parquet {
+            Some(parquet) => parquet.chunk_pages(self.column_index),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Open a typed column reader on the sample chunk.
+    pub(super) fn column_reader(&self) -> Result<Option<ColumnReader>, Error> {
+        match self.parquet {
+            Some(parquet) => parquet.column_reader(self.column_index),
+            None => Ok(None),
+        }
+    }
+
     /// Whether the sample chunk's own data pages fell back to PLAIN beside a
     /// dictionary. The footer's page encoding stats answer without a page read;
     /// a footer that counts no page encodings leaves it to the page headers.
@@ -395,13 +409,11 @@ impl<'a> ColumnSample<'a> {
         if let Some(fell_back) = self.chunk_fell_back {
             return fell_back;
         }
-        pages_fell_back(
-            self.path,
-            self.row_group,
-            self.column_index,
-            self.chunk_has_dictionary,
-        )
-        .unwrap_or(false)
+        self.parquet
+            .and_then(|parquet| {
+                parquet.pages_fell_back(self.column_index, self.chunk_has_dictionary)
+            })
+            .unwrap_or(false)
     }
 
     /// The dictionary page size limit that reproduces the sample chunk's own
@@ -460,8 +472,7 @@ impl<'a> ColumnSample<'a> {
             leaf: "id",
             column,
             mass,
-            path: Path::new(""),
-            row_group: 0,
+            parquet: None,
             column_index: 0,
             values: ColumnValues::None,
             fixed_len: column
@@ -821,141 +832,217 @@ fn rule(id: &str) -> Option<&'static Rule> {
     RULES.iter().find(|rule| rule.id == id)
 }
 
-/// Lint one local Parquet file into potential suggestions.
+/// One in-memory Parquet file, loaded once to list or verify column
+/// suggestions.
 ///
-/// `file` carries the table file's identity and blob name, so each suggestion
-/// names the blob the walk read, not the local path a caller may have copied it
-/// to. No rewrite is encoded here: `verify` does that. The sample is the file's
-/// one representative row group, because a codec decision is made per column
-/// chunk. A 1 MiB+ file skips the columns whose chunk cannot clear the noise
-/// floor without decoding them; a smaller file is a fixture whose every column
-/// is measured. A repeated leaf is measured by the rules that read its pages
-/// and footer, and never decoded.
-///
-/// # Errors
-/// Fails when `file` has no blob name or the file cannot be read.
-pub fn suggestions(path: &Path, file: &v1::TableFile) -> Result<Vec<v1::Suggestion>, Error> {
-    Ok(lint_file(path, file)?.candidates)
-}
-
-/// Lint `path` and verify every suggestion against the same decoded sample.
-///
-/// The fold from footer to candidates and the controlled rewrites that verify
-/// them need the same representative row group, so this reads and decodes the
-/// file once instead of once for the list and once per candidate.
-///
-/// # Errors
-/// Fails when `file` has no blob name, the file cannot be read, or a rule's
-/// control cannot price its rewrite.
-pub fn verified_suggestions(
-    path: &Path,
-    file: &v1::TableFile,
-) -> Result<Vec<v1::Suggestion>, Error> {
-    let linted = lint_file(path, file)?;
-    verify_candidates(
-        path,
-        &linted.measured,
-        &linted.decoded,
-        &linted.leaves,
-        &linted.candidates,
-    )
-}
-
-/// A linted file: the footer facts, the decoded leaves, and the candidates.
-struct Linted {
+/// Both `list suggestions` and `get suggestion` work on one local Parquet file.
+/// Loading its bytes and parsing its footer and optional offset index once in
+/// memory avoids reopening the file per column or per candidate.
+pub struct Linter {
     measured: crate::bytemass::MeasuredFile,
-    leaves: Vec<String>,
-    decoded: DecodedLeaves,
-    candidates: Vec<v1::Suggestion>,
+    leaf_index: HashMap<String, usize>,
+    parquet: ParquetSample,
 }
 
-/// Read a file's footer and representative row group, then run the rules once
-/// per target column.
-fn lint_file(path: &Path, file: &v1::TableFile) -> Result<Linted, Error> {
-    let blob_name = file
-        .blob
-        .as_deref()
-        .ok_or_else(|| Error::Invalid("a table-file record needs a blob to read".into()))?;
-    let mut measured = crate::bytemass::measure_footer(blob_name, path)?;
-    let table = v1::TableFile::parse_name(&file.name)
-        .map(|(catalog, schema, table, _)| v1::name::table(&catalog, &schema, &table));
-    for column in &mut measured.columns {
-        column.table = table.clone();
-        column.sample_rate = file.sample_rate;
-        column.size_bytes = measured.blob.size_bytes;
+impl Linter {
+    /// Load `path` into memory once and parse its footer.
+    ///
+    /// When `blob_name` is given, emitted suggestions carry that blob name
+    /// instead of `blobs/file/{path}`.
+    ///
+    /// # Errors
+    /// Fails when `path` cannot be read, `blob_name` is not a valid blob name,
+    /// or the file is not valid Parquet.
+    pub fn open(path: &Path, blob_name: Option<&str>) -> Result<Self, Error> {
+        let resolved_blob = match blob_name {
+            Some(name) => name.to_owned(),
+            None => {
+                let text = path.to_str().ok_or_else(|| {
+                    Error::Invalid(format!("{} is not a UTF-8 path", path.display()))
+                })?;
+                v1::name::blob_name(text)
+            }
+        };
+        let bytes = Bytes::from(std::fs::read(path).map_err(ParquetError::Io)?);
+        Self::from_bytes(bytes, &resolved_blob)
     }
-    let blob = &measured.blob;
-    let columns = &measured.columns;
-    let large_file = blob
-        .size_bytes
-        .is_some_and(|bytes| bytes >= LARGE_FILE_BYTES);
-    let targets: Vec<(&v1::Column, String)> = columns
-        .iter()
-        .filter(|column| !large_file || clears_noise_floor(column))
-        .filter_map(|column| {
-            let (_, _, leaf) = v1::Column::parse_name(&column.name)?;
-            Some((column, leaf))
-        })
-        .collect();
-    if targets.is_empty() {
-        return Ok(Linted {
-            measured,
-            leaves: Vec::new(),
-            decoded: DecodedLeaves {
-                columns: Vec::new(),
-                coverage: Coverage::default(),
-                row_group: 0,
-            },
-            candidates: Vec::new(),
-        });
-    }
-    let leaves: Vec<String> = targets.iter().map(|(_, leaf)| leaf.clone()).collect();
-    let decoded = decode_leaves(path, &leaves)?;
-    let mut candidates = Vec::new();
 
-    for (at, (column, leaf)) in targets.iter().enumerate() {
+    /// Parse an in-memory Parquet buffer once under `blob_name`.
+    ///
+    /// # Errors
+    /// Fails when `blob_name` is not a valid blob name or `bytes` is not valid
+    /// Parquet.
+    pub fn from_bytes(bytes: Bytes, blob_name: &str) -> Result<Self, Error> {
+        let size_bytes = bytes.len() as u64;
+        let (parquet, footer_bytes) = ParquetSample::new(bytes)?;
+        let mut measured = crate::bytemass::measure_metadata(
+            blob_name,
+            size_bytes,
+            footer_bytes,
+            parquet.metadata(),
+        )?;
+        let mut leaf_index = HashMap::with_capacity(measured.columns.len());
+        for (at, column) in measured.columns.iter_mut().enumerate() {
+            column.size_bytes = measured.blob.size_bytes;
+            if let Some((_, _, leaf)) = v1::Column::parse_name(&column.name) {
+                leaf_index.insert(leaf, at);
+            }
+        }
+        Ok(Self {
+            measured,
+            leaf_index,
+            parquet,
+        })
+    }
+
+    /// List potential storage suggestions for the loaded Parquet file.
+    ///
+    /// No rewrite is encoded here: [`Self::verify`] does that. A 1 MiB+ file
+    /// skips columns whose chunk cannot clear the noise floor without decoding
+    /// them; a repeated leaf is measured only by the rules that read its pages
+    /// and footer.
+    ///
+    /// # Errors
+    /// Fails when a target column chunk cannot be decoded.
+    pub fn list_suggestions(&self) -> Result<Vec<v1::Suggestion>, Error> {
+        let blob = &self.measured.blob;
+        let large_file = blob
+            .size_bytes
+            .is_some_and(|bytes| bytes >= LARGE_FILE_BYTES);
+        let mut candidates = Vec::new();
+
+        for column in &self.measured.columns {
+            if large_file && !clears_noise_floor(column) {
+                continue;
+            }
+            let Some((_, _, leaf)) = v1::Column::parse_name(&column.name) else {
+                continue;
+            };
+            let scalar = column.max_repetition_level == Some(0);
+            let Some(decoded) = self.parquet.decode_column(&leaf, scalar)? else {
+                continue;
+            };
+            let Some(sample) = ColumnSample::new(
+                &self.parquet,
+                &blob.name,
+                &leaf,
+                column,
+                &decoded,
+                blob.writer.as_deref(),
+            ) else {
+                continue;
+            };
+            let compressed = column
+                .mass
+                .as_ref()
+                .and_then(|mass| mass.compressed_bytes)
+                .unwrap_or(0);
+            for rule in RULES {
+                if rule.values && !scalar {
+                    continue;
+                }
+                if let Some(finding) = (rule.detect)(&sample) {
+                    candidates.push((compressed, sample.candidate(rule.id, finding)));
+                    break;
+                }
+            }
+        }
+
+        candidates.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then_with(|| left.1.column.cmp(&right.1.column))
+        });
+        Ok(candidates
+            .into_iter()
+            .map(|(_, suggestion)| suggestion)
+            .collect())
+    }
+
+    /// Measure one potential suggestion against its control on the loaded
+    /// Parquet file.
+    ///
+    /// # Errors
+    /// Fails when the suggestion is invalid, its rule is unknown, or its
+    /// column chunk cannot be read.
+    pub fn verify(&self, candidate: &v1::Suggestion) -> Result<v1::Suggestion, Error> {
+        let (_, _, column_name, rule_id) = parse_suggestion_name(candidate)?;
+        let blob = &self.measured.blob;
+        let rule = rule(&rule_id).ok_or_else(|| Error::Rule(rule_id.clone()))?;
+        let column = self
+            .leaf_index
+            .get(&column_name)
+            .and_then(|&at| self.measured.columns.get(at))
+            .ok_or_else(|| Error::Invalid(format!("the file has no column `{column_name}`")))?;
+        let scalar = column.max_repetition_level == Some(0);
+        if rule.values && !scalar {
+            return Ok(reject(
+                candidate,
+                &column_name,
+                &rule_id,
+                blob,
+                None,
+                "the column is repeated; this rule reads scalar values only",
+            ));
+        }
+        let exact_footer_non_null = column.max_definition_level == Some(0)
+            || column
+                .mass
+                .as_ref()
+                .and_then(|mass| mass.null_count)
+                .is_some();
+        let decode_cells = rule.values || (scalar && !exact_footer_non_null);
+        let coverage = self.parquet.coverage();
+        let Some(decoded) = self.parquet.decode_column(&column_name, decode_cells)? else {
+            return Err(Error::Invalid(format!(
+                "the file has no column `{column_name}`"
+            )));
+        };
         let Some(sample) = ColumnSample::new(
-            path,
+            &self.parquet,
             &blob.name,
-            leaf,
+            &column_name,
             column,
             &decoded,
-            at,
             blob.writer.as_deref(),
         ) else {
-            continue;
+            return Ok(reject(
+                candidate,
+                &column_name,
+                &rule_id,
+                blob,
+                Some(coverage),
+                "the sample has no non-null value",
+            ));
         };
+        let Some(finding) = (rule.detect)(&sample) else {
+            return Ok(reject(
+                candidate,
+                &column_name,
+                &rule_id,
+                blob,
+                Some(coverage),
+                "the rule no longer detects this column",
+            ));
+        };
+        let measurement = (finding.measure)(&sample)?;
         let compressed = column
             .mass
             .as_ref()
             .and_then(|mass| mass.compressed_bytes)
             .unwrap_or(0);
-        for rule in RULES {
-            if rule.values && column.max_repetition_level != Some(0) {
-                continue;
-            }
-            if let Some(finding) = (rule.detect)(&sample) {
-                candidates.push((compressed, sample.candidate(rule.id, finding)));
-                break;
-            }
-        }
+        Ok(enriched(
+            candidate,
+            &column_name,
+            &rule_id,
+            blob,
+            coverage,
+            finding,
+            measurement,
+            compressed,
+        ))
     }
-
-    candidates.sort_by(|left, right| {
-        right
-            .0
-            .cmp(&left.0)
-            .then_with(|| left.1.column.cmp(&right.1.column))
-    });
-    Ok(Linted {
-        measured,
-        leaves,
-        decoded,
-        candidates: candidates
-            .into_iter()
-            .map(|(_, suggestion)| suggestion)
-            .collect(),
-    })
 }
 
 /// Whether a column's chunk holds at least the noise floor. A column below it
@@ -969,58 +1056,15 @@ fn clears_noise_floor(column: &v1::Column) -> bool {
         .is_none_or(|bytes| bytes >= NOISE_FLOOR_BYTES)
 }
 
-/// Measure one potential suggestion against its control.
-///
-/// The sample is the same representative row group `list` decoded, so
-/// `list | get` measures the same values. The record then carries the rows
-/// actually read.
-///
-/// # Errors
-/// Fails when the suggestion is invalid, the sample cannot be read, or the rule
-/// is unknown.
-pub fn verify(path: &Path, candidate: &v1::Suggestion) -> Result<v1::Suggestion, Error> {
-    verify_all(path, std::slice::from_ref(candidate)).map(|mut verified| verified.remove(0))
-}
-
-/// Measure every candidate that names the same local file, decoding the file
-/// once.
-///
-/// A `list suggestions | get suggestion` pipe carries many candidates for one
-/// file; decoding its representative row group once and checking every
-/// candidate against that sample keeps the pipe from reopening the file per
-/// candidate.
-///
-/// # Errors
-/// Fails when a suggestion is invalid, the file cannot be read, or a rule is
-/// unknown.
-pub fn verify_all(
-    path: &Path,
-    candidates: &[v1::Suggestion],
-) -> Result<Vec<v1::Suggestion>, Error> {
-    let Some(first) = candidates.first() else {
-        return Ok(Vec::new());
-    };
-    let (service, locator, _, _) = parse_suggestion_name(first)?;
-    let blob_name = v1::name::blob(&service, &locator);
-    let measured = crate::bytemass::measure_footer(&blob_name, path)?;
-    let mut leaves: Vec<String> = Vec::new();
-    for candidate in candidates {
-        parse_suggestion_name(candidate)?;
-        if !leaves.contains(&candidate.column) {
-            leaves.push(candidate.column.clone());
-        }
-    }
-    let decoded = decode_leaves(path, &leaves)?;
-    verify_candidates(path, &measured, &decoded, &leaves, candidates)
-}
-
-/// The candidates' validated name fields: service, locator, column, and rule.
+/// The candidate's validated name fields: service, locator, column, and rule.
 fn parse_suggestion_name(
     candidate: &v1::Suggestion,
 ) -> Result<(String, String, String, String), Error> {
     let (service, locator, column_name, rule_id) = v1::Suggestion::parse_name(&candidate.name)
         .ok_or_else(|| Error::Invalid(format!("not a suggestion name: {}", candidate.name)))?;
-    if candidate.column != column_name || candidate.rule != rule_id {
+    if (!candidate.column.is_empty() && candidate.column != column_name)
+        || (!candidate.rule.is_empty() && candidate.rule != rule_id)
+    {
         return Err(Error::Invalid(format!(
             "the suggestion name names `{column_name}` / `{rule_id}`, its fields say `{}` / `{}`",
             candidate.column, candidate.rule
@@ -1029,102 +1073,18 @@ fn parse_suggestion_name(
     Ok((service, locator, column_name, rule_id))
 }
 
-/// Verify each candidate against one measured file and one decoded sample.
-fn verify_candidates(
-    path: &Path,
-    measured: &crate::bytemass::MeasuredFile,
-    decoded: &DecodedLeaves,
-    leaves: &[String],
-    candidates: &[v1::Suggestion],
-) -> Result<Vec<v1::Suggestion>, Error> {
-    let mut verified = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        let at = leaves
-            .iter()
-            .position(|leaf| leaf == &candidate.column)
-            .ok_or_else(|| {
-                Error::Invalid(format!("the file has no column `{}`", candidate.column))
-            })?;
-        verified.push(verify_candidate(path, measured, decoded, at, candidate)?);
-    }
-    Ok(verified)
-}
-
-/// Verify one candidate against the shared footer facts and decoded sample.
-fn verify_candidate(
-    path: &Path,
-    measured: &crate::bytemass::MeasuredFile,
-    decoded: &DecodedLeaves,
-    at: usize,
-    candidate: &v1::Suggestion,
-) -> Result<v1::Suggestion, Error> {
-    let blob = &measured.blob;
-    let rule = rule(&candidate.rule).ok_or_else(|| Error::Rule(candidate.rule.clone()))?;
-    let column = measured
-        .columns
-        .iter()
-        .find(|measured| {
-            v1::Column::parse_name(&measured.name)
-                .is_some_and(|(_, _, leaf)| leaf == candidate.column)
-        })
-        .ok_or_else(|| Error::Invalid(format!("the file has no column `{}`", candidate.column)))?;
-    if rule.values && column.max_repetition_level != Some(0) {
-        return Ok(reject(
-            candidate,
-            blob,
-            None,
-            "the column is repeated; this rule reads scalar values only",
-        ));
-    }
-    let coverage = decoded.coverage;
-    let Some(sample) = ColumnSample::new(
-        path,
-        &blob.name,
-        &candidate.column,
-        column,
-        decoded,
-        at,
-        blob.writer.as_deref(),
-    ) else {
-        return Ok(reject(
-            candidate,
-            blob,
-            Some(coverage),
-            "the sample has no non-null value",
-        ));
-    };
-    let Some(finding) = (rule.detect)(&sample) else {
-        return Ok(reject(
-            candidate,
-            blob,
-            Some(coverage),
-            "the rule no longer detects this column",
-        ));
-    };
-    let measurement = (finding.measure)(&sample)?;
-    let compressed = column
-        .mass
-        .as_ref()
-        .and_then(|mass| mass.compressed_bytes)
-        .unwrap_or(0);
-    Ok(enriched(
-        candidate,
-        blob,
-        coverage,
-        finding,
-        measurement,
-        compressed,
-    ))
-}
-
 /// A candidate the control could not confirm as it stands.
 fn reject(
     candidate: &v1::Suggestion,
+    column_name: &str,
+    rule_id: &str,
     blob: &v1::Blob,
     coverage: Option<Coverage>,
     reason: &str,
 ) -> v1::Suggestion {
     let mut rejected = candidate.clone();
+    rejected.column = column_name.to_owned();
+    rejected.rule = rule_id.to_owned();
     rejected.writer = blob.writer.clone();
     rejected.size_bytes = blob.size_bytes;
     if let Some(coverage) = coverage {
@@ -1133,13 +1093,20 @@ fn reject(
     }
     rejected.verified = Some(false);
     rejected.savings_bytes = None;
-    rejected.message = format!("{}; {reason}", candidate.message);
+    rejected.message = if candidate.message.is_empty() {
+        reason.to_owned()
+    } else {
+        format!("{}; {reason}", candidate.message)
+    };
     rejected
 }
 
 /// A candidate the control measured.
+#[allow(clippy::too_many_arguments)]
 fn enriched(
     candidate: &v1::Suggestion,
+    column_name: &str,
+    rule_id: &str,
     blob: &v1::Blob,
     coverage: Coverage,
     finding: Finding,
@@ -1147,6 +1114,8 @@ fn enriched(
     compressed_bytes: u64,
 ) -> v1::Suggestion {
     let mut enriched = candidate.clone();
+    enriched.column = column_name.to_owned();
+    enriched.rule = rule_id.to_owned();
     enriched.writer = blob.writer.clone();
     enriched.size_bytes = blob.size_bytes;
     enriched.sample_row_count = Some(coverage.row_count);
@@ -1262,12 +1231,11 @@ mod tests {
     use parquet::schema::parser::parse_message_type;
 
     use super::{
-        cells, remedy_text, rule, setting, suggestions, uuid_text, verified_suggestions, verify,
-        ColumnSample, ColumnValues, RemedyAdvice, BASE64_TEXT_RULE, CODEC_ZSTD_RULE,
-        DECIMAL_NARROW_RULE, DELTA_INTEGER_RULE, DELTA_TEXT_ENCODING_RULE,
-        DICTIONARY_FALLBACK_RULE, DICTIONARY_MISSING_RULE, DICTIONARY_UNIQUE_RULE,
-        INT64_NARROW_RULE, INT96_TIMESTAMP_RULE, NUMERIC_TEXT_RULE, STATS_TRUNCATED_RULE,
-        TEXT_TIMESTAMP_RULE, UUID_TEXT_RULE,
+        cells, remedy_text, rule, setting, uuid_text, ColumnSample, ColumnValues, Linter,
+        RemedyAdvice, BASE64_TEXT_RULE, CODEC_ZSTD_RULE, DECIMAL_NARROW_RULE, DELTA_INTEGER_RULE,
+        DELTA_TEXT_ENCODING_RULE, DICTIONARY_FALLBACK_RULE, DICTIONARY_MISSING_RULE,
+        DICTIONARY_UNIQUE_RULE, INT64_NARROW_RULE, INT96_TIMESTAMP_RULE, NUMERIC_TEXT_RULE,
+        STATS_TRUNCATED_RULE, TEXT_TIMESTAMP_RULE, UUID_TEXT_RULE,
     };
     use crate::lint::writer::Writer;
     use crate::v1;
@@ -1683,15 +1651,16 @@ mod tests {
     /// verify a non-zero saving, while the value-decoding rules stay out.
     #[test]
     fn a_repeated_leaf_is_priced_by_its_pages_and_footer() {
-        let (directory, file) = bid_requests("repeated");
+        let directory = bid_requests("repeated");
         let path = directory.join("bid_requests.parquet");
-        let candidates = suggestions(&path, &file).expect("lint the file");
+        let linter = Linter::open(&path, None).expect("open the file");
+        let candidates = linter.list_suggestions().expect("lint the file");
 
         let codec = candidates
             .iter()
             .find(|candidate| candidate.rule == CODEC_ZSTD_RULE && candidate.column == "imp.id")
             .unwrap_or_else(|| panic!("no codec-zstd on the repeated leaf: {candidates:#?}"));
-        let measured = verify(&path, codec).expect("verify the codec candidate");
+        let measured = linter.verify(codec).expect("verify the codec candidate");
         assert_eq!(measured.verified, Some(true), "{}", measured.message);
         assert!(
             measured.savings_bytes.unwrap_or(0) > 0,
@@ -1705,7 +1674,7 @@ mod tests {
                 candidate.rule == STATS_TRUNCATED_RULE && candidate.column == "imp.ext"
             })
             .unwrap_or_else(|| panic!("no stats-truncated on the repeated leaf: {candidates:#?}"));
-        let measured = verify(&path, stats).expect("verify the footer candidate");
+        let measured = linter.verify(stats).expect("verify the footer candidate");
         assert_eq!(measured.verified, Some(true), "{}", measured.message);
         assert!(
             measured.savings_bytes.unwrap_or(0) > 0,
@@ -1725,40 +1694,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
-    /// The bid-request fixture as a lintable file record, and the directory to
-    /// remove when the test is done: one directory per test, so two tests
-    /// reading the fixture at once do not remove each other's.
-    fn bid_requests(name: &str) -> (std::path::PathBuf, v1::TableFile) {
+    /// The bid-request fixture directory to remove when the test is done: one
+    /// directory per test, so two tests reading the fixture at once do not
+    /// remove each other's.
+    fn bid_requests(name: &str) -> std::path::PathBuf {
         let directory =
             std::env::temp_dir().join(format!("pqbench-lint-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&directory).expect("a temporary directory");
         let path = directory.join("bid_requests.parquet");
         write_bid_requests(&path);
-        let file = v1::TableFile {
-            name: v1::name::table_file("local", "rtb", "bid_requests", "f1"),
-            blob: Some(v1::name::blob_name(path.to_str().expect("a utf-8 path"))),
-            ..v1::TableFile::default()
-        };
-        (directory, file)
+        directory
     }
 
-    /// Linting and verifying in one pass gives the same verdicts as listing
-    /// candidates and verifying them one at a time, without reopening the file.
+    /// A `Linter` built from in-memory bytes produces the same candidates and
+    /// verified results as one opened from disk, and verifies a bare resource
+    /// reference string on the same loaded context.
     #[test]
-    fn verified_suggestions_matches_the_list_then_get_pipe() {
-        let (directory, file) = bid_requests("verified");
+    fn in_memory_linter_matches_open_and_verifies_bare_reference() {
+        let directory = bid_requests("in-memory");
         let path = directory.join("bid_requests.parquet");
-        let candidates = suggestions(&path, &file).expect("lint the file");
-        let expected = super::verify_all(&path, &candidates).expect("verify the candidates");
-        let verified = verified_suggestions(&path, &file).expect("lint and verify in one pass");
+        let blob = v1::name::blob("s3", "bucket/bid_requests.parquet");
+        let from_path = Linter::open(&path, Some(&blob)).expect("open from path");
+        let bytes = bytes::Bytes::from(std::fs::read(&path).expect("read bytes"));
+        let from_memory = Linter::from_bytes(bytes, &blob).expect("open from bytes");
 
-        assert_eq!(verified, expected);
-        assert!(
-            verified
-                .iter()
-                .any(|suggestion| suggestion.verified == Some(true)),
-            "{verified:#?}"
+        let candidates = from_path.list_suggestions().expect("list from path");
+        assert_eq!(
+            from_memory.list_suggestions().expect("list from bytes"),
+            candidates
         );
+        for candidate in &candidates {
+            let expected = from_path.verify(candidate).expect("verify from path");
+            assert_eq!(
+                from_memory.verify(candidate).expect("verify from bytes"),
+                expected
+            );
+            let bare = v1::Suggestion {
+                name: candidate.name.clone(),
+                ..v1::Suggestion::default()
+            };
+            assert_eq!(
+                from_memory.verify(&bare).expect("verify bare ref"),
+                expected
+            );
+        }
 
         let _ = std::fs::remove_dir_all(directory);
     }

@@ -243,7 +243,7 @@ pub(crate) async fn drive<B: serde::Serialize>(rows: Records<'_, B>) -> Result<(
     while let Some(row) = rows.next().await {
         match row {
             Ok(row) => {
-                if emit.write(&row).await?.is_break() {
+                if emit.write(&row)?.is_break() {
                     break;
                 }
             }
@@ -253,7 +253,7 @@ pub(crate) async fn drive<B: serde::Serialize>(rows: Records<'_, B>) -> Result<(
             }
         }
     }
-    emit.finish().await?;
+    emit.finish()?;
     crate::error::fail_when_dropped(dropped)
 }
 

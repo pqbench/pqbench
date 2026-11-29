@@ -15,6 +15,7 @@ mod document;
 mod emit;
 mod error;
 mod file;
+mod filter;
 mod format;
 mod get;
 mod help;
@@ -163,11 +164,11 @@ enum Command {
 /// Parse the command line, resolve the shared configuration, and run one
 /// command.
 ///
-/// The entry point defaults `AWS_EC2_METADATA_DISABLED` before it starts the
-/// runtime (see `main.rs`); a caller that runs this itself must do the same.
-pub async fn run() -> ExitCode {
+/// The entry point defaults `AWS_EC2_METADATA_DISABLED` before a runtime starts
+/// (see `main.rs`); a caller that runs this itself must do the same.
+pub fn run() -> ExitCode {
     let cli = Cli::parse();
-    match dispatch(cli).await {
+    match dispatch(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             if e.downcast_ref::<error::Partial>().is_none() {
@@ -178,52 +179,54 @@ pub async fn run() -> ExitCode {
     }
 }
 
-/// Resolve the shared configuration and context once, then run the command.
-async fn dispatch(cli: Cli) -> Result<(), CliError> {
+/// Resolve the shared configuration once, then run the command on the runtime
+/// it needs: a local filter runs directly, a command that reads a catalog or an
+/// object store runs on a new current-thread runtime.
+fn dispatch(cli: Cli) -> Result<(), CliError> {
     let config = config::resolve(
         cli.command.name(),
         &cli.config,
         cli.command.requires_endpoint(),
     )?;
-    let workspace = pqbench::Workspace::new(config)?;
-    let lake = pqbench::Lake::new(&workspace);
-    run_command(&cli.command, &workspace, &lake).await
+    if cli.command.local() {
+        return run_local(&cli.command);
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(run_remote(&cli.command, config))
 }
 
-/// Run one command: the levels that read only local bytes or standard input
-/// need no workspace, so they are their own group.
-async fn run_command(
-    command: &Command,
-    workspace: &pqbench::Workspace,
-    lake: &pqbench::Lake,
-) -> Result<(), CliError> {
+/// Run a command that reads only local bytes or standard input: no runtime, no
+/// workspace, no lake.
+fn run_local(command: &Command) -> Result<(), CliError> {
     match command {
-        Command::Diff(args) => diff::run(lake, args).await,
-        Command::Lz(args) => lz::run(args).await,
-        Command::Compression(args) => compression::run(args).await,
-        Command::Bytemass(args) => bytemass::run(lake, workspace, args).await,
-        Command::Format(args) => format::run(args).await,
-        Command::TableFile(args) => table_file::run(args).await,
-        Command::Sample(args) => sample::run(args).await,
-        Command::Profile(args) => profile::run(args).await,
-        Command::Summarize(args) => summarize::run(args).await,
+        Command::Lz(args) => lz::run(args),
+        Command::Compression(args) => compression::run(args),
+        Command::TableFile(args) => table_file::run(args),
+        Command::Sample(args) => sample::run(args),
+        Command::Profile(args) => profile::run(args),
+        Command::Summarize(args) => summarize::run(args),
+        Command::Format(args) => format::run(args),
         Command::Skill(args) => skill::run(args),
-        catalog => run_catalog(catalog, workspace, lake).await,
+        Command::List(args) => list::run_local(args),
+        Command::Get(args) => get::run_local(args),
+        remote => unreachable!("{} reads a catalog or an object store", remote.name()),
     }
 }
 
-/// Run a command that reads the catalog or the endpoint.
-async fn run_catalog(
-    command: &Command,
-    workspace: &pqbench::Workspace,
-    lake: &pqbench::Lake,
-) -> Result<(), CliError> {
+/// Run a command that reads a catalog or an object store.
+async fn run_remote(command: &Command, config: pqbench::Config) -> Result<(), CliError> {
+    let workspace = pqbench::Workspace::new(config)?;
+    let lake = pqbench::Lake::new(&workspace);
     match command {
-        Command::Get(args) => get::run(workspace, lake, args).await,
-        Command::Download(args) => file::download::run(lake, workspace, args).await,
-        Command::List(args) => list::run(workspace, lake, args).await,
-        Command::Setup(args) => setup::run(workspace, args).await,
-        Command::Proxy(args) => proxy::run(workspace, args).await,
+        Command::Diff(args) => diff::run(&lake, args).await,
+        Command::Bytemass(args) => bytemass::run(&lake, &workspace, args).await,
+        Command::Get(args) => get::run(&workspace, &lake, args).await,
+        Command::Download(args) => file::download::run(&lake, &workspace, args).await,
+        Command::List(args) => list::run(&workspace, &lake, args).await,
+        Command::Setup(args) => setup::run(&workspace, args).await,
+        Command::Proxy(args) => proxy::run(&workspace, args).await,
         local => unreachable!("{} reads no catalog", local.name()),
     }
 }
@@ -258,6 +261,24 @@ impl Command {
             Command::Setup(_) => "setup",
             Command::Proxy(_) => "proxy",
             _ => unreachable!("the resource verbs name themselves"),
+        }
+    }
+
+    /// Whether the command reads only local bytes or standard input, so it
+    /// needs neither a Tokio runtime nor a workspace.
+    fn local(&self) -> bool {
+        match self {
+            Command::Lz(_)
+            | Command::Compression(_)
+            | Command::TableFile(_)
+            | Command::Sample(_)
+            | Command::Profile(_)
+            | Command::Summarize(_)
+            | Command::Format(_)
+            | Command::Skill(_) => true,
+            Command::List(args) => args.local(),
+            Command::Get(args) => args.local(),
+            _ => false,
         }
     }
 

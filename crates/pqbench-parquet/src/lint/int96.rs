@@ -5,9 +5,7 @@ use parquet::basic::Encoding;
 use parquet::column::reader::ColumnReader;
 use parquet::data_type::{ByteArray, Int96};
 use parquet::file::properties::WriterVersion;
-use parquet::file::reader::{FileReader, SerializedFileReader};
 
-use crate::footer::Error as ParquetError;
 use crate::v1;
 
 use super::control::{self, Measurement};
@@ -107,12 +105,7 @@ fn measure_priced(
 /// Decode the sample chunk into its 12-byte INT96 values and their
 /// microseconds since the Unix epoch. `None` when the chunk is not INT96.
 fn decode(sample: &ColumnSample<'_>) -> Result<Option<TimestampCells>, Error> {
-    let file = std::fs::File::open(sample.path).map_err(ParquetError::Io)?;
-    let reader = SerializedFileReader::new(file)?;
-    let group = reader.get_row_group(sample.row_group)?;
-    let ColumnReader::Int96ColumnReader(mut reader) =
-        group.get_column_reader(sample.column_index)?
-    else {
+    let Some(ColumnReader::Int96ColumnReader(mut reader)) = sample.column_reader()? else {
         return Ok(None);
     };
     let max_def = sample.column.max_definition_level.unwrap_or(0) as i16;

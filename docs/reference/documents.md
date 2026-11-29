@@ -15,15 +15,15 @@ schema.
 | `Catalog` | `catalogs/{catalog}` | [`list catalogs`](cli.md#pqbench-list-catalogs), [`get catalog`](cli.md#pqbench-get-catalog) | `get catalog`, `list schemas` |
 | `Schema` | `catalogs/{catalog}/schemas/{schema}` | [`list schemas`](cli.md#pqbench-list-schemas), [`get schema`](cli.md#pqbench-get-schema) | `get schema`, `list tables` |
 | `Table` | `catalogs/{catalog}/schemas/{schema}/tables/{table}` | [`list tables`](cli.md#pqbench-list-tables), [`get table`](cli.md#pqbench-get-table) | `get table`, `list files`, `list partitions` |
-| `TableFile` | `…/tables/{table}/files/{file}` | [`list files`](cli.md#pqbench-list-files), [`sample files`](cli.md#pqbench-sample-files), [`table-file`](cli.md#pqbench-table-file) | `sample files`, `bytemass`, `list suggestions` |
-| `Partition` | `…/tables/{table}/partitions/{partition}` | [`list partitions`](cli.md#pqbench-list-partitions) | `get partition-price` |
+| `TableFile` | `…/tables/{table}/files/{file}` | [`list files`](cli.md#pqbench-list-files), [`sample files`](cli.md#pqbench-sample-files), [`table-file`](cli.md#pqbench-table-file) | `sample files`, `bytemass`, `download` |
+| `Partition` | `…/tables/{table}/partitions/{partition}` | [`list partitions`](cli.md#pqbench-list-partitions) | `get partition-price`, `list partition-suggestions` |
 | `PartitionPrice` | `…/partitions/{partition}/price` | [`get partition-price`](cli.md#pqbench-get-partition-price) | humans / scripts |
 | `PartitionVersion` | `…/partitions/{partition}/versions/{etag}` | [`list partition-versions`](cli.md#pqbench-list-partition-versions) (`pqbench-driver`) | `summarize partition-versions` |
 | `PartitionStats` | `{catalog, schema or table}/partitionStats` | [`summarize partition-versions`](cli.md#pqbench-summarize-partition-versions) (`pqbench-driver`) | humans / scripts |
 | `Blob` | `blobs/{service}/{locator}` | [`bytemass`](cli.md#pqbench-bytemass) | `diff` |
 | `Column` | `blobs/{service}/{locator}/columns/{column}` | [`bytemass`](cli.md#pqbench-bytemass) | `summarize columns`, `diff` |
 | `ColumnProfile` | `blobs/{service}/{locator}/columns/{column}/profile` | [`profile`](profile.md) | humans / scripts |
-| `Suggestion` | `blobs/{service}/{locator}/columns/{column}/suggestions/{rule}` | [`list suggestions`](cli.md#pqbench-list-suggestions), [`get suggestion`](cli.md#pqbench-get-suggestion) | `get suggestion`, humans / scripts |
+| `Suggestion` | `blobs/{service}/{locator}/columns/{column}/suggestions/{rule}` | [`list suggestions`](cli.md#pqbench-list-suggestions), [`list partition-suggestions`](cli.md#pqbench-list-partition-suggestions), [`get suggestion`](cli.md#pqbench-get-suggestion) | `get suggestion`, humans / scripts |
 
 `profile` adds the CLI's `id` (the input path) to each `ColumnProfile` row;
 see [Profile](profile.md). The `Bytemass` value is nested in `Column.mass`; it
@@ -89,11 +89,9 @@ stage streams and never holds the table.
 Each kept `TableFile` records the probability it was kept with as
 `sample_rate`; `bytemass` copies it, with the file's `size_bytes` and
 `storage_class`, onto every `Column` (the `Blob` carries it too), so a column
-prices its own storage, and `list suggestions` copies it, with the file's
-`size_bytes`, onto every `Suggestion`, so a column's potential saving scales
-the same way. `bytemass` also records the footer's `created_by` as the blob's
-`writer`, and the suggestion copies that, so its `remedy` matches what the
-file's writer can actually change; `get suggestion` writes only the verdict
+prices its own storage. `bytemass` and `list suggestions` also record the
+footer's `created_by` as `writer`, so a suggestion's `remedy` matches what the
+file's writer can actually change; `get suggestion` writes the verdict
 (`verified`, `savings_bytes`). Scale
 only the additive quantities by its inverse — `size_bytes`, `compressed_bytes`,
 `uncompressed_bytes`, `footer_bytes`, `unaccounted_bytes`, `dictionary_bytes`,

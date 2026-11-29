@@ -1,14 +1,9 @@
 //! `sample files`: keep a rate of a table's files, by size.
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
 use clap::Args;
-use futures_util::StreamExt;
 use pqbench::v1;
 
-use crate::parse;
-use crate::source::{drive, Records};
+use crate::filter::{drive, parents};
 use crate::CliError;
 
 /// Arguments for `sample files`.
@@ -30,19 +25,12 @@ pub(crate) struct FilesArgs {
 /// with `sample_rate` set, so a sum over the stream can weight them. The
 /// decision is per record and needs only its name and size, so the stage
 /// streams: it never holds the table.
-pub(crate) async fn run(args: &FilesArgs) -> Result<(), CliError> {
+pub(crate) fn run(args: &FilesArgs) -> Result<(), CliError> {
     let rate = args.rate;
-    let parents = parse::parents::<v1::TableFile>("sample files").await?;
-    let summary = Rc::new(RefCell::new(Summary::default()));
-    let counted = Rc::clone(&summary);
-    let rows: Records<'_, v1::TableFile> = parents
-        .filter_map(move |record| {
-            let counted = Rc::clone(&counted);
-            async move { keep(record, rate, &counted) }
-        })
-        .boxed_local();
-    let outcome = drive(rows).await;
-    let summary = summary.borrow();
+    let mut summary = Summary::default();
+    let rows = parents::<v1::TableFile>("sample files")?
+        .filter_map(|record| keep(record, rate, &mut summary));
+    let outcome = drive(rows);
     if summary.files > 0 {
         eprintln!("{}", summary.line());
     }
@@ -54,17 +42,17 @@ pub(crate) async fn run(args: &FilesArgs) -> Result<(), CliError> {
 fn keep(
     record: Result<v1::TableFile, CliError>,
     rate: f64,
-    summary: &RefCell<Summary>,
+    summary: &mut Summary,
 ) -> Option<Result<v1::TableFile, CliError>> {
     let mut file = match record {
         Ok(file) => file,
         Err(error) => return Some(Err(error)),
     };
-    summary.borrow_mut().observe(&file);
+    summary.observe(&file);
     match pqbench::file::sample::select(&file, rate) {
         Ok(Some(sample_rate)) => {
             file.sample_rate = Some(sample_rate);
-            summary.borrow_mut().keep(&file);
+            summary.keep(&file);
             Some(Ok(file))
         }
         Ok(None) => None,

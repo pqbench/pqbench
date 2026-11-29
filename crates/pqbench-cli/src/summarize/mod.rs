@@ -28,10 +28,10 @@ enum SummarizeCollection {
 }
 
 /// Summarize a collection: the walk's summary verb.
-pub(crate) async fn run(args: &SummarizeArgs) -> Result<(), CliError> {
+pub(crate) fn run(args: &SummarizeArgs) -> Result<(), CliError> {
     match &args.collection {
-        SummarizeCollection::Columns(args) => crate::summarize::columns::run(args).await,
-        SummarizeCollection::PartitionVersions => crate::summarize::partition_versions::run().await,
+        SummarizeCollection::Columns(args) => crate::summarize::columns::run(args),
+        SummarizeCollection::PartitionVersions => crate::summarize::partition_versions::run(),
     }
 }
 

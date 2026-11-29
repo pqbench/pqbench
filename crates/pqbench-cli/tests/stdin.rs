@@ -43,6 +43,13 @@ fn socket_stdin(args: &[&str]) -> Output {
     output
 }
 
+/// A local Parquet file beside the tests: the commands that lint or verify one
+/// take it as a path, not from standard input.
+const FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/small_reddit_none.parquet"
+);
+
 #[test]
 fn a_command_does_not_read_a_socket_standard_input() {
     for args in [
@@ -51,6 +58,11 @@ fn a_command_does_not_read_a_socket_standard_input() {
         &["bytemass"][..],
         &["diff", "-", "unused.parquet"][..],
         &["summarize", "columns"][..],
+        &["get", "suggestion", FIXTURE][..],
+        &["list", "partition-suggestions"][..],
+        &["get", "partition-price"][..],
+        &["sample", "files", "--rate", "1"][..],
+        &["summarize", "partition-versions"][..],
     ] {
         let output = socket_stdin(args);
         assert!(
@@ -61,6 +73,24 @@ fn a_command_does_not_read_a_socket_standard_input() {
             String::from_utf8_lossy(&output.stderr).starts_with("error: "),
             "{args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// The failure names the record the command reads, so a caller piping the wrong
+/// resource is told which one it wanted.
+#[test]
+fn a_non_stream_failure_names_the_record_the_command_reads() {
+    for (args, resource) in [
+        (&["get", "suggestion", FIXTURE][..], "suggestion"),
+        (&["list", "partition-suggestions"][..], "partition"),
+        (&["get", "partition-price"][..], "partition"),
+    ] {
+        let output = socket_stdin(args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("{resource} records on standard input")),
+            "{args:?}: {stderr}"
         );
     }
 }

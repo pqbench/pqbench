@@ -165,8 +165,8 @@ verify are the usual two commands; each suggestion is a rewrite measured
 against a control written by the same writer at the same codec:
 
 ```console no-run
-$ pqb table-file openrtb_bids_snappy.parquet \
->     | pqb list suggestions | pqb get suggestion \
+$ pqb list suggestions openrtb_bids_snappy.parquet \
+>     | pqb get suggestion openrtb_bids_snappy.parquet \
 >     | jq -r '[.column, .rule, (.verified|tostring), (.savings_bytes|tostring)] | @tsv' \
 >     | column -t -s $'\t'
 imp.list.element.ext                       codec-zstd   true  367098
@@ -185,8 +185,8 @@ needs no decoded values — while the value rules read only scalar leaves:
 the next layer, including `stats-truncated` on the nested leaves:
 
 ```console no-run
-$ pqb table-file openrtb_bids_zstd.parquet \
->     | pqb list suggestions | pqb get suggestion \
+$ pqb list suggestions openrtb_bids_zstd.parquet \
+>     | pqb get suggestion openrtb_bids_zstd.parquet \
 >     | jq -r '[.column, .rule, (.verified|tostring), (.savings_bytes|tostring)] | @tsv' \
 >     | column -t -s $'\t'
 imp.list.element.ext                       stats-truncated    true  336

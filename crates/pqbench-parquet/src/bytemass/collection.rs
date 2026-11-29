@@ -25,6 +25,17 @@ pub fn measure_footer(name: &str, path: &Path) -> Result<MeasuredFile, Error> {
     Ok(fold(name, parts, size_bytes, None, footer_bytes, &metadata))
 }
 
+/// Fold an already-parsed Parquet footer into one record per leaf column.
+pub(crate) fn measure_metadata(
+    name: &str,
+    size_bytes: u64,
+    footer_bytes: u64,
+    metadata: &ParquetMetaData,
+) -> Result<MeasuredFile, Error> {
+    let parts = parse_blob_name(name)?;
+    Ok(fold(name, parts, size_bytes, None, footer_bytes, metadata))
+}
+
 /// Measure the local copy at `path` of the remote blob `name`, with the size
 /// and storage class the object store reported for that blob.
 ///

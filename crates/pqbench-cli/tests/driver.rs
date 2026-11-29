@@ -529,20 +529,19 @@ fn the_cli_readers_read_the_store() {
     assert!(suggestions(&store, &["catalogs/other"]).is_empty());
     assert_eq!(suggestions(&store, &["catalogs/local"]).len(), listed.len());
 
-    // A partition suggestion is already measured from metadata alone: `get
-    // suggestion` passes it through rather than looking for a file.
-    let partition_level: Vec<Value> = listed
+    // Partition suggestions come from `list partition-suggestions` over the
+    // partition's metadata alone, without reading a Parquet file.
+    let mut partition_level: Vec<Value> = listed
         .iter()
         .filter(|record| record["partition"].is_string())
         .cloned()
         .collect();
     assert!(!partition_level.is_empty(), "{listed:#?}");
-    let input: String = partition_level
-        .iter()
-        .map(|record| format!("{record}\n"))
-        .collect();
+    let listing =
+        std::fs::read_to_string(version_directory(&store, &rows[0]).join("list-partitions.ndjson"))
+            .unwrap();
     let mut child = pqbench()
-        .args(["get", "suggestion"])
+        .args(["list", "partition-suggestions"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -552,11 +551,14 @@ fn the_cli_readers_read_the_store() {
         .stdin
         .take()
         .unwrap()
-        .write_all(input.as_bytes())
+        .write_all(listing.as_bytes())
         .unwrap();
     let output = child.wait_with_output().unwrap();
-    assert_success(&output, "get suggestion");
-    assert_eq!(lines(&output.stdout), partition_level);
+    assert_success(&output, "list partition-suggestions");
+    let mut emitted = lines(&output.stdout);
+    partition_level.sort_by(|left, right| left["name"].as_str().cmp(&right["name"].as_str()));
+    emitted.sort_by(|left, right| left["name"].as_str().cmp(&right["name"].as_str()));
+    assert_eq!(emitted, partition_level);
 }
 
 /// A failed partition keeps its files; running the printed script by hand

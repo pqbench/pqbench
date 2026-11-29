@@ -13,14 +13,13 @@
 //! output instead.
 
 use clap::Args;
-use futures_util::StreamExt;
 use pqbench::{diff, mass, v1};
 use serde::Deserialize as _;
 use serde_json::Value;
 
 use crate::document::{self, Input, Record};
+use crate::filter;
 use crate::render::{self, Row};
-use crate::source;
 use crate::CliError;
 
 /// Arguments for `format`.
@@ -54,18 +53,17 @@ enum Class {
     Other(String),
 }
 
-pub(crate) async fn run(args: &FormatArgs) -> Result<(), CliError> {
+pub(crate) fn run(args: &FormatArgs) -> Result<(), CliError> {
     if args.html {
-        return html().await;
+        return html();
     }
-    tables().await
+    tables()
 }
 
 /// The `--html` page: only the `summarize columns` rows are supported.
-async fn html() -> Result<(), CliError> {
+fn html() -> Result<(), CliError> {
     let mut rows = Vec::new();
-    let mut records = document::records(Input::Stdin).await?;
-    while let Some(record) = records.next().await {
+    for record in document::records(Input::Stdin)? {
         match record? {
             Record::Mass(row) => rows.push(row),
             Record::Blob | Record::Column(_) => {
@@ -86,16 +84,13 @@ async fn html() -> Result<(), CliError> {
     if rows.is_empty() {
         return Err("summarize columns stream has no rows".into());
     }
-    render::write(&pqbench::viz::render_rows(&rows)?).await
+    render::write(&pqbench::viz::render_rows(&rows)?)
 }
 
 /// The default: one table per record kind.
-async fn tables() -> Result<(), CliError> {
-    const COMMAND: &str = "format";
-    let input = source::read_input(COMMAND).await?;
-    let mut records = source::records(COMMAND, input.first, input.lines);
+fn tables() -> Result<(), CliError> {
     let mut sections: Vec<(Class, Section)> = Vec::new();
-    while let Some(record) = records.next().await {
+    for record in filter::values("format")? {
         let record = record?;
         let Some(class) = classify(&record) else {
             continue;
@@ -117,7 +112,7 @@ async fn tables() -> Result<(), CliError> {
         }
         out.push_str(&table);
     }
-    render::write(&out).await
+    render::write(&out)
 }
 
 /// The section for `class`, created in first-seen order.
@@ -137,32 +132,63 @@ fn section(sections: &mut Vec<(Class, Section)>, class: Class) -> &mut Section {
 /// A record's class: the resource its `name` names, the row kind, or the shape
 /// of a summarized column.
 fn classify(record: &Value) -> Option<Class> {
-    let Some(name) = record.get("name").and_then(Value::as_str) else {
-        if mass::ColumnMass::from_document(record).is_some() {
-            return Some(Class::Mass);
-        }
-        if record.get("delta_bytes").is_some() && diff::ColumnDelta::deserialize(record).is_ok() {
-            return Some(Class::Delta);
-        }
+    match record.get("name").and_then(Value::as_str) {
+        Some(name) => named(record, name),
+        None => unnamed(record),
+    }
+}
+
+/// A record with no name: a summarized column or a diff delta, by its shape.
+fn unnamed(record: &Value) -> Option<Class> {
+    if mass::ColumnMass::from_document(record).is_some() {
+        return Some(Class::Mass);
+    }
+    let delta =
+        record.get("delta_bytes").is_some() && diff::ColumnDelta::deserialize(record).is_ok();
+    delta.then_some(Class::Delta)
+}
+
+/// A named record: a row kind, or the storage resource its name names.
+fn named(record: &Value, name: &str) -> Option<Class> {
+    if is_suggestion(record, name) {
+        return Some(Class::Suggestion);
+    }
+    if v1::Column::parse_name(name).is_some() {
+        return Some(Class::Column);
+    }
+    if let Some(class) = sweep(name) {
+        return Some(class);
+    }
+    resource(record, name)
+}
+
+/// A codec sweep, a compression sweep, or a profile: rows with no catalog
+/// resource behind them.
+fn sweep(name: &str) -> Option<Class> {
+    if name.contains("/codecs/") {
+        return Some(Class::Sweep);
+    }
+    if name.ends_with("/profile") {
+        return Some(Class::Profile);
+    }
+    if !name.contains("/compression/") {
         return None;
-    };
-    Some(if is_suggestion(record, name) {
-        Class::Suggestion
-    } else if v1::Column::parse_name(name).is_some() {
-        Class::Column
-    } else if name.contains("/codecs/") {
-        Class::Sweep
-    } else if name.ends_with("/profile") {
-        Class::Profile
-    } else if name.contains("/compression/") && name.contains("/columns/") {
+    }
+    let class = if name.contains("/columns/") {
         Class::CompressionColumn
-    } else if name.contains("/compression/") {
+    } else {
         Class::Sweep
-    } else if v1::name::parse_blob(name).is_some() {
-        // A blob is a structural record: it exists so the next stage can read
-        // storage, not as a table row.
+    };
+    Some(class)
+}
+
+/// The storage record a name belongs to. A blob is structural — it exists so
+/// the next stage can read storage — so it is not a table row.
+fn resource(record: &Value, name: &str) -> Option<Class> {
+    if v1::name::parse_blob(name).is_some() {
         return None;
-    } else if v1::name::parse_table_file(name).is_some() {
+    }
+    let class = if v1::name::parse_table_file(name).is_some() {
         Class::TableFile
     } else if v1::PartitionPrice::parse_name(name).is_some() {
         Class::PartitionPrice
@@ -177,8 +203,9 @@ fn classify(record: &Value) -> Option<Class> {
     } else if v1::name::parse_metastore(name).is_some() {
         Class::Metastore
     } else {
-        Class::Other(signature(record))
-    })
+        return Some(Class::Other(signature(record)));
+    };
+    Some(class)
 }
 
 /// A suggestion names its column and its rule, so a `…/suggestions/…` name
@@ -214,10 +241,17 @@ enum Section {
 }
 
 impl Section {
-    /// The empty section for `class`; this match is the one place a curated
-    /// record type is named.
+    /// The empty section for `class`: a curated type where one exists, the
+    /// record's own keys otherwise.
     fn new(class: &Class) -> Self {
-        match class {
+        Self::resource(class)
+            .or_else(|| Self::row(class))
+            .unwrap_or_else(Self::other)
+    }
+
+    /// A catalog level's section, when `class` is one.
+    fn resource(class: &Class) -> Option<Self> {
+        Some(match class {
             Class::Metastore => Self::curated::<v1::Metastore>(),
             Class::Catalog => Self::curated::<v1::Catalog>(),
             Class::Schema => Self::curated::<v1::Schema>(),
@@ -226,14 +260,26 @@ impl Section {
             Class::PartitionPrice => Self::curated::<v1::PartitionPrice>(),
             Class::Partition => Self::curated::<v1::Partition>(),
             Class::Column => Self::curated::<v1::Column>(),
+            _ => return None,
+        })
+    }
+
+    /// A measured row's section, when `class` is one.
+    fn row(class: &Class) -> Option<Self> {
+        Some(match class {
             Class::Sweep => Self::curated::<render::SweepRow>(),
             Class::CompressionColumn => Self::curated::<render::ColumnSweepRow>(),
             Class::Profile => Self::curated::<render::ProfileRow>(),
             Class::Suggestion => Self::curated::<v1::Suggestion>(),
             Class::Mass => Self::curated::<mass::ColumnMass>(),
             Class::Delta => Self::curated::<diff::ColumnDelta>(),
-            Class::Other(_) => Self::Other(Vec::new()),
-        }
+            _ => return None,
+        })
+    }
+
+    /// The generic section: a record's own keys, in a stable order.
+    fn other() -> Self {
+        Self::Other(Vec::new())
     }
 
     /// An empty section whose rows are `T`'s columns.

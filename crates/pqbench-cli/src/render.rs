@@ -499,14 +499,13 @@ fn format_row<'a>(
 }
 
 /// Write rendered text to standard output. A closed reader is not an error.
-pub(crate) async fn write(text: &str) -> Result<(), CliError> {
-    use tokio::io::AsyncWriteExt;
+pub(crate) fn write(text: &str) -> Result<(), CliError> {
+    use std::io::Write as _;
 
-    let mut stdout = tokio::io::stdout();
-    let written = match stdout.write_all(text.as_bytes()).await {
-        Ok(()) => stdout.flush().await,
-        Err(error) => Err(error),
-    };
+    let mut stdout = std::io::stdout().lock();
+    let written = stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush());
     match written {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),

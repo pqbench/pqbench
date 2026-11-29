@@ -38,10 +38,7 @@ impl Emitter {
 
     /// Write one record. Returns `Break(())` when the reader has closed
     /// stdout so the caller can stop upstream work.
-    pub(crate) async fn write(
-        &mut self,
-        value: &impl Serialize,
-    ) -> Result<ControlFlow<()>, CliError> {
+    pub(crate) fn write(&mut self, value: &impl Serialize) -> Result<ControlFlow<()>, CliError> {
         if self.closed {
             return Ok(ControlFlow::Break(()));
         }
@@ -60,7 +57,7 @@ impl Emitter {
     }
 
     /// Flush standard output.
-    pub(crate) async fn finish(mut self) -> Result<(), CliError> {
+    pub(crate) fn finish(mut self) -> Result<(), CliError> {
         if self.closed {
             return Ok(());
         }

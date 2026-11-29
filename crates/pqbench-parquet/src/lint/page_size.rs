@@ -12,7 +12,7 @@ use parquet::file::properties::WriterVersion;
 use crate::v1;
 
 use super::control::{self, Arm, Measurement};
-use super::decode::{chunk_pages, ChunkPage};
+use super::decode::ChunkPage;
 use super::price::Settings;
 use super::{remedy_table, ColumnSample, Error, Finding, RemedyAdvice};
 
@@ -100,7 +100,7 @@ fn measure(sample: &ColumnSample<'_>) -> Result<Option<Measurement>, Error> {
 
 /// The chunk's data pages, when they show a tiny page-size limit.
 fn page_sizes(sample: &ColumnSample<'_>) -> Result<Option<PageSizes>, Error> {
-    let pages = chunk_pages(sample.path, sample.row_group, sample.column_index)?;
+    let pages = sample.chunk_pages()?;
     let data: Vec<&ChunkPage> = pages.iter().filter(|page| page.data).collect();
     if data.len() < MIN_DATA_PAGES {
         return Ok(None);

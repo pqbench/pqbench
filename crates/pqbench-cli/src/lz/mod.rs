@@ -6,7 +6,7 @@ use crate::bench::BenchArgs;
 use crate::emit::Emitter;
 use crate::CliError;
 
-pub(crate) async fn run(args: &BenchArgs) -> Result<(), CliError> {
+pub(crate) fn run(args: &BenchArgs) -> Result<(), CliError> {
     let request = LzRequest {
         file: args.file.clone(),
         codec_specs: args.codec_specs.clone(),
@@ -22,12 +22,11 @@ pub(crate) async fn run(args: &BenchArgs) -> Result<(), CliError> {
             .write(&crate::render::SweepRow {
                 name: format!("{blob}/codecs/{}-{}", row.codec, row.level),
                 row: row.clone(),
-            })
-            .await?
+            })?
             .is_break()
         {
             break;
         }
     }
-    emit.finish().await
+    emit.finish()
 }

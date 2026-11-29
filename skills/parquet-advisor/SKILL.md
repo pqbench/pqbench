@@ -31,7 +31,7 @@ $ pqb skill parquet-advisor recipes | head -1
 | L0 footer | `pqb table-file FILE | pqb bytemass` | per column: compressed/uncompressed bytes, codec, data encoding, dictionary bytes, value count, null fraction, first/last value, bytes per value, bytes per row, compression ratio | cheap (footer only) |
 | Table files | `cat TABLE.ndjson \| pqb ls files` | the table's active files (path, blob, size) | cheap (log only) |
 | L1 columns | `pqb profile FILE --rows first:8192` | physical kind, nulls, NDV, entropy, top values, min/max, string lengths, runs, monotonicity | decode |
-| L1 suggestions | `pqb table-file FILE \| pqb list suggestions \| pqb get suggestion` | per column: rule, message, remedy, verified, savings_bytes — a potential rewrite, then its controlled estimate (a dictionary, a Delta encoding, zstd, a narrower type) on one representative row group | decode |
+| L1 suggestions | `pqb list suggestions FILE \| pqb get suggestion FILE` | per column: rule, message, remedy, verified, savings_bytes — a potential rewrite, then its controlled estimate (a dictionary, a Delta encoding, zstd, a narrower type) on one representative row group | decode |
 
 Not in the CLI (do not invent measurements): ALP encoding, page/min/max
 overlap, JSON-explode rewrites, pairwise/locality measures, and pattern
@@ -47,8 +47,8 @@ unverified).
    `compressed_bytes`. Do not tune a 0.2% column before the 70% column.
 2. **Column facts.** `pqb profile data.parquet --rows first:8192`.
    Pass the same local file, or a file `list files` named from a table.
-3. **Measured suggestions.** `pqb table-file data.parquet | pqb list
-   suggestions | pqb get suggestion` detects rewrites on that sample (binary
+3. **Measured suggestions.** `pqb list suggestions data.parquet | pqb get
+   suggestion data.parquet` detects rewrites on that sample (binary
    UUIDs, dictionary off) and measures each against a control written by the
    same writer at the same codec and level; `verified` says whether the
    control confirms, and only then is `savings_bytes` present.

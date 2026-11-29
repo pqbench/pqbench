@@ -28,8 +28,10 @@ enum ListCollection {
     PartitionVersions(crate::partition::version::ListArgs),
     /// List a file's columns and their byte masses (Table-file refs on stdin)
     Columns(crate::bytemass::BytemassArgs),
-    /// List potential storage suggestions for each local blob (PATHs, or Table-file refs on stdin)
+    /// List potential storage suggestions for one local Parquet file
     Suggestions(crate::lint::SuggestionsArgs),
+    /// List storage suggestions from each partition's metadata (Partition records on stdin)
+    PartitionSuggestions,
 }
 
 /// List a collection: the walk's list verb.
@@ -48,23 +50,48 @@ pub(crate) async fn run(
         }
         ListCollection::PartitionVersions(args) => crate::partition::version::run(args).await,
         ListCollection::Columns(args) => crate::bytemass::run(lake, workspace, args).await,
-        ListCollection::Suggestions(args) => crate::lint::run(args).await,
+        local => unreachable!("{} is a local filter", local.name()),
+    }
+}
+
+/// List a collection that reads only local bytes or standard input.
+pub(crate) fn run_local(args: &ListArgs) -> Result<(), CliError> {
+    match &args.collection {
+        ListCollection::Suggestions(args) => crate::lint::run(args),
+        ListCollection::PartitionSuggestions => crate::lint::partition_suggestions(),
+        remote => unreachable!("{} reads a catalog or an object store", remote.name()),
+    }
+}
+
+impl ListCollection {
+    /// The collection's name, used in configuration errors.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Catalogs(_) => "list catalogs",
+            Self::Schemas(_) => "list schemas",
+            Self::Tables(_) => "list tables",
+            Self::Files(_) => "list files",
+            Self::Partitions(_) => "list partitions",
+            Self::PartitionVersions(_) => "list partition-versions",
+            Self::Columns(_) => "list columns",
+            Self::Suggestions(_) => "list suggestions",
+            Self::PartitionSuggestions => "list partition-suggestions",
+        }
     }
 }
 
 impl ListArgs {
     /// The command's name, used in configuration errors.
     pub(crate) fn name(&self) -> &'static str {
-        match self.collection {
-            ListCollection::Catalogs(_) => "list catalogs",
-            ListCollection::Schemas(_) => "list schemas",
-            ListCollection::Tables(_) => "list tables",
-            ListCollection::Files(_) => "list files",
-            ListCollection::Partitions(_) => "list partitions",
-            ListCollection::PartitionVersions(_) => "list partition-versions",
-            ListCollection::Columns(_) => "list columns",
-            ListCollection::Suggestions(_) => "list suggestions",
-        }
+        self.collection.name()
+    }
+
+    /// Whether the collection reads only local bytes or standard input.
+    pub(crate) fn local(&self) -> bool {
+        matches!(
+            self.collection,
+            ListCollection::Suggestions(_) | ListCollection::PartitionSuggestions
+        )
     }
 
     /// Whether the collection reads a catalog: the storage-only level

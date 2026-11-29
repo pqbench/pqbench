@@ -32,8 +32,10 @@ impl Remedy {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, Resource)]
 #[serde(default)]
 pub struct Suggestion {
-    /// `{blob}/columns/{column}/suggestions/{rule}`.
-    #[resource(name = "blobs/{service}/{locator}/columns/{column}/suggestions/{rule}")]
+    /// `{blob}/columns/{column}/suggestions/{suggestion}`, where the last
+    /// segment is the rule id: the derive takes the resource's noun from the
+    /// placeholder's name, so it cannot be `{rule}`.
+    #[resource(name = "blobs/{service}/{locator}/columns/{column}/suggestions/{suggestion}")]
     pub name: String,
     /// The stable rule id.
     pub rule: String,
