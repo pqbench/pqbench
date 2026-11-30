@@ -22,11 +22,6 @@
 //! headers, raw page bytes, or footer metadata runs on any leaf, repeated ones
 //! included. A rule's footer facts are read from metadata; a column's cells are
 //! decoded once, and only when a rule actually reads its values.
-//!
-//! Three rules read no file at all: `tombstones`, `small-files`, and
-//! `delete-files` decide from the totals `list partitions` folded, so they hold
-//! for every partition, including the ones a host with little network never
-//! copies. [`partition_suggestions`] is that set.
 
 mod base64;
 mod codec;
@@ -41,7 +36,6 @@ mod int64_narrow;
 mod int96;
 mod numeric_text;
 mod page_size;
-mod partition;
 mod price;
 mod stats;
 mod text_timestamp;
@@ -75,7 +69,6 @@ pub use int64_narrow::INT64_NARROW_RULE;
 pub use int96::INT96_TIMESTAMP_RULE;
 pub use numeric_text::NUMERIC_TEXT_RULE;
 pub use page_size::PAGE_SIZE_RULE;
-pub use partition::{partition_suggestions, DELETE_FILES_RULE, SMALL_FILES_RULE, TOMBSTONES_RULE};
 pub use stats::STATS_TRUNCATED_RULE;
 pub use text_timestamp::TEXT_TIMESTAMP_RULE;
 pub use uuid::UUID_TEXT_RULE;
@@ -1083,7 +1076,6 @@ fn column_suggestion(entry: &Verified<'_>, remedy: String) -> v1::Suggestion {
         rule: entry.rule.to_string(),
         column: entry.leaf.to_string(),
         table: entry.column.table.clone(),
-        partition: None,
         sample_rate: entry.column.sample_rate,
         size_bytes: entry.column.size_bytes,
         writer: entry.blob.writer.clone(),
@@ -1115,7 +1107,6 @@ fn file_suggestion(
         rule: rule_id.to_string(),
         column: String::new(),
         table: first.column.table.clone(),
-        partition: None,
         sample_rate: first.column.sample_rate,
         size_bytes: first.column.size_bytes,
         writer: first.blob.writer.clone(),
@@ -1171,15 +1162,4 @@ fn clears_noise_floor(column: &v1::Column) -> bool {
         .as_ref()
         .and_then(|mass| mass.compressed_bytes)
         .is_none_or(|bytes| bytes >= NOISE_FLOOR_BYTES)
-}
-
-/// A percentage with enough precision to show a small win.
-pub(crate) fn percent(value: f64) -> String {
-    if value < 0.1 {
-        "<0.1".to_string()
-    } else if value < 10.0 {
-        format!("{value:.1}")
-    } else {
-        format!("{value:.0}")
-    }
 }

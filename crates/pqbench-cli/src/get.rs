@@ -22,8 +22,8 @@ enum GetResource {
     Schema(crate::schema::NameArgs),
     /// Read one table's record (`CATALOG.SCHEMA.TABLE`)
     Table(crate::table::get::GetArgs),
-    /// Read one version's stored results (`name`, or a partition for its newest live version)
-    PartitionVersion(crate::partition::version::GetArgs),
+    /// Read one partition's newest stored results (`NAME`)
+    Partition(crate::partition::get::GetArgs),
     /// Read each partition's storage classes and cost (Partition records on stdin)
     #[command(long_about = crate::help::GET_PARTITION_PRICE_LONG_ABOUT)]
     PartitionPrice(crate::partition::price::PriceArgs),
@@ -37,7 +37,7 @@ impl GetResource {
             Self::Catalog(_) => "get catalog",
             Self::Schema(_) => "get schema",
             Self::Table(_) => "get table",
-            Self::PartitionVersion(_) => "get partition-version",
+            Self::Partition(_) => "get partition",
             Self::PartitionPrice(_) => "get partition-price",
         }
     }
@@ -54,7 +54,7 @@ impl GetArgs {
     pub(crate) fn requires_endpoint(&self) -> bool {
         !matches!(
             &self.resource,
-            GetResource::PartitionPrice(_) | GetResource::PartitionVersion(_)
+            GetResource::PartitionPrice(_) | GetResource::Partition(_)
         )
     }
 }
@@ -74,9 +74,7 @@ pub(crate) fn run(config: pqbench::Config, args: &GetArgs) -> Result<(), CliErro
         GetResource::Table(args) => crate::run_remote(config, |workspace, lake| async move {
             crate::table::get::run(&workspace, &lake, args).await
         }),
-        GetResource::PartitionVersion(args) => crate::run_remote(config, |_, _| async move {
-            crate::partition::version::get(args).await
-        }),
+        GetResource::Partition(args) => crate::partition::get::run(args),
         GetResource::PartitionPrice(args) => {
             crate::run_remote(config, |workspace, lake| async move {
                 crate::partition::price::run(&lake, &workspace, args).await

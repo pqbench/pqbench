@@ -24,9 +24,10 @@ tidyings; this page covers structure.
 - `crates/pqbench-driver` — a stateless runner (`pqbench-driver`) that writes
   two plain bash scripts into a store and runs them with bounded concurrency:
   `walk.sh` lists partitions, and `process-partition.sh` processes one. The
-  result directories are the state; the CLI reads them through
-  `PQB_DRIVER_STORE`. A run that reaches a catalog starts one `pqbench proxy`
-  from the same pinned image and points both scripts at it.
+  version directories are the state; the CLI reads each partition's newest
+  version through `PQB_DRIVER_STORE`, and `pqbench prune` deletes the older
+  ones. A run that reaches a catalog starts one `pqbench proxy` from the same
+  pinned image and points both scripts at it.
 
 ## Commands
 
@@ -37,7 +38,7 @@ walk stage. The measurement commands (`bytemass`, `compression`, `lz`) keep an
 `api.rs` and split the implementation across named modules; `skill` is a
 single module, and `summarize` is a small folder;
 the CLI renders tables and one file's HTML treemap, and `summarize` folds
-`partition-versions`. The shared support (`report`, `stats`, `time`, `config`,
+`partitions`. The shared support (`report`, `stats`, `time`, `config`,
 `dialect`, `http`, `capability`, `codecs`) sits at the crate root. The
 CLI adds the credential resolution (`credentials.rs`) and the proxy
 (`proxy.rs`); the library opens no socket and starts no thread, and a
@@ -104,7 +105,9 @@ caller that wants pacing or sharing points `PQB_ENDPOINT` at the proxy's URL.
 partition with `--jobs` at a time. There is no socket, map, state machine,
 retry, or checkpoint: a version's `_etag` and `_last_processed_time` are the
 state, and the script is the transition. The driver runs on one thread: it
-starts child processes, polls them, and sleeps briefly between polls.
+starts child processes, polls them, and sleeps briefly between polls. A run is
+append-only: an older version stays on disk, and `pqbench prune` is the one
+command that deletes it.
 
 ```mermaid
 flowchart TD
@@ -114,21 +117,24 @@ flowchart TD
     D -- yes --> E[instant no-op]
     D -- no --> F[store/process-partition.sh<br/>DIR PARTITION SAMPLE ETAG]
     F --> G[DIR.stage.pid]
-    G --> H[get partition-price<br/>list partition-suggestions<br/>download / bytemass / lint]
+    G --> H[get partition-price<br/>download / bytemass / lint]
     H --> I[write _etag and _last_processed_time]
     I --> J[atomic mv DIR.stage.pid to DIR]
-    J --> K[results/partition/etag]
-    F -- fails --> L[DIR.failed/partition.ndjson<br/>DIR.failed/sample.ndjson]
+    J --> K[catalog/schema/table/partition/etag]
+    F -- fails --> L[ETAG.failed/partition.ndjson<br/>ETAG.failed/sample.ndjson]
     L --> M[bash -x process-partition.sh ...]
     M --> F
 ```
 
 A walk that names an etag already done spawns nothing. A changed etag is a new
-directory, and the pruner removes the old one. A failed partition keeps its
-inputs in `{dir}.failed/` and names the exact `bash -x` command that fixes it;
-running that script by hand writes `{dir}` and removes `{dir}.failed/`, so the
-next driver run is a no-op. A step that outlives `step-timeout` kills the
-script's whole process group.
+directory; the old one stays until `pqbench prune` deletes it past
+`retained-version-count`. A failed partition keeps its inputs in
+`{dir}.failed/` and names the exact `bash -x` command that fixes it; running
+that script by hand writes `{dir}` and removes `{dir}.failed/`, so the next
+driver run is a no-op. A step that outlives `step-timeout` kills the script's
+whole process group. Prune also removes a `.failed` directory once a newer
+finished version superseded it, and keeps one that is newer than every
+finished version for inspection.
 
 ## Interfaces
 

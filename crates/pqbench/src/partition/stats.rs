@@ -1,9 +1,9 @@
-//! `partition::stats`: partition versions folded into totals per catalog,
-//! schema and table.
+//! `partition::stats`: partitions folded into totals per catalog, schema and
+//! table.
 
 use std::collections::BTreeMap;
 
-use crate::v1::{PartitionStats, PartitionVersion};
+use crate::v1::{Partition, PartitionStats};
 
 /// The running totals: one [`PartitionStats`] per catalog, schema and table
 /// seen, so the memory is the number of those, not of versions.
@@ -13,14 +13,14 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// Count one version into its catalog's, schema's and table's totals.
+    /// Count one partition into its catalog's, schema's and table's totals.
     ///
     /// # Errors
-    /// Fails when the version's name is not a partition version's.
-    pub fn add(&mut self, version: &PartitionVersion) -> Result<(), String> {
-        let ids = PartitionVersion::parse_name(&version.name)
-            .ok_or_else(|| format!("{} is not a partition version", version.name))?;
-        let (catalog, schema, table, _, _) = ids;
+    /// Fails when the partition's name is not a partition name.
+    pub fn add(&mut self, partition: &Partition) -> Result<(), String> {
+        let ids = Partition::parse_name(&partition.name)
+            .ok_or_else(|| format!("{} is not a partition", partition.name))?;
+        let (catalog, schema, table, _) = ids;
         let parents = [
             format!("catalogs/{catalog}"),
             format!("catalogs/{catalog}/schemas/{schema}"),
@@ -34,7 +34,7 @@ impl Summary {
                     name: format!("{parent}/partitionStats"),
                     ..PartitionStats::default()
                 });
-            add(stats, version);
+            add(stats, partition);
         }
         Ok(())
     }
@@ -47,23 +47,25 @@ impl Summary {
     }
 }
 
-fn add(stats: &mut PartitionStats, version: &PartitionVersion) {
-    if version.last_processed_time.is_some() {
+fn add(stats: &mut PartitionStats, partition: &Partition) {
+    if partition.last_processed_time.is_some() {
         stats.processed_partition_count += 1;
     }
     stats.partition_count += 1;
-    stats.file_count += version.file_count;
-    stats.size_bytes += version.size_bytes;
-    stats.removed_size_bytes += version.removed_size_bytes.unwrap_or(0);
+    stats.file_count += partition.file_count;
+    stats.size_bytes += partition.size_bytes;
+    stats.removed_size_bytes += partition.removed_size_bytes.unwrap_or(0);
     if let (Some(lowest), Some(highest)) = (
-        version.lowest_cost_per_month,
-        version.highest_cost_per_month,
+        partition.lowest_cost_per_month,
+        partition.highest_cost_per_month,
     ) {
         stats.priced_partition_count += 1;
         *stats.lowest_cost_per_month.get_or_insert(0.0) += lowest;
         *stats.highest_cost_per_month.get_or_insert(0.0) += highest;
     }
-    stats.last_modification_time = stats
-        .last_modification_time
-        .max(version.last_modification_time);
+    let last_modification_time = partition
+        .last_file
+        .as_ref()
+        .and_then(|file| file.modification_time);
+    stats.last_modification_time = stats.last_modification_time.max(last_modification_time);
 }

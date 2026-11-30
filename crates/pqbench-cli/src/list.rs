@@ -22,20 +22,15 @@ enum ListCollection {
     Tables(crate::table::list::ListArgs),
     /// List a table's active files (Table refs on stdin)
     Files(crate::file::list::ListArgs),
-    /// List a table's partitions (Table refs on stdin)
+    /// List a table's partitions (Table refs on stdin, or a store with `--store`)
     Partitions(crate::partition::list::ListArgs),
-    /// List the driver's partition versions (`PARENT`, or all)
-    PartitionVersions(crate::partition::version::ListArgs),
     /// List a file's columns and their byte masses (Table-file refs on stdin)
     Columns(crate::bytemass::BytemassArgs),
-    /// List storage suggestions from each partition's metadata (Partition records on stdin)
-    PartitionSuggestions,
 }
 
 /// List a collection: the walk's list verb.
 pub(crate) fn run(config: pqbench::Config, args: &ListArgs) -> Result<(), CliError> {
     match &args.collection {
-        ListCollection::PartitionSuggestions => crate::lint::partition_suggestions(),
         ListCollection::Catalogs(args) => crate::run_remote(config, |workspace, _| async move {
             crate::catalog::list::run(&workspace, args).await
         }),
@@ -48,18 +43,31 @@ pub(crate) fn run(config: pqbench::Config, args: &ListArgs) -> Result<(), CliErr
         ListCollection::Files(args) => crate::run_remote(config, |workspace, lake| async move {
             crate::file::list::run(&lake, &workspace, args).await
         }),
-        ListCollection::Partitions(args) => {
-            crate::run_remote(config, |workspace, lake| async move {
-                crate::partition::list::run(&lake, &workspace, args).await
-            })
-        }
-        ListCollection::PartitionVersions(args) => crate::run_remote(config, |_, _| async move {
-            crate::partition::version::run(args).await
-        }),
+        ListCollection::Partitions(args) => list_partitions(config, args),
         ListCollection::Columns(args) => crate::run_remote(config, |workspace, lake| async move {
             crate::bytemass::run(&lake, &workspace, args).await
         }),
     }
+}
+
+/// Read partitions from a store scope, or from a live table on standard input.
+fn list_partitions(
+    config: pqbench::Config,
+    args: &crate::partition::list::ListArgs,
+) -> Result<(), CliError> {
+    if args.parent.is_some() || args.store.is_some() {
+        let store = crate::store::resolve(args.store.clone())?;
+        return crate::partition::list::emit_store(&store, args.parent.as_deref());
+    }
+    if crate::stdin::is_stream() {
+        return crate::run_remote(config, |workspace, lake| async move {
+            crate::partition::list::run_live(&lake, &workspace, args).await
+        });
+    }
+    let Some(store) = pqbench_driver::env_store() else {
+        return Err("list partitions expects Table records on standard input, --store DIR, or PQB_DRIVER_STORE".into());
+    };
+    crate::partition::list::emit_store(&store, None)
 }
 
 impl ListCollection {
@@ -71,9 +79,7 @@ impl ListCollection {
             Self::Tables(_) => "list tables",
             Self::Files(_) => "list files",
             Self::Partitions(_) => "list partitions",
-            Self::PartitionVersions(_) => "list partition-versions",
             Self::Columns(_) => "list columns",
-            Self::PartitionSuggestions => "list partition-suggestions",
         }
     }
 }

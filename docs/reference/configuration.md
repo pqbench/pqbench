@@ -150,24 +150,26 @@ itself for a run that reaches a catalog.
 
 `pqbench-driver run` writes two bash scripts into its store and runs them:
 `walk.sh` lists partitions and `process-partition.sh` processes one. It reads
-one setting of its own from the same run-control file, from `[DEFAULT]` or from
-the section `PQB_PROFILE` names. The file is `~/.pqbenchrc`, or the path
+its settings from the same run-control file, from `[DEFAULT]` or from the
+section `PQB_PROFILE` names. The file is `~/.pqbenchrc`, or the path
 `PQB_CONFIG_FILE` names:
 
 ```ini
 [DEFAULT]
 step-timeout = 300
+retained-version-count = 5
 ```
 
 | Key | Role | Default |
 | --- | --- | --- |
 | `step-timeout` | seconds one partition script may run before its process group is killed | `300` |
+| `retained-version-count` | finished versions `pqbench prune` keeps per partition; a positive integer | `5` |
 
-It changes rarely, so it lives only in the file: it is not a flag and has no
-environment variable of its own. The command line carries what changes per run
-(`--jobs`, `--walk-period-seconds`, `--low-network`), the file what an operator
-sets once. The key sits beside the profile's, and either side ignores the
-other's.
+They change rarely, so they live only in the file: neither is a flag and
+neither has an environment variable of its own. The command line carries what
+changes per run (`--jobs`, `--walk-period-seconds`, `--low-network`), the file
+what an operator sets once. The keys sit beside the profile's, and either side
+ignores the other's.
 
 A script that outlives `step-timeout` has its whole process group killed, so no
 hung worker outlives its step and no `.stage` directory is left behind. The
@@ -176,9 +178,12 @@ would kill a healthy walk halfway.
 
 The store holds `walk.sh`, `process-partition.sh`, `partitions.ndjson.zst` (one
 standard Zstandard frame of NDJSON, which `zstdcat` reads), `_last_walk_time`,
-and `results/{partition}/{etag}/`. A version's `_etag` and
+`.jobs/` for the run in flight, and
+`{catalog}/{schema}/{table}/{partition}/{etag}/`. A version's `_etag` and
 `_last_processed_time` are its whole state: a matching etag with a processed
-time makes the next run an instant no-op.
+time makes the next run an instant no-op. A run is append-only, so older
+versions stay until `pqbench prune` deletes them; `--dry-run` prints the paths
+it would delete.
 
 ## Example
 

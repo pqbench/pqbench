@@ -6,16 +6,18 @@
 //! bounds concurrency and preserves a failure; the scripts are the work and can
 //! be run by hand.
 //!
-//! There is no socket, map, state machine, retry, or checkpoint. A
-//! partition is done when its directory's `_etag` equals the walk's etag and it
-//! has `_last_processed_time`; running its script again is an instant no-op.
+//! There is no socket, map, state machine, retry, or checkpoint. A partition
+//! is done when its directory's `_etag` equals the walk's etag and it has
+//! `_last_processed_time`; running its script again is an instant no-op. The
+//! run is append-only: an older version stays on disk until `pqbench prune`
+//! deletes it.
 //!
-//! `pqbench list partition-versions`, `get partition-version`, and
-//! `summarize partition-versions` read the same result directories through
-//! `PQB_DRIVER_STORE` (the store readers re-exported here); `pqbench-driver
-//! list suggestions` prints what the processed partitions measured.
+//! `pqbench list partitions`, `get partition`, and `summarize partitions`
+//! read the store's newest version per partition through `PQB_DRIVER_STORE`
+//! (the readers re-exported here).
 
-pub use store::{env_store, read_suggestions, read_version_results, read_versions};
+pub use run_control::retained_version_count;
+pub use store::{absolute, env_store, prune, read_partition_results, read_partitions, STORE_ENV};
 
 mod process;
 mod run;
@@ -42,32 +44,8 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Walk once, process every partition that changed, and prune stale results
+    /// Walk once and process every partition that changed
     Run(RunArgs),
-    /// List a collection the store holds
-    List(ListArgs),
-}
-
-#[derive(Args)]
-pub(crate) struct ListArgs {
-    #[command(subcommand)]
-    collection: ListCollection,
-}
-
-#[derive(Subcommand)]
-enum ListCollection {
-    /// List the suggestions the processed partitions measured (`PARENT`, or all)
-    Suggestions(SuggestionListArgs),
-}
-
-#[derive(Args)]
-pub(crate) struct SuggestionListArgs {
-    /// only the versions under this catalog, schema, table or partition
-    /// (`catalogs/…`); every version without it
-    parent: Option<String>,
-    /// the driver's store (default: PQB_DRIVER_STORE)
-    #[arg(long, env = store::STORE_ENV, value_name = "DIR")]
-    store: PathBuf,
 }
 
 #[derive(Args)]
@@ -106,9 +84,6 @@ pub fn run() -> ExitCode {
     let cli = Cli::parse();
     let result = match &cli.command {
         Command::Run(args) => run::run(args),
-        Command::List(ListArgs {
-            collection: ListCollection::Suggestions(args),
-        }) => list_suggestions(args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -117,16 +92,4 @@ pub fn run() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-/// Print the suggestions the processed partitions under `parent` measured, one
-/// per line, largest saving first.
-fn list_suggestions(args: &SuggestionListArgs) -> Result<(), String> {
-    let store = store::absolute(&args.store);
-    for suggestion in read_suggestions(&store, args.parent.as_deref())? {
-        let line = serde_json::to_string(&suggestion)
-            .map_err(|error| format!("cannot write a suggestion: {error}"))?;
-        println!("{line}");
-    }
-    Ok(())
 }

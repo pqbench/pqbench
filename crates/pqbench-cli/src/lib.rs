@@ -23,12 +23,14 @@ mod lz;
 mod metastore;
 mod partition;
 mod proxy;
+mod prune;
 mod render;
 mod sample;
 mod schema;
 mod skill;
 mod source;
 mod stdin;
+mod store;
 mod summarize;
 mod table;
 mod table_file;
@@ -144,6 +146,13 @@ enum Command {
         after_long_help = help::PROXY_AFTER
     )]
     Proxy(proxy::ProxyArgs),
+    #[command(
+        about = help::PRUNE_ABOUT,
+        long_about = help::PRUNE_LONG_ABOUT,
+        after_help = help::PRUNE_AFTER,
+        after_long_help = help::PRUNE_AFTER
+    )]
+    Prune(prune::PruneArgs),
 }
 
 /// Parse the command line, resolve the shared configuration, and run one
@@ -168,12 +177,13 @@ pub fn run() -> ExitCode {
 /// needs: a local filter runs directly, a command that reads a catalog or an
 /// object store gets a new current-thread runtime.
 fn dispatch(cli: Cli) -> Result<(), CliError> {
+    let profile = cli.config.profile.clone();
     let config = config::resolve(
         cli.command.name(),
         &cli.config,
         cli.command.requires_endpoint(),
     )?;
-    cli.command.run(config)
+    cli.command.run(config, profile.as_deref())
 }
 
 /// Run a command that reads a catalog or an object store: one new
@@ -203,7 +213,7 @@ pub(crate) fn run_future<F: std::future::Future<Output = Result<(), CliError>>>(
 impl Command {
     /// Run the command: a local filter runs directly, a remote command gets a
     /// current-thread runtime and a workspace.
-    fn run(self, config: pqbench::Config) -> Result<(), CliError> {
+    fn run(self, config: pqbench::Config, profile: Option<&str>) -> Result<(), CliError> {
         match self {
             Command::Lz(args) => lz::run(&args),
             Command::Compression(args) => compression::run(&args),
@@ -215,6 +225,14 @@ impl Command {
             Command::Format(args) => format::run(&args),
             Command::List(args) => list::run(config, &args),
             Command::Get(args) => get::run(config, &args),
+            Command::Prune(args) => prune::run(&args, profile),
+            command => command.run_network(config),
+        }
+    }
+
+    /// Run a command that always reads a catalog or an object store.
+    fn run_network(self, config: pqbench::Config) -> Result<(), CliError> {
+        match self {
             Command::Bytemass(args) => run_remote(config, |workspace, lake| async move {
                 bytemass::run(&lake, &workspace, &args).await
             }),
@@ -224,6 +242,7 @@ impl Command {
             Command::Proxy(args) => run_remote(config, |workspace, _| async move {
                 proxy::run(&workspace, &args).await
             }),
+            _ => unreachable!("a local command does not reach the network path"),
         }
     }
 
@@ -253,6 +272,7 @@ impl Command {
             Command::Download(_) => "download",
             Command::Skill(_) => "skill",
             Command::Proxy(_) => "proxy",
+            Command::Prune(_) => "prune",
             _ => unreachable!("the resource verbs name themselves"),
         }
     }

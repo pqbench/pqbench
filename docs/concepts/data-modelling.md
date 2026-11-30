@@ -64,7 +64,6 @@ graph TD
     Table --> Partition
     TableFile --> Blob
     Partition --> PartitionPrice
-    Partition --> PartitionVersion
     Partition --> Suggestion
     Blob --> Column
     Column --> Suggestion
@@ -76,7 +75,7 @@ graph TD
 | `Schema` | `Catalog` |
 | `Table` | `Schema` |
 | `TableFile`, `Partition` | `Table` |
-| `PartitionPrice`, `PartitionVersion` | `Partition` |
+| `PartitionPrice` | `Partition` |
 | `PartitionStats` | `Catalog`, `Schema` or `Table` (one pattern each, AIP-122) |
 | `Column` | `Blob` |
 | `Suggestion` | `Column` |
@@ -94,10 +93,12 @@ Two consequences:
   totals, with references to three of them (`first_file`, `last_file`,
   `sample_file`).
 - A storage class is a `Blob` fact (`storage_class`), read from storage, not
-  from the log, so it is not a `Partition` field. A partition's price is its
-  singleton child (`…/partitions/{partition}/price`, AIP-156), read with `get`
-  from the partition's record: the classes of the three referenced files'
-  blobs, and the partition's bytes at each.
+  from the log, so it is not a live `Partition` field. A partition's price is
+  its singleton child (`…/partitions/{partition}/price`, AIP-156), read with
+  `get` from the partition's record: the classes of the three referenced
+  files' blobs, and the partition's bytes at each. The driver's store enriches
+  a `Partition` with its processed time and the price's cost bounds; those
+  fields are absent on a live `list partitions` record.
 - An analysis's parent is the **column**. A coarser scope is an aggregate, not a
   second parent: a file-level read uses the `-` wildcard id (AIP-159).
 

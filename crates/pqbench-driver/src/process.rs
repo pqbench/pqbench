@@ -96,7 +96,7 @@ impl Runner {
 
     /// Run `script` with no step limit: the walk runs table after table, so a
     /// per-step limit would kill a healthy one halfway. Its standard error goes
-    /// to `{store}/.driver-jobs/walk.stderr`, so a failed walk can be read.
+    /// to `{store}/.jobs/walk.stderr`, so a failed walk can be read.
     pub(crate) fn run_unbounded(
         &self,
         store: &Path,
@@ -104,7 +104,7 @@ impl Runner {
         arguments: &[String],
         environment: &[(String, String)],
     ) -> Result<(), String> {
-        let directory = store.join(".driver-jobs");
+        let directory = store.join(".jobs");
         std::fs::create_dir_all(&directory)
             .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
         let mut spawned = self.spawn_unbounded(

@@ -49,9 +49,9 @@ fn list_columns_carries_the_file_size() {
     }
 }
 
-fn version(table: &str, partition: &str, etag: &str, fields: serde_json::Value) -> String {
+fn partition(table: &str, partition: &str, fields: serde_json::Value) -> String {
     let mut record = serde_json::json!({
-        "name": format!("catalogs/c/schemas/s/tables/{table}/partitions/{partition}/versions/{etag}"),
+        "name": format!("catalogs/c/schemas/s/tables/{table}/partitions/{partition}"),
     });
     record
         .as_object_mut()
@@ -60,37 +60,39 @@ fn version(table: &str, partition: &str, etag: &str, fields: serde_json::Value) 
     format!("{record}\n")
 }
 
-/// Every version counts as a partition and adds up; an unpriced one adds no
-/// cost; each catalog comes before its schemas and each schema before its
-/// tables.
+fn last_file(modification_time: u64) -> serde_json::Value {
+    serde_json::json!({"modification_time": modification_time})
+}
+
+/// Every partition counts as one and adds up; an unpriced one adds no cost;
+/// each catalog comes before its schemas and each schema before its tables.
+/// Live records carry `last_file`, store records carry the processed time and
+/// cost bounds.
 #[test]
-fn summarize_partition_versions_totals_each_level() {
+fn summarize_partitions_totals_each_level() {
     let input = [
-        version(
+        partition(
             "a",
             "day%3D1",
-            "01",
             serde_json::json!({"last_processed_time": 100, "file_count": 2, "size_bytes": 100,
-                "removed_size_bytes": 10, "last_modification_time": 5,
+                "removed_size_bytes": 10, "last_file": last_file(5),
                 "lowest_cost_per_month": 1.0, "highest_cost_per_month": 3.0}),
         ),
-        version(
+        partition(
             "a",
             "day%3D2",
-            "03",
             serde_json::json!({"file_count": 1, "size_bytes": 50,
-                "last_modification_time": 7}),
+                "last_file": last_file(7)}),
         ),
-        version(
+        partition(
             "b",
             "day%3D1",
-            "04",
             serde_json::json!({"last_processed_time": 200, "file_count": 1, "size_bytes": 20,
                 "lowest_cost_per_month": 0.5, "highest_cost_per_month": 0.5}),
         ),
     ]
     .concat();
-    let output = pipe(&["summarize", "partition-versions"], input.as_bytes());
+    let output = pipe(&["summarize", "partitions"], input.as_bytes());
     assert!(
         output.status.success(),
         "{}",
@@ -129,12 +131,12 @@ fn summarize_partition_versions_totals_each_level() {
     assert!(rows[3].get("last_modification_time").is_none());
 }
 
-/// A record that is not a partition version fails the run.
+/// A record that is not a partition fails the run.
 #[test]
-fn summarize_partition_versions_refuses_another_record() {
+fn summarize_partitions_refuses_another_record() {
     let output = pipe(
-        &["summarize", "partition-versions"],
-        b"{\"name\":\"catalogs/c/schemas/s/tables/a/partitions/day%3D1\"}\n",
+        &["summarize", "partitions"],
+        b"{\"name\":\"catalogs/c/schemas/s/tables/a/files/part-0.parquet\"}\n",
     );
     assert!(!output.status.success());
 }

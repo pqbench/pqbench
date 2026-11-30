@@ -133,9 +133,10 @@ holds one, so a table that never deletes and a format without delete files
 report nothing. Their bytes are mixed into the partition's `etag`, so rewriting
 them invalidates a cached record.
 
-`pqb ls partition-suggestions` turns both into the rule that removes them:
-`tombstones` for a table an expire has not finished, and `delete-files` for a
-table a rewrite has not merged.
+`pqb ls partitions` reports both on the `Partition` record itself:
+`removed_file_count` and `removed_size_bytes` for the files an expire has not
+finished, and `delete_file_count` and `delete_size_bytes` for the deletes a
+rewrite has not merged.
 
 ## Report
 

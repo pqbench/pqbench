@@ -7,6 +7,9 @@
 #
 # A real file holds a bearer, so keep it readable only by its owner
 # (`chmod 600 ~/.pqbenchrc`).
+#
+# pqbench-driver reads two optional keys from the same sections:
+# step-timeout (default 300 seconds) and retained-version-count (default 5).
 
 [DEFAULT]
 endpoint     = https://dbc-abc123.cloud.databricks.com

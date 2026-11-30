@@ -1,6 +1,6 @@
-//! `pqbench-driver run`: write the scripts, walk once, process the partitions
-//! the walk listed with bounded concurrency, and prune what the walk no longer
-//! lists.
+//! `pqbench-driver run`: write the scripts, walk once, and process the
+//! partitions the walk listed with bounded concurrency. The run is
+//! append-only; `pqbench prune` deletes older versions.
 //!
 //! There is no map, no state machine, no retry and no socket: a version's
 //! `_etag` and `_last_processed_time` are the state, and its script is the
@@ -12,7 +12,7 @@
 //! No worker threads, no channels, no shared queue — the driver's state is the
 //! two lists it walks.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -65,28 +65,27 @@ pub(crate) fn run(args: &RunArgs) -> Result<(), String> {
     let store = store::absolute(&args.store);
     fs::create_dir_all(&store)
         .map_err(|error| format!("cannot create {}: {error}", store.display()))?;
+    let _lock = store::lock(&store)?;
     let scripts = scripts::materialize(&store)?;
     let run_control = run_control::read()?;
     let binary = crate::process::PinnedBinary::open(args.pqbench.as_deref())?;
 
     // One proxy for the whole run: every `pqbench` the two scripts start shares
     // its cache and its pacer. It dies with this function.
-    let proxy = start_proxy(args, &binary)?;
+    let proxy = start_proxy(args, &binary, run_control.endpoint.as_deref())?;
     let runner = Runner::new(binary, run_control.step_timeout);
 
     let environment = base_environment(args, proxy.as_ref());
     walk(args, &store, &scripts, &runner, &environment)?;
 
     let partitions = store::read_walk(&store)?;
-    let jobs_directory = store.join("jobs");
+    let jobs_directory = store.join(".jobs");
     let _ = fs::remove_dir_all(&jobs_directory);
     fs::create_dir_all(&jobs_directory)
         .map_err(|error| format!("cannot create {}: {error}", jobs_directory.display()))?;
-    let mut expected = BTreeSet::new();
     let mut jobs = Vec::new();
     for (at, partition) in partitions.iter().enumerate() {
-        let directory = store::version_path(&store, &partition.name, &partition.etag);
-        expected.insert(directory.clone());
+        let directory = store::version_path(&store, &partition.name, &partition.etag)?;
         if store::is_processed(&directory, &partition.etag) {
             continue;
         }
@@ -102,7 +101,6 @@ pub(crate) fn run(args: &RunArgs) -> Result<(), String> {
         args.jobs(),
     );
     let _ = fs::remove_dir_all(&jobs_directory);
-    store::prune(&store, &expected)?;
     report_failures(&failures)
 }
 
@@ -297,8 +295,12 @@ fn base_environment(args: &RunArgs, proxy: Option<&Proxy>) -> Vec<(String, Strin
 
 /// Start the run's proxy when the run reaches a catalog: a `--walk-tables` run
 /// with no endpoint configured reads local tables only, and starts none.
-fn start_proxy(args: &RunArgs, binary: &PinnedBinary) -> Result<Option<Proxy>, String> {
-    if args.walk_tables.is_some() && !endpoint_configured() {
+fn start_proxy(
+    args: &RunArgs,
+    binary: &PinnedBinary,
+    config_endpoint: Option<&str>,
+) -> Result<Option<Proxy>, String> {
+    if args.walk_tables.is_some() && config_endpoint.is_none() && !endpoint_configured() {
         return Ok(None);
     }
     Proxy::start(binary).map(Some)

@@ -292,6 +292,9 @@ impl Fold {
             removed_size_bytes: Some(self.removed_size_bytes),
             delete_file_count: has_deletes.then_some(self.delete_file_count),
             delete_size_bytes: has_deletes.then_some(self.delete_size_bytes),
+            last_processed_time: None,
+            lowest_cost_per_month: None,
+            highest_cost_per_month: None,
         }
     }
 }
@@ -411,9 +414,7 @@ mod tests {
 
     /// A partition's etag covers its removed files: a tombstone-only partition
     /// whose tombstones change has a different etag, and vacuuming them returns
-    /// the etag the partition had before the files were removed. A cached
-    /// `tombstones` suggestion is therefore invalidated when `VACUUM` runs or
-    /// more tombstones accumulate.
+    /// the etag the partition had before the files were removed.
     #[test]
     fn removed_files_change_a_partitions_etag() {
         let live = TableFile {

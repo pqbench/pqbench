@@ -125,14 +125,14 @@ fn suggestions_render_as_one_curated_table() {
         "\n",
         r#"{"name":"blobs/s3/bucket%2Forders.parquet/suggestions/codec","rule":"codec","message":"2 columns (a, b): saves 4096 bytes across file","remedy":"'delta.parquet.compression.codec'='zstd'","savings_bytes":4096}"#,
         "\n",
-        r#"{"name":"catalogs/shop/schemas/sales/tables/orders/partitions/day%3D1/suggestions/tombstones","rule":"tombstones","message":"removed files no active file holds","remedy":"VACUUM"}"#,
+        r#"{"name":"blobs/s3/bucket%2Forders.parquet/columns/ts/suggestions/int96-timestamp","rule":"int96-timestamp","column":"ts","message":"legacy INT96 timestamp","remedy":"write TIMESTAMP(MICROS, true)"}"#,
         "\n",
     );
     let stdout = format_stream(document.as_bytes());
     assert_eq!(
         stdout.matches("COLUMN").count(),
         1,
-        "a column, a file-wide, and a partition suggestion are one table: {stdout}"
+        "column and file-wide suggestions are one table: {stdout}"
     );
     for header in ["COLUMN", "RULE", "SAVINGS", "REMEDY", "MESSAGE"] {
         assert!(stdout.contains(header), "{header} header: {stdout}");
@@ -150,10 +150,7 @@ fn suggestions_render_as_one_curated_table() {
         "a file-wide suggestion has no column: {stdout}"
     );
     assert_eq!(&file_wide[2..4], ["4.0", "KiB"], "{stdout}");
-    let partition = row(&stdout, "tombstones");
-    assert_eq!(
-        partition[0], "-",
-        "a partition suggestion has no column: {stdout}"
-    );
-    assert_eq!(partition[2], "-", "no measurement, no savings: {stdout}");
+    let unmeasured = row(&stdout, "int96-timestamp");
+    assert_eq!(unmeasured[0], "ts", "{stdout}");
+    assert_eq!(unmeasured[2], "-", "no measurement, no savings: {stdout}");
 }

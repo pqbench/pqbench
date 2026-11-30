@@ -95,3 +95,12 @@ fn lint_help_names_the_targets_and_neighbors() {
     assert!(stdout.contains("pqbench --help"), "{stdout}");
     assert!(!stdout.contains("parquet.apache.org"), "{stdout}");
 }
+
+#[test]
+fn prune_help_names_the_store_and_dry_run() {
+    let stdout = help(&["prune", "--help"]);
+    assert!(stdout.contains("--store"), "{stdout}");
+    assert!(stdout.contains("--dry-run"), "{stdout}");
+    assert!(stdout.contains("retained-version-count"), "{stdout}");
+    assert!(stdout.contains("pqbench list --help"), "{stdout}");
+}
