@@ -1,14 +1,13 @@
-//! Synchronous Unix filters: `values`, `parents`, `map`, and `drive`.
+//! Synchronous Unix stdin readers: `values` and `parents`.
 //!
-//! Commands that read no network run directly on standard input's lines and
-//! standard output's buffer, with no Tokio streams or tasks.
+//! Commands that read no network and format or summarize stdin run directly on
+//! standard input's lines, with no Tokio streams or tasks.
 
 use std::io::{self, BufRead, BufReader};
 
 use pqbench::v1::Resource;
 use serde_json::Value;
 
-use crate::emit::Emitter;
 use crate::stdin::is_stream;
 use crate::CliError;
 
@@ -23,11 +22,7 @@ pub(crate) fn values(
     Ok(BufReader::new(io::stdin())
         .lines()
         .filter_map(move |line| match line {
-            Ok(line) if line.trim().is_empty() => None,
-            Ok(line) => Some(
-                serde_json::from_str::<Value>(&line)
-                    .map_err(|error| format!("{command} reads NDJSON records: {error}").into()),
-            ),
+            Ok(line) => decode_line(command, line.as_bytes()),
             Err(error) => Some(Err(error.into())),
         }))
 }
@@ -40,42 +35,21 @@ pub(crate) fn parents<M: Resource>(
     if !is_stream() {
         return Err(format!("{command} reads {} records on standard input", M::NOUN).into());
     }
-    Ok(BufReader::new(io::stdin())
-        .lines()
-        .filter_map(move |line| match line {
-            Ok(line) if line.trim().is_empty() => None,
-            Ok(line) => Some(record(command, &line)),
-            Err(error) => Some(Err(error.into())),
-        }))
+    Ok(values(command)?.map(|record| record.and_then(decode_record::<M>)))
 }
 
-/// One NDJSON line, read as the record `M` it spells.
-fn record<M: Resource>(command: &str, line: &str) -> Result<M, CliError> {
-    let value: Value = serde_json::from_str(line)
-        .map_err(|error| format!("{command} reads NDJSON records: {error}"))?;
-    Ok(M::from_json(value)?)
-}
-
-/// Write every record to standard output, report per-record errors on standard
-/// error, and fail at the end when any record was dropped.
-pub(crate) fn drive<B: serde::Serialize>(
-    rows: impl Iterator<Item = Result<B, CliError>>,
-) -> Result<(), CliError> {
-    let mut emit = Emitter::open();
-    let mut dropped = 0;
-    for row in rows {
-        match row {
-            Ok(row) => {
-                if emit.write(&row)?.is_break() {
-                    break;
-                }
-            }
-            Err(error) => {
-                crate::error::report(&error);
-                dropped += 1;
-            }
-        }
+/// Parse one NDJSON line as a JSON value, skipping blank lines.
+pub(crate) fn decode_line(command: &str, line: &[u8]) -> Option<Result<Value, CliError>> {
+    if line.iter().all(u8::is_ascii_whitespace) {
+        return None;
     }
-    emit.finish()?;
-    crate::error::fail_when_dropped(dropped)
+    Some(
+        serde_json::from_slice(line)
+            .map_err(|error| format!("{command} reads NDJSON records: {error}").into()),
+    )
+}
+
+/// Decode a JSON value into resource `M`.
+pub(crate) fn decode_record<M: Resource>(value: Value) -> Result<M, CliError> {
+    M::from_json(value).map_err(CliError::from)
 }

@@ -112,8 +112,8 @@ username_encoded  BYTE_ARRAY  UNCOMPRESSED  dict      446197      441331     148
 url_encoded       BYTE_ARRAY  UNCOMPRESSED  dict      907117      901963     302.37    3000
 ```
 
-`lint` and `compression` explain it. The
-[Showcases](https://pqbench.github.io/pqbench/guides/showcases/) page walks them end to
+`lint` explains it. The
+[Showcases](https://pqbench.github.io/pqbench/guides/showcases/) page walks it end to
 end.
 
 ## Commands
@@ -122,41 +122,6 @@ The core measurements. The walk's [`get` and `list`](#the-walk-end-to-end) come
 first; the [CLI reference](https://pqbench.github.io/pqbench/reference/cli/) covers
 every command, and [Documents](https://pqbench.github.io/pqbench/reference/documents/)
 maps the records they exchange.
-
-### lz
-
-lzbench-style compression benchmark over raw file bytes. The default sweeps
-every wired codec (zstd, lz4, gzip, snappy); `-c codec@level` (repeatable)
-picks one config:
-
-```console run
-$ pqb lz data/samples/squad.parquet --samples 1 --warmup-iterations 0 | pqb fmt
-codec   level  compress MB/s  decompress MB/s  ratio
-------  -----  -------------  ---------------  -----
-gzip        1            ±44             ±226   0.85
-zstd        1           ±915            ±1391   0.85
-lz4         1          ±2176            ±5180   0.98
-snappy      1          ±1608            ±1981   0.99
-```
-
-Speeds vary run to run; the stream is NDJSON.
-
-### compression
-
-The same sweep over a parquet file's encoded pages. The input must be
-NONE-compressed; `--per-column` adds a report per column.
-
-```console run
-$ pqb compression crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet --samples 1 --warmup-iterations 0 | pqb fmt
-codec   level  compress MB/s  decompress MB/s  ratio
-------  -----  -------------  ---------------  -----
-zstd        1           ±458            ±1722   0.56
-gzip        1            ±68             ±270   0.58
-lz4         1           ±897            ±8476   0.81
-snappy      1           ±912            ±2101   0.81
-```
-
-The stream is NDJSON.
 
 ### bytemass
 

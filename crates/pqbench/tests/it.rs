@@ -15,29 +15,20 @@ mod support;
 #[path = "bytemass_e2e.rs"]
 mod bytemass_e2e;
 
-#[path = "compression_e2e.rs"]
-mod compression_e2e;
-
 #[path = "delta.rs"]
 mod delta;
 
 #[path = "file_metadata.rs"]
 mod file_metadata;
 
-#[path = "file_selection.rs"]
-mod file_selection;
-
 #[path = "iceberg.rs"]
 mod iceberg;
-
-#[path = "lz_e2e.rs"]
-mod lz_e2e;
-
-#[path = "object_patterns.rs"]
-mod object_patterns;
 
 #[path = "redset_e2e.rs"]
 mod redset_e2e;
 
 #[path = "sampling.rs"]
 mod sampling;
+
+#[path = "stream.rs"]
+mod stream;

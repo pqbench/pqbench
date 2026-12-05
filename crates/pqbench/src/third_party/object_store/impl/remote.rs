@@ -17,9 +17,7 @@ use async_trait::async_trait;
 use chrono::DateTime;
 use url::Url;
 
-use crate::third_party::object_store::api::{
-    Error, ObjectReader, ObjectStat, PrefixListing, Remote,
-};
+use crate::third_party::object_store::api::{Error, ObjectReader, ObjectStat, Remote};
 use crate::third_party::reqwest::r#impl::Http;
 
 /// How long the store retries a failed request, the credential probes
@@ -188,35 +186,6 @@ impl Stores {
         Ok(ObjectReader::from_remote(Box::new(S3 { store, location })))
     }
 
-    /// List one level of children under `url` with S3's delimiter. Listing does
-    /// not recurse, so a table walk reads one prefix per round trip.
-    pub(crate) async fn list_remote(
-        &self,
-        url: &Url,
-        options: &[(String, String)],
-    ) -> Result<PrefixListing, Error> {
-        let (store, location) = self.s3_store(url, options)?;
-        let prefix = (!location.as_ref().is_empty()).then_some(&location);
-        let result = store
-            .backend
-            .list_with_delimiter(prefix)
-            .await
-            .map_err(remote_error)?;
-        Ok(PrefixListing {
-            prefixes: result
-                .common_prefixes
-                .iter()
-                .map(|prefix| child_name(location.as_ref(), prefix.as_ref()))
-                .collect(),
-            objects: result
-                .objects
-                .iter()
-                .map(|object| child_name(location.as_ref(), object.location.as_ref()))
-                .filter(|name| !name.is_empty() && !name.contains('/'))
-                .collect(),
-        })
-    }
-
     /// The bucket-rooted store for `url`, on the one shared client, for a caller
     /// that opens the store itself: the Delta path hands it to the kernel's
     /// engine instead of letting the engine build its own client per table.
@@ -226,39 +195,6 @@ impl Stores {
         options: &[(String, String)],
     ) -> Result<Arc<dyn ObjectStore>, Error> {
         Ok(Arc::clone(&self.shared_store(url, options)?.backend))
-    }
-
-    pub(crate) async fn expand_glob(
-        &self,
-        uri: &str,
-        options: &[(String, String)],
-    ) -> Result<Vec<String>, Error> {
-        // Escape '?' before URL parsing, since it belongs to the key pattern.
-        let url = Url::parse(&uri.replace('?', "%3F")).map_err(|e| Error::Uri {
-            uri: uri.to_string(),
-            source: e,
-        })?;
-        if !matches!(url.scheme(), "s3" | "s3a") {
-            return Err(Error::Unsupported(
-                "remote globs require an s3:// or s3a:// URI".into(),
-            ));
-        }
-        let (store, location) = self.s3_store(&url, options)?;
-        let matches = match_objects(store.backend.as_ref(), location.as_ref()).await?;
-        Ok(matches
-            .into_iter()
-            .map(|key| {
-                let mut result = url.clone();
-                result
-                    .path_segments_mut()
-                    .expect("S3 URI has path segments")
-                    .clear()
-                    .extend(key.split('/'));
-                result.set_query(None);
-                result.set_fragment(None);
-                result.to_string()
-            })
-            .collect())
     }
 
     /// The shared store for `url`'s bucket and `options`, built once and reused.
@@ -480,42 +416,8 @@ fn head_stat(headers: &[(&str, &str)]) -> Option<ObjectStat> {
     })
 }
 
-fn child_name(parent: &str, child: &str) -> String {
-    let parent = parent.trim_end_matches('/');
-    let child = child.trim_end_matches('/');
-    let relative = if parent.is_empty() {
-        child
-    } else {
-        child.strip_prefix(parent).unwrap_or(child)
-    };
-    relative.trim_start_matches('/').to_string()
-}
-
 fn remote_error(error: ::object_store::Error) -> Error {
     Error::Store(Box::new(error))
-}
-
-async fn match_objects(store: &dyn ObjectStore, mask: &str) -> Result<Vec<String>, Error> {
-    use futures_util::TryStreamExt;
-    let pattern = super::super::api::KeyPattern::parse(mask)?;
-    let directory = pattern.prefix();
-    let prefix = ::object_store::path::Path::from(directory);
-    let mut result: Vec<String> = store
-        .list((!directory.is_empty()).then_some(&prefix))
-        .map_err(|e| Error::Store(Box::new(e)))
-        .try_filter_map(|object| {
-            std::future::ready(Ok(pattern
-                .matches(object.location.as_ref())
-                .then(|| object.location.to_string())))
-        })
-        .try_collect()
-        .await?;
-    result.sort();
-    result.dedup();
-    if result.is_empty() {
-        return Err(Error::NoMatch(mask.to_string()));
-    }
-    Ok(result)
 }
 
 #[cfg(test)]

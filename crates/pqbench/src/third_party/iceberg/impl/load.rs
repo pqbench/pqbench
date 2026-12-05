@@ -3,15 +3,13 @@
 //! A manifest list and a manifest are Avro object containers with a fixed
 //! envelope (`manifest_path`, `content`, `status`, `file_path`, `file_size_in_bytes`,
 //! …) and one dynamic sub-record: a partition's values, whose column names and
-//! types are the table's partition spec. The envelope is decoded by a
-//! `#[derive(Deserialize)]` struct through [`apache_avro::from_value`]; the
-//! partition sub-record is taken from the raw record and formatted by its
-//! declared transform and source type, so any partition spec — dates,
-//! timestamps, decimals, binary, UUIDs — reads the same.
+//! types are the table's partition spec. Each row is consumed directly out of
+//! [`apache_avro::Reader`] in one pass, moving the needed fields and partition
+//! sub-record without holding the full Avro DOM or running a second serde pass.
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::fmt::Write as _;
+use std::io::Cursor;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -19,11 +17,10 @@ use apache_avro::types::Value as Avro;
 use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, Utc};
 use futures_util::stream::{self, BoxStream};
 use futures_util::{StreamExt, TryStreamExt};
-use serde::de::{self, Deserializer, Visitor};
-use serde::Deserialize;
 use url::Url;
 
 use super::{Snapshot, TableMetadata};
+use crate::stream::ParStreamExt;
 use crate::table::{
     is_local, join_uri, local_path, relative_data_path, Error, LoadRequest, SnapshotFile,
     SnapshotStream, TableInfo,
@@ -50,47 +47,6 @@ struct ManifestFile {
     added_snapshot_id: Option<i64>,
 }
 
-/// One manifest-list entry, as its envelope names it.
-#[derive(Deserialize)]
-struct ManifestListEntry {
-    #[serde(default)]
-    manifest_path: String,
-    /// Optional in v2 and absent in v1 (every v1 manifest is a data manifest).
-    #[serde(default, deserialize_with = "optional_i64")]
-    content: Option<i64>,
-    #[serde(default, deserialize_with = "optional_i64")]
-    partition_spec_id: Option<i64>,
-    #[serde(default, deserialize_with = "optional_i64")]
-    added_snapshot_id: Option<i64>,
-}
-
-/// One manifest entry: the status, the snapshot that added it, and the data
-/// file it names.
-#[derive(Deserialize)]
-struct ManifestEntry {
-    #[serde(default)]
-    status: i32,
-    #[serde(default, deserialize_with = "optional_i64")]
-    snapshot_id: Option<i64>,
-    data_file: DataFileRecord,
-}
-
-/// The fixed part of a manifest entry's `data_file`; its `partition`
-/// sub-record is dynamic and read from the raw record instead.
-#[derive(Deserialize)]
-struct DataFileRecord {
-    #[serde(default, deserialize_with = "optional_i64")]
-    content: Option<i64>,
-    #[serde(default)]
-    file_path: String,
-    #[serde(default)]
-    file_format: String,
-    #[serde(rename = "file_size_in_bytes", default)]
-    size_bytes: i64,
-    #[serde(default, deserialize_with = "optional_i64")]
-    record_count: Option<i64>,
-}
-
 /// One manifest entry, as the walk needs it: the envelope plus the raw
 /// partition values.
 struct EntryRecord {
@@ -102,45 +58,6 @@ struct EntryRecord {
     size_bytes: i64,
     record_count: i64,
     partition: Vec<(String, Avro)>,
-}
-
-/// An Avro `optional` field, which is a union with `null` in a v2 document and
-/// a plain value in a v1 one.
-fn optional_i64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
-    struct OptionalInteger;
-
-    impl<'de> Visitor<'de> for OptionalInteger {
-        type Value = Option<i64>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("null or an integer")
-        }
-
-        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_some<D: Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> Result<Self::Value, D::Error> {
-            i64::deserialize(deserializer).map(Some)
-        }
-
-        fn visit_i32<E: de::Error>(self, value: i32) -> Result<Self::Value, E> {
-            Ok(Some(i64::from(value)))
-        }
-
-        fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
-            Ok(Some(value))
-        }
-    }
-
-    deserializer.deserialize_any(OptionalInteger)
 }
 
 pub(super) async fn load(lake: &Lake, request: &LoadRequest) -> Result<TableInfo, Error> {
@@ -262,11 +179,10 @@ async fn removed_manifests(
         .map(|other| (other.snapshot_id, other.manifest_list.clone()))
         .collect();
     let listed: Vec<(i64, Vec<ManifestFile>)> = stream::iter(lists)
-        .map(|(other_id, manifest_list)| {
+        .par_map(MANIFEST_CONCURRENCY, |(other_id, manifest_list)| {
             let lake = lake.clone();
             async move { Ok((other_id, manifests(&lake, &manifest_list).await?)) }
         })
-        .buffered(MANIFEST_CONCURRENCY)
         .try_collect()
         .await?;
     let mut seen: std::collections::BTreeSet<String> = current
@@ -395,7 +311,7 @@ where
     let lake = lake.clone();
     let map_manifest = Arc::new(map_manifest);
     stream::iter(work)
-        .map(move |(context, manifest)| {
+        .par_map(MANIFEST_CONCURRENCY, move |(context, manifest)| {
             let lake = lake.clone();
             let map_manifest = Arc::clone(&map_manifest);
             async move {
@@ -403,7 +319,6 @@ where
                 map_manifest(context, &manifest, entries)
             }
         })
-        .buffered(MANIFEST_CONCURRENCY)
         .map_ok(|items| stream::iter(items.into_iter().map(Ok)))
         .try_flatten()
         .boxed()
@@ -567,16 +482,6 @@ fn entry_content(manifest: &ManifestFile, entry: &EntryRecord) -> i32 {
     }
 }
 
-/// Every record of an Avro object container, `kind` naming what was read.
-fn avro_rows(bytes: &[u8], kind: &'static str) -> Result<Vec<Avro>, Error> {
-    use std::io::Cursor;
-
-    apache_avro::Reader::new(Cursor::new(bytes))
-        .map_err(|error| avro_error(kind, error))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| avro_error(kind, error))
-}
-
 /// One Avro failure, naming what was being read.
 fn avro_error(kind: &'static str, error: apache_avro::Error) -> Error {
     Error::Avro {
@@ -586,70 +491,162 @@ fn avro_error(kind: &'static str, error: apache_avro::Error) -> Error {
 }
 
 async fn manifests(lake: &Lake, manifest_list: &str) -> Result<Vec<ManifestFile>, Error> {
-    avro_rows(&read_location(lake, manifest_list).await?, "manifest list")?
-        .iter()
+    let bytes = read_location(lake, manifest_list).await?;
+    let reader = apache_avro::Reader::new(Cursor::new(bytes.as_slice()))
+        .map_err(|error| avro_error("manifest list", error))?;
+    reader
         .map(|row| {
-            let entry: ManifestListEntry =
-                apache_avro::from_value(row).map_err(|error| avro_error("manifest list", error))?;
-            if entry.manifest_path.is_empty() {
-                return Err(Error::Invalid(
-                    "an Iceberg manifest-list entry names no manifest_path".into(),
-                ));
-            }
-            Ok(ManifestFile {
-                manifest_path: entry.manifest_path,
-                content: i32::try_from(entry.content.unwrap_or(0)).unwrap_or(0),
-                partition_spec_id: i32::try_from(entry.partition_spec_id.unwrap_or(0)).unwrap_or(0),
-                added_snapshot_id: entry.added_snapshot_id,
-            })
+            let row = row.map_err(|error| avro_error("manifest list", error))?;
+            decode_manifest_file(row)
         })
         .collect()
 }
 
-async fn manifest_entries(lake: &Lake, manifest: &ManifestFile) -> Result<Vec<EntryRecord>, Error> {
-    avro_rows(
-        &read_location(lake, &manifest.manifest_path).await?,
-        "manifest",
-    )?
-    .iter()
-    .map(|row| {
-        let entry: ManifestEntry =
-            apache_avro::from_value(row).map_err(|error| avro_error("manifest", error))?;
-        let data_file = entry.data_file;
-        Ok(EntryRecord {
-            status: entry.status,
-            snapshot_id: entry.snapshot_id,
-            content: i32::try_from(data_file.content.unwrap_or(0)).unwrap_or(0),
-            file_path: data_file.file_path,
-            file_format: data_file.file_format,
-            size_bytes: data_file.size_bytes,
-            record_count: data_file.record_count.unwrap_or(-1),
-            partition: raw_partition(row),
-        })
+fn decode_manifest_file(row: Avro) -> Result<ManifestFile, Error> {
+    let fields = into_record(row, "manifest list")?;
+    let mut manifest_path = String::new();
+    let mut content = 0i32;
+    let mut partition_spec_id = 0i32;
+    let mut added_snapshot_id = None;
+    for (name, value) in fields {
+        match name.as_str() {
+            "manifest_path" => {
+                if let Some(path) = avro_string(value) {
+                    manifest_path = path;
+                }
+            }
+            "content" => {
+                content = avro_i64(value)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .unwrap_or(0);
+            }
+            "partition_spec_id" => {
+                partition_spec_id = avro_i64(value)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .unwrap_or(0);
+            }
+            "added_snapshot_id" => added_snapshot_id = avro_i64(value),
+            _ => {}
+        }
+    }
+    if manifest_path.is_empty() {
+        return Err(Error::Invalid(
+            "an Iceberg manifest-list entry names no manifest_path".into(),
+        ));
+    }
+    Ok(ManifestFile {
+        manifest_path,
+        content,
+        partition_spec_id,
+        added_snapshot_id,
     })
-    .collect()
 }
 
-/// The raw `data_file.partition` sub-record: its column names and values are
-/// the table's partition spec, which no fixed struct can name.
-fn raw_partition(row: &Avro) -> Vec<(String, Avro)> {
-    record_field(row, "data_file")
-        .and_then(|data_file| record_field(data_file, "partition"))
-        .and_then(record_fields)
-        .map_or_else(Vec::new, |fields| fields.to_vec())
+async fn manifest_entries(lake: &Lake, manifest: &ManifestFile) -> Result<Vec<EntryRecord>, Error> {
+    let bytes = read_location(lake, &manifest.manifest_path).await?;
+    let reader = apache_avro::Reader::new(Cursor::new(bytes.as_slice()))
+        .map_err(|error| avro_error("manifest", error))?;
+    reader
+        .map(|row| {
+            let row = row.map_err(|error| avro_error("manifest", error))?;
+            decode_entry_record(row)
+        })
+        .collect()
 }
 
-fn record_fields(value: &Avro) -> Option<&Vec<(String, Avro)>> {
-    match strip_union(value) {
-        Avro::Record(fields) => Some(fields),
+fn decode_entry_record(row: Avro) -> Result<EntryRecord, Error> {
+    let fields = into_record(row, "manifest")?;
+    let mut status = 0i32;
+    let mut snapshot_id = None;
+    let mut data_file = None;
+    for (name, value) in fields {
+        match name.as_str() {
+            "status" => {
+                status = avro_i64(value)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .unwrap_or(0);
+            }
+            "snapshot_id" => snapshot_id = avro_i64(value),
+            "data_file" => data_file = Some(into_record(value, "manifest data_file")?),
+            _ => {}
+        }
+    }
+    let data_file = data_file
+        .ok_or_else(|| Error::Invalid("an Iceberg manifest entry has no data_file".into()))?;
+    let mut content = 0i32;
+    let mut file_path = String::new();
+    let mut file_format = String::new();
+    let mut size_bytes = 0i64;
+    let mut record_count = -1i64;
+    let mut partition = Vec::new();
+    for (name, value) in data_file {
+        match name.as_str() {
+            "content" => {
+                content = avro_i64(value)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .unwrap_or(0);
+            }
+            "file_path" => {
+                if let Some(path) = avro_string(value) {
+                    file_path = path;
+                }
+            }
+            "file_format" => {
+                if let Some(format) = avro_string(value) {
+                    file_format = format;
+                }
+            }
+            "file_size_in_bytes" => size_bytes = avro_i64(value).unwrap_or(0),
+            "record_count" => record_count = avro_i64(value).unwrap_or(-1),
+            "partition" => {
+                if let Avro::Record(fields) = unwrap_union(value) {
+                    partition = fields;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(EntryRecord {
+        status,
+        snapshot_id,
+        content,
+        file_path,
+        file_format,
+        size_bytes,
+        record_count,
+        partition,
+    })
+}
+
+fn unwrap_union(mut value: Avro) -> Avro {
+    while let Avro::Union(_, inner) = value {
+        value = *inner;
+    }
+    value
+}
+
+fn into_record(value: Avro, kind: &'static str) -> Result<Vec<(String, Avro)>, Error> {
+    match unwrap_union(value) {
+        Avro::Record(fields) => Ok(fields),
+        _ => Err(Error::Invalid(format!(
+            "expected an Avro record in Iceberg {kind}"
+        ))),
+    }
+}
+
+fn avro_i64(value: Avro) -> Option<i64> {
+    match unwrap_union(value) {
+        Avro::Int(number) => Some(i64::from(number)),
+        Avro::Long(number) => Some(number),
         _ => None,
     }
 }
 
-fn record_field<'a>(value: &'a Avro, name: &str) -> Option<&'a Avro> {
-    record_fields(value)?
-        .iter()
-        .find_map(|(field, value)| (field == name).then_some(value))
+fn avro_string(value: Avro) -> Option<String> {
+    match unwrap_union(value) {
+        Avro::String(text) | Avro::Enum(_, text) => Some(text),
+        _ => None,
+    }
 }
 
 fn strip_union(value: &Avro) -> &Avro {

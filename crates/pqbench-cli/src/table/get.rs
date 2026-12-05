@@ -1,9 +1,10 @@
 //! `get table`: one table's record, read from its catalog and storage.
 
 use clap::Args;
+use pqbench::stream::{ParStreamExt, ParTryStreamExt};
 use pqbench::v1;
 
-use crate::source::{drive, map, parents};
+use crate::source::parents;
 use crate::CliError;
 
 /// The default tables in flight for `get table`.
@@ -23,20 +24,20 @@ pub(crate) async fn run(
     lake: &pqbench::Lake,
     args: &GetArgs,
 ) -> Result<(), CliError> {
-    let parents = parents::<v1::Table>("get table")?;
-    let workspace = workspace.clone();
-    let lake = lake.clone();
-    drive(map(parents, args.fan_out, move |table: v1::Table| {
-        let workspace = workspace.clone();
-        let lake = lake.clone();
-        async move {
-            // The catalog record comes from the workspace; the table's own
-            // metadata is read from storage under the lease the catalog vends.
-            let env = crate::credentials::resolve_env(&workspace, &table.name).await?;
-            let credentials = v1::Credentials::from_env(&env);
-            let lake = lake.with_lease(Some(&credentials));
-            Ok::<_, CliError>(pqbench::table::get::get(&workspace, &lake, &table).await?)
-        }
-    }))
-    .await
+    parents::<v1::Table>("get table")?
+        .par_try_map(args.fan_out, |table| async move {
+            let reference = table.name.clone();
+            let read = async {
+                // The catalog record comes from the workspace; the table's own
+                // metadata is read from storage under the lease the catalog vends.
+                let env = crate::credentials::resolve_env(workspace, &reference).await?;
+                let credentials = v1::Credentials::from_env(&env);
+                let lake = lake.with_lease(Some(&credentials));
+                Ok::<_, CliError>(pqbench::table::get::get(workspace, &lake, &table).await?)
+            };
+            read.await
+                .map_err(|cause| crate::error::context(reference, cause))
+        })
+        .pipe(crate::emit::ndjson)
+        .await
 }

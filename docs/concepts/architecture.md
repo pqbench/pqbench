@@ -10,8 +10,8 @@ tidyings; this page covers structure.
   grammar (`v1::name`), and their JSON. `serde` only; it reads no file and
   speaks to no service, so it compiles in under a second. `pqbench` re-exports
   it as `pqbench::v1`.
-- `crates/pqbench-parquet` — the local work: a footer's byte masses, page
-  compression, and the lint rules. No network, no object store,
+- `crates/pqbench-parquet` — the local work: a footer's byte masses, codecs,
+  and the lint rules. No network, no object store,
   no Delta, no Iceberg, so a change to a lint rule rebuilds one small crate.
   `pqbench` re-exports its modules at the same paths.
 - `crates/pqbench` — the library's remote half: command implementations that
@@ -34,11 +34,10 @@ tidyings; this page covers structure.
 The walk's resource commands (`metastore`, `catalog`, `schema`, `table`,
 `file`) are folders — one per resource, with a subcommand folder per verb. The
 `credentials` folder is the vending implementation a storage level calls, not a
-walk stage. The measurement commands (`bytemass`, `compression`, `lz`) keep an
-`api.rs` and split the implementation across named modules; `skill` is a
-single module, and `summarize` is a small folder;
+walk stage. `bytemass` keeps an `api.rs` and splits the implementation across
+named modules; `skill` is a single module, and `summarize` is a small folder;
 the CLI renders tables and one file's HTML treemap, and `summarize` folds
-`partitions`. The shared support (`report`, `stats`, `time`, `config`,
+`partitions`. The shared support (`time`, `config`,
 `dialect`, `http`, `capability`, `codecs`) sits at the crate root. The
 CLI adds the credential resolution (`credentials.rs`) and the proxy
 (`proxy.rs`); the library opens no socket and starts no thread, and a
@@ -56,8 +55,8 @@ crates/pqbench/src/
     <crate>/impl/<module>.rs
 
 crates/pqbench-parquet/src/
-  lint/, compression/, codecs.rs
-  footer.rs, pages.rs, bytemass/
+  lint/, codecs.rs
+  footer.rs, bytemass/
 ```
 
 - `api.rs` — the command's public entry point and the few helpers a caller

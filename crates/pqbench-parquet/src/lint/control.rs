@@ -8,6 +8,16 @@ use crate::v1;
 use super::price::{price, Settings, Values};
 use super::{ColumnSample, Error};
 
+/// Compress and decompress throughput measured for the current and recommended
+/// codecs on the sampled page.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CodecTiming {
+    pub(crate) source_compress_megabytes_per_second: Option<f64>,
+    pub(crate) source_decompress_megabytes_per_second: Option<f64>,
+    pub(crate) target_compress_megabytes_per_second: Option<f64>,
+    pub(crate) target_decompress_megabytes_per_second: Option<f64>,
+}
+
 /// A rewrite's measured advantage over its control, as a fraction of the
 /// control's bytes. `ratio_low` is the worst compression level.
 pub(crate) struct Measurement {
@@ -20,6 +30,8 @@ pub(crate) struct Measurement {
     /// The saving a rule reads arithmetically instead of from the ratio: the
     /// footer bytes `stats-truncated` proves are excess.
     pub(crate) exact_saving: Option<u64>,
+    /// Optional codec throughput measurements for `codec` suggestions.
+    pub(crate) timing: CodecTiming,
 }
 
 impl Measurement {
@@ -31,6 +43,7 @@ impl Measurement {
             levels: levels.into(),
             choice: Choice::None,
             exact_saving: None,
+            timing: CodecTiming::default(),
         }
     }
 
@@ -43,6 +56,12 @@ impl Measurement {
     /// The same measurement, with the choice its setting names.
     pub(crate) fn choose(mut self, choice: Choice) -> Self {
         self.choice = choice;
+        self
+    }
+
+    /// The same measurement, with measured codec throughput.
+    pub(crate) fn timing(mut self, timing: CodecTiming) -> Self {
+        self.timing = timing;
         self
     }
 }

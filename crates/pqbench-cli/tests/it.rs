@@ -26,9 +26,6 @@ mod bytemass_e2e;
 #[path = "catalog.rs"]
 mod catalog;
 
-#[path = "compression_e2e.rs"]
-mod compression_e2e;
-
 #[path = "file.rs"]
 mod file;
 

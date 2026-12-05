@@ -9,10 +9,10 @@ use std::path::PathBuf;
 
 use clap::Args;
 use futures_util::stream;
+use pqbench::stream::{try_flatten_future, ParStreamExt, ParTryStreamExt};
 use pqbench::v1;
 
-use crate::emit::Emitter;
-use crate::source::{drive, flat_map, parents};
+use crate::source::parents;
 use crate::CliError;
 
 /// Arguments for `list partitions`.
@@ -44,32 +44,28 @@ pub(crate) async fn run_live(
     workspace: &pqbench::Workspace,
     args: &ListArgs,
 ) -> Result<(), CliError> {
-    let parents = parents::<v1::Table>("list partitions")?;
-    drive(flat_map(
-        parents,
-        args.fan_out,
-        move |table: v1::Table| async move {
-            let reference = table.name.clone();
-            let env = crate::credentials::resolve_env(workspace, &reference).await?;
-            let credentials = v1::Credentials::from_env(&env);
-            let lake = lake.with_lease(Some(&credentials));
-            let partitions = pqbench::partition::list::list(&lake, &table)
-                .await
-                .map_err(|error| crate::error::context(&reference, error))?;
-            Ok(stream::iter(partitions.into_iter().map(Ok::<_, CliError>)))
-        },
-    ))
-    .await
+    parents::<v1::Table>("list partitions")?
+        .par_try_flat_map(args.fan_out, move |table| {
+            try_flatten_future(async move {
+                let reference = table.name.clone();
+                let env = crate::credentials::resolve_env(workspace, &reference)
+                    .await
+                    .map_err(|error| crate::error::context(&reference, error))?;
+                let credentials = v1::Credentials::from_env(&env);
+                let lake = lake.with_lease(Some(&credentials));
+                let partitions = pqbench::partition::list::list(&lake, &table)
+                    .await
+                    .map_err(|error| crate::error::context(&reference, error))?;
+                Ok(stream::iter(partitions.into_iter().map(Ok)))
+            })
+        })
+        .pipe(crate::emit::ndjson)
+        .await
 }
 
 /// Write each stored partition, one record per line.
 pub(crate) fn emit_store(store: &std::path::Path, parent: Option<&str>) -> Result<(), CliError> {
     let partitions = pqbench_driver::read_partitions(store, parent)?;
-    let mut out = Emitter::open();
-    for partition in &partitions {
-        if out.write(partition)?.is_break() {
-            break;
-        }
-    }
-    out.finish()
+    let _ = crate::emit::write_all(&partitions)?;
+    Ok(())
 }

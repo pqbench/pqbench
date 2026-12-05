@@ -1,17 +1,20 @@
 //! `get schema`: one schema's record.
 
+use pqbench::stream::{ParStreamExt, ParTryStreamExt};
 use pqbench::v1;
 
 use super::NameArgs;
-use crate::source::{drive, map, parents};
+use crate::source::parents;
 use crate::CliError;
 
 pub(crate) async fn run(workspace: &pqbench::Workspace, args: &NameArgs) -> Result<(), CliError> {
-    let parents = parents::<v1::Schema>("get schema")?;
-    let workspace = workspace.clone();
-    drive(map(parents, args.fan_out, move |schema: v1::Schema| {
-        let workspace = workspace.clone();
-        async move { Ok::<_, CliError>(pqbench::schema::get::get(&workspace, &schema).await?) }
-    }))
-    .await
+    parents::<v1::Schema>("get schema")?
+        .par_try_map(args.fan_out, |schema| async move {
+            let reference = schema.name.clone();
+            pqbench::schema::get::get(workspace, &schema)
+                .await
+                .map_err(|cause| crate::error::context(reference, cause))
+        })
+        .pipe(crate::emit::ndjson)
+        .await
 }

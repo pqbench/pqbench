@@ -2,9 +2,10 @@
 
 use clap::Args;
 use futures_util::stream;
+use pqbench::stream::{try_flatten_future, ParStreamExt, ParTryStreamExt};
 use pqbench::v1;
 
-use crate::source::{drive, flat_map, parents};
+use crate::source::parents;
 use crate::CliError;
 
 /// Arguments for `list columns`.
@@ -25,21 +26,18 @@ pub(crate) async fn run(
     workspace: &pqbench::Workspace,
     args: &BytemassArgs,
 ) -> Result<(), CliError> {
-    let records = parents::<v1::TableFile>("list columns")?;
     let local = args.local.as_deref();
-    let rows = flat_map(
-        records,
-        args.fan_out,
-        move |file: v1::TableFile| async move {
-            let measured = measure_table_file(lake, workspace, &file, local).await?;
-            Ok(stream::iter(
-                rows(measured.blob, measured.columns)
-                    .into_iter()
-                    .map(Ok::<_, CliError>),
-            ))
-        },
-    );
-    drive(rows).await
+    parents::<v1::TableFile>("list columns")?
+        .par_try_flat_map(args.fan_out, move |file| {
+            try_flatten_future(async move {
+                let measured = measure_table_file(lake, workspace, &file, local).await?;
+                Ok(stream::iter(
+                    rows(measured.blob, measured.columns).into_iter().map(Ok),
+                ))
+            })
+        })
+        .pipe(crate::emit::ndjson)
+        .await
 }
 
 /// One output record: a file's blob, then one row per column.

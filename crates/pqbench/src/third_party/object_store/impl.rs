@@ -8,7 +8,7 @@
 use url::Url;
 
 #[cfg(not(feature = "aws"))]
-use super::api::{Error, ObjectReader, PrefixListing};
+use super::api::{Error, ObjectReader};
 
 #[cfg(not(feature = "aws"))]
 use crate::third_party::reqwest::r#impl::Http;
@@ -38,26 +38,6 @@ impl Stores {
     ) -> Result<ObjectReader, Error> {
         Err(Error::Unsupported(
             "object URI scheme `s3` requires the `aws` feature".into(),
-        ))
-    }
-
-    pub(crate) async fn list_remote(
-        &self,
-        _url: &Url,
-        _options: &[(String, String)],
-    ) -> Result<PrefixListing, Error> {
-        Err(Error::Unsupported(
-            "object URI scheme `s3` requires the `aws` feature".into(),
-        ))
-    }
-
-    pub(crate) async fn expand_glob(
-        &self,
-        _uri: &str,
-        _options: &[(String, String)],
-    ) -> Result<Vec<String>, Error> {
-        Err(Error::Unsupported(
-            "S3 glob expansion requires the `aws` feature".into(),
         ))
     }
 }

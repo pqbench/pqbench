@@ -60,26 +60,26 @@ impl std::error::Error for Error {
 /// credentials.
 ///
 /// # Errors
-/// Fails when the table names no storage root or cannot be loaded. A failure
-/// raised after the first file arrives as a stream item.
-pub async fn list(
-    lake: &Lake,
-    table: &v1::Table,
-    window: Option<TimeWindow>,
-) -> Result<FileStream, Error> {
-    let uri = table.uri.as_deref().ok_or_else(|| {
-        Error::Invalid("a table record has no storage path; run `pqbench get table` first".into())
-    })?;
+/// Yields an error item if the table names no storage root, cannot be loaded,
+/// or fails mid-walk.
+pub fn list(lake: &Lake, table: &v1::Table, window: Option<TimeWindow>) -> FileStream {
+    let lake = lake.clone();
+    let uri = table.uri.clone();
     let name = table.name.clone();
-    // The files are the snapshot's own active set; the reader walks the
-    // snapshot and never builds the commit record.
-    let request = crate::table::LoadRequest::new(uri.to_string(), table.snapshot_version);
-    let files = crate::table::stream_active_files(lake, &request)
-        .await
-        .map_err(Error::Table)?;
-    Ok(files
-        .map_err(Error::Table)
-        .try_filter_map(move |file| {
+    let snapshot_version = table.snapshot_version;
+    crate::stream::try_flatten_future(async move {
+        let uri = uri.ok_or_else(|| {
+            Error::Invalid(
+                "a table record has no storage path; run `pqbench get table` first".into(),
+            )
+        })?;
+        // The files are the snapshot's own active set; the reader walks the
+        // snapshot and never builds the commit record.
+        let request = crate::table::LoadRequest::new(uri, snapshot_version);
+        let files = crate::table::stream_active_files(&lake, &request)
+            .await
+            .map_err(Error::Table)?;
+        Ok(files.map_err(Error::Table).try_filter_map(move |file| {
             let record = if window.is_some_and(|window| !window.contains(file.modification_time)) {
                 None
             } else {
@@ -88,6 +88,7 @@ pub async fn list(
                 Some(file)
             };
             std::future::ready(Ok(record))
-        })
-        .boxed())
+        }))
+    })
+    .boxed()
 }

@@ -555,8 +555,6 @@ async fn file_list_walks_the_snapshots_active_files() {
         ..Default::default()
     };
     let files: Vec<_> = pqbench::file::list::list(common::lake(), &table, None)
-        .await
-        .unwrap()
         .try_collect()
         .await
         .unwrap();
@@ -601,8 +599,6 @@ async fn file_list_keeps_only_the_files_a_window_dates() {
         last_time: u64::try_from(written).unwrap() + 1,
     };
     let files: Vec<_> = pqbench::file::list::list(common::lake(), &table, Some(window))
-        .await
-        .unwrap()
         .try_collect()
         .await
         .unwrap();

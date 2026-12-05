@@ -3,7 +3,7 @@
 use clap::Args;
 use pqbench::v1;
 
-use crate::filter::{drive, parents};
+use crate::filter::parents;
 use crate::CliError;
 
 /// Arguments for `sample files`.
@@ -28,13 +28,23 @@ pub(crate) struct FilesArgs {
 pub(crate) fn run(args: &FilesArgs) -> Result<(), CliError> {
     let rate = args.rate;
     let mut summary = Summary::default();
-    let rows = parents::<v1::TableFile>("sample files")?
-        .filter_map(|record| keep(record, rate, &mut summary));
-    let outcome = drive(rows);
+    let mut dropped = 0usize;
+    let rows = parents::<v1::TableFile>("sample files")?.filter_map(|record| {
+        match keep(record, rate, &mut summary) {
+            Some(Ok(file)) => Some(file),
+            Some(Err(error)) => {
+                crate::error::report(&error);
+                dropped += 1;
+                None
+            }
+            None => None,
+        }
+    });
+    let _ = crate::emit::write_all(rows)?;
     if summary.files > 0 {
         eprintln!("{}", summary.line());
     }
-    outcome
+    crate::error::fail_when_dropped(dropped)
 }
 
 /// Keep one record or drop it: the stage's whole decision, one record at a

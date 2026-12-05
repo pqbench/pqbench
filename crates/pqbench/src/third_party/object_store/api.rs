@@ -32,15 +32,6 @@ pub enum Error {
     Unsupported(String),
     /// The store registry lock was poisoned.
     Poisoned,
-    /// A key pattern was invalid.
-    Pattern {
-        /// The mask that failed to parse.
-        mask: String,
-        /// The underlying glob failure.
-        source: glob::PatternError,
-    },
-    /// The glob matched no objects.
-    NoMatch(String),
     /// An object-store backend call failed.
     Store(Box<dyn std::error::Error + Send + Sync>),
     /// A local filesystem call failed.
@@ -76,8 +67,6 @@ impl std::fmt::Display for Error {
             Error::LocalPath(uri) => write!(f, "invalid local file URI: {uri}"),
             Error::Unsupported(message) => write!(f, "{message}"),
             Error::Poisoned => write!(f, "the store registry is poisoned"),
-            Error::Pattern { mask, .. } => write!(f, "invalid key glob {mask}"),
-            Error::NoMatch(mask) => write!(f, "the glob matched no files: {mask}"),
             Error::Store(_) => write!(f, "object storage failed"),
             Error::Io { context, path, .. } => write!(f, "{context} {path}"),
             Error::Transport(_) => write!(f, "the object-store transport failed"),
@@ -109,14 +98,12 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Uri { source, .. } => Some(source),
-            Error::Pattern { source, .. } => Some(source),
             Error::Store(source) => Some(source.as_ref()),
             Error::Io { source, .. } => Some(source),
             Error::Transport(source) => Some(source),
             Error::LocalPath(_)
             | Error::Unsupported(_)
             | Error::Poisoned
-            | Error::NoMatch(_)
             | Error::Option(_)
             | Error::Invalid(_)
             | Error::Archived { .. } => None,
@@ -266,70 +253,6 @@ impl ObjectReader {
     }
 }
 
-/// One level of names under a prefix. Listing does not recurse.
-pub struct PrefixListing {
-    /// Child prefix names. A table walk stops when one of these is a marker.
-    pub prefixes: Vec<String>,
-    /// Object names at this level (one path component).
-    pub objects: Vec<String>,
-}
-
-/// List one level of children under `uri`. `file` URIs always work; `s3`/`s3a`
-/// URIs require the `aws` feature. The lake's options configure the backend.
-pub async fn list_prefix(lake: &Lake, uri: &str) -> Result<PrefixListing, Error> {
-    let url = Url::parse(uri).map_err(|e| Error::Uri {
-        uri: uri.to_string(),
-        source: e,
-    })?;
-    match url.scheme() {
-        "file" => list_file(&url),
-        "s3" | "s3a" => lake.stores().list_remote(&url, lake.options()).await,
-        scheme => Err(Error::Unsupported(format!(
-            "listing is not supported for object URI scheme `{scheme}`"
-        ))),
-    }
-}
-
-fn list_file(url: &Url) -> Result<PrefixListing, Error> {
-    let path = url
-        .to_file_path()
-        .map_err(|()| Error::LocalPath(url.to_string()))?;
-    if !path.is_dir() {
-        return Ok(PrefixListing {
-            prefixes: Vec::new(),
-            objects: Vec::new(),
-        });
-    }
-    let entries = std::fs::read_dir(&path).map_err(|e| Error::Io {
-        context: "cannot list",
-        path: path.display().to_string(),
-        source: e,
-    })?;
-    let mut prefixes = Vec::new();
-    let mut objects = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| Error::Io {
-            context: "cannot list",
-            path: path.display().to_string(),
-            source: e,
-        })?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
-            continue;
-        }
-        let is_directory_symlink = entry.path().is_symlink() && entry.path().is_dir();
-        if is_directory_symlink {
-            continue;
-        }
-        if entry.path().is_dir() {
-            prefixes.push(name);
-        } else {
-            objects.push(name);
-        }
-    }
-    Ok(PrefixListing { prefixes, objects })
-}
-
 /// Open the object named by `uri`.
 ///
 /// `file` URIs always work; `s3`/`s3a` URIs require the `aws` feature. The
@@ -466,61 +389,6 @@ fn read_local(path: &std::path::Path, range: Range<u64>) -> Result<Vec<u8>, Erro
         source: e,
     })?;
     Ok(buffer)
-}
-
-/// Expand an S3 key glob, listing only under its literal directory prefix.
-///
-/// `*` and `?` match within a component; `**` traverses directories. Percent
-/// escapes address literal key characters. Exact URIs do not require listing.
-///
-/// # Errors
-/// Invalid/unsupported URIs, disabled backend, listing failure, or no matches.
-pub async fn expand_glob(lake: &Lake, uri: &str) -> Result<Vec<String>, Error> {
-    if !uri.contains(['*', '?']) {
-        return Ok(vec![uri.to_owned()]);
-    }
-    lake.stores().expand_glob(uri, lake.options()).await
-}
-
-/// A key glob with a literal listing prefix and component-aware matching.
-pub struct KeyPattern {
-    pattern: glob::Pattern,
-    prefix: String,
-}
-impl KeyPattern {
-    /// Parse a key pattern; square brackets are literal, as in local inputs.
-    ///
-    /// # Errors
-    /// Missing wildcards or invalid glob syntax.
-    pub fn parse(mask: &str) -> Result<Self, Error> {
-        let wildcard = mask
-            .find(['*', '?'])
-            .ok_or_else(|| Error::Invalid("missing key wildcard".into()))?;
-        let prefix = mask[..wildcard]
-            .rfind('/')
-            .map_or("", |end| &mask[..end])
-            .to_owned();
-        let pattern =
-            glob::Pattern::new(&mask.replace('[', "[[]")).map_err(|e| Error::Pattern {
-                mask: mask.to_string(),
-                source: e,
-            })?;
-        Ok(Self { pattern, prefix })
-    }
-    /// Literal directory prefix to list, empty for the bucket root.
-    pub fn prefix(&self) -> &str {
-        &self.prefix
-    }
-    /// Match a decoded object key; ordinary wildcards cannot cross slashes.
-    pub fn matches(&self, key: &str) -> bool {
-        self.pattern.matches_with(
-            key,
-            glob::MatchOptions {
-                require_literal_separator: true,
-                ..Default::default()
-            },
-        )
-    }
 }
 
 #[cfg(test)]

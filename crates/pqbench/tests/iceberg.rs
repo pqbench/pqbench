@@ -446,8 +446,6 @@ async fn file_list_walks_the_active_files() {
         ..v1::Table::default()
     };
     let mut files: Vec<_> = pqbench::file::list::list(common::lake(), &table, None)
-        .await
-        .unwrap()
         .try_collect()
         .await
         .unwrap();
@@ -960,8 +958,6 @@ async fn a_window_selects_the_files_of_the_snapshots_it_names() {
         &info.resource("local", "local", "events"),
         Some(pqbench::time::TimeWindow::day(1_700_000_000_000)),
     )
-    .await
-    .unwrap()
     .try_collect()
     .await
     .unwrap();

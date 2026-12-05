@@ -515,19 +515,6 @@ message Bytemass {
   double dictionary_fraction = 19;
 }
 
-// A codec sweep of a column.
-message CompressionReport {
-  // Format: …/columns/{column}/compression/{codec}
-  string name = 1;
-
-  string codec = 2;
-
-  int64 compressed_bytes = 3;
-  double ratio = 4;
-  double compress_megabytes_per_second = 5;
-  double decompress_megabytes_per_second = 6;
-}
-
 // A storage suggestion for a column or for a file, as `lint` measures it.
 // `lint` measures each candidate against a control written by the same writer
 // at the same codec and level. A file-wide knob (say the page size of every
@@ -583,6 +570,18 @@ message Suggestion {
   // Whole row groups the lint pass decoded: the one group whose row count is
   // closest to the file's average.
   optional int64 sample_row_group_count = 13;
+
+  // Source codec compression and decompression throughput in MB/s (`10^6`
+  // bytes/s), measured on the sampled dictionary and data pages for `codec`
+  // suggestions when the input is compressed.
+  optional double source_compress_megabytes_per_second = 16;
+  optional double source_decompress_megabytes_per_second = 17;
+
+  // Recommended codec compression and decompression throughput in MB/s (`10^6`
+  // bytes/s), measured back-to-back with the source codec for `codec`
+  // suggestions.
+  optional double target_compress_megabytes_per_second = 18;
+  optional double target_decompress_megabytes_per_second = 19;
 }
 
 // ---------------------------------------------------------------------------

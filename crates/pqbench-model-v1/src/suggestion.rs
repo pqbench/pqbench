@@ -44,4 +44,20 @@ pub struct Suggestion {
     /// closest to the file's average.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_row_group_count: Option<u64>,
+    /// Measured compression throughput of the current codec in megabytes per
+    /// second (10^6 bytes/s) on the sampled page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_compress_megabytes_per_second: Option<f64>,
+    /// Measured decompression throughput of the current codec in megabytes per
+    /// second (10^6 bytes/s) on the sampled page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_decompress_megabytes_per_second: Option<f64>,
+    /// Measured compression throughput of the recommended codec in megabytes
+    /// per second (10^6 bytes/s) on the sampled page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_compress_megabytes_per_second: Option<f64>,
+    /// Measured decompression throughput of the recommended codec in megabytes
+    /// per second (10^6 bytes/s) on the sampled page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_decompress_megabytes_per_second: Option<f64>,
 }

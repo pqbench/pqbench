@@ -4,10 +4,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-mod bench;
 mod bytemass;
 mod catalog;
-mod compression;
 mod config;
 mod credentials;
 mod emit;
@@ -19,7 +17,6 @@ mod get;
 mod help;
 mod lint;
 mod list;
-mod lz;
 mod metastore;
 mod partition;
 mod proxy;
@@ -58,20 +55,6 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    #[command(
-        about = help::LZ_ABOUT,
-        long_about = help::LZ_LONG_ABOUT,
-        after_help = help::LZ_AFTER,
-        after_long_help = help::LZ_AFTER
-    )]
-    Lz(bench::BenchArgs),
-    #[command(
-        about = help::COMPRESSION_ABOUT,
-        long_about = help::COMPRESSION_LONG_ABOUT,
-        after_help = help::COMPRESSION_AFTER,
-        after_long_help = help::COMPRESSION_AFTER
-    )]
-    Compression(compression::CompressionArgs),
     #[command(
         about = help::BYTEMASS_ABOUT,
         long_about = help::BYTEMASS_LONG_ABOUT,
@@ -220,8 +203,6 @@ impl Command {
         profile: Option<&str>,
     ) -> Result<(), CliError> {
         match self {
-            Command::Lz(args) => lz::run(&args),
-            Command::Compression(args) => compression::run(&args),
             Command::Lint(args) => lint::run(&args, settings),
             Command::TableFile(args) => table_file::run(&args),
             Command::Sample(args) => sample::run(&args),
@@ -269,8 +250,6 @@ impl Command {
     /// resource verbs above never reach it.
     fn fixed_name(&self) -> &'static str {
         match self {
-            Command::Lz(_) => "lz",
-            Command::Compression(_) => "compression",
             Command::Bytemass(_) => "bytemass",
             Command::Lint(_) => "lint",
             Command::Format(_) => "format",

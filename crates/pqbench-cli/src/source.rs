@@ -22,10 +22,7 @@
 //! the only poller: a consumer blocked on a write stops every read, which is
 //! what bounds the run's memory.
 
-use std::future::Future;
-
 use futures_util::stream::{self, LocalBoxStream, Stream, StreamExt};
-use futures_util::TryStreamExt;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -92,7 +89,7 @@ pub(crate) fn parents<M: Resource>(command: &'static str) -> Result<Records<'sta
         return Err(format!("{command} reads {} records on standard input", M::NOUN).into());
     }
     Ok(values(command)?
-        .map(|record| record.and_then(decode::<M>))
+        .map(|record| record.and_then(crate::filter::decode_record::<M>))
         .boxed_local())
 }
 
@@ -100,148 +97,9 @@ pub(crate) fn parents<M: Resource>(command: &'static str) -> Result<Records<'sta
 /// at the end of input.
 async fn next_record(command: &'static str, lines: &mut Lines) -> Result<Option<Value>, CliError> {
     while let Some(line) = lines.next().await? {
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
+        if let Some(record) = crate::filter::decode_line(command, line) {
+            return record.map(Some);
         }
-        let record = serde_json::from_slice(line)
-            .map_err(|error| format!("{command} reads NDJSON records: {error}"))?;
-        return Ok(Some(record));
     }
     Ok(None)
-}
-
-/// One record: an object with a `name`, or the name itself.
-fn decode<M: Resource>(value: Value) -> Result<M, CliError> {
-    M::from_json(value).map_err(CliError::from)
-}
-
-/// `map` over parents: one record per parent, in input order.
-pub(crate) fn map<'a, A, B, E, F, Fut>(
-    parents: impl Stream<Item = Result<A, CliError>> + 'a,
-    fan_out: usize,
-    read: F,
-) -> Records<'a, B>
-where
-    A: Resource + 'a,
-    B: 'a,
-    E: Into<CliError> + 'a,
-    F: Fn(A) -> Fut + Clone + 'a,
-    Fut: Future<Output = Result<B, E>> + 'a,
-{
-    filter_map(parents, fan_out, move |parent| {
-        let read = read.clone();
-        async move { read(parent).await.map(Some) }
-    })
-}
-
-/// A parent keeps one record or none. At most `fan_out` reads run at once, and
-/// a finished read frees its slot immediately: pulling the next parent never
-/// waits for the head's read, only for the head's record to be written.
-pub(crate) fn filter_map<'a, A, B, E, F, Fut>(
-    parents: impl Stream<Item = Result<A, CliError>> + 'a,
-    fan_out: usize,
-    read: F,
-) -> Records<'a, B>
-where
-    A: Resource + 'a,
-    B: 'a,
-    E: Into<CliError> + 'a,
-    F: Fn(A) -> Fut + Clone + 'a,
-    Fut: Future<Output = Result<Option<B>, E>> + 'a,
-{
-    // `buffered` polls the reads in flight while it waits for the next parent,
-    // so a completed read is written as soon as it is the next one — a slow
-    // parent never delays it — and a finished read starts the next parent's
-    // read at once. It keeps the reads in input order.
-    parents
-        .map(move |parent| {
-            let read = read.clone();
-            read_parent(read, parent)
-        })
-        .buffered(fan_out.max(1))
-        .try_filter_map(|row| async move { Ok(row) })
-        .boxed_local()
-}
-
-/// Read one parent, naming a failure under the parent it came from.
-async fn read_parent<A, B, E, F, Fut>(
-    read: F,
-    parent: Result<A, CliError>,
-) -> Result<Option<B>, CliError>
-where
-    A: Resource,
-    E: Into<CliError>,
-    F: Fn(A) -> Fut + Clone,
-    Fut: Future<Output = Result<Option<B>, E>>,
-{
-    let parent = parent?;
-    let reference = parent.name().to_owned();
-    read(parent)
-        .await
-        .map_err(|cause| crate::error::context(&reference, cause))
-}
-
-/// `flatMap` with `fan_out` streams in flight: a parent becomes its stream,
-/// and `flatten_unordered` polls those streams concurrently in this task.
-///
-/// A parent's `read` is awaited inside its own one-item stream, so pulling the
-/// next parent never waits on the last one's request: `flatten_unordered` polls
-/// every pending read on each pass. It takes the next parent once the number of
-/// streams in flight drops below `fan_out`.
-///
-/// `read` may fail before it yields anything (the table it loads, a window it
-/// rejects); that failure is reported under the parent, like a stream item.
-pub(crate) fn flat_map<'a, A, B, E, S, F, Fut>(
-    parents: impl Stream<Item = Result<A, CliError>> + 'a,
-    fan_out: usize,
-    read: F,
-) -> Records<'a, B>
-where
-    A: Resource + 'a,
-    B: 'a,
-    E: Into<CliError> + 'a,
-    S: Stream<Item = Result<B, E>> + 'a,
-    F: Fn(A) -> Fut + Clone + 'a,
-    Fut: Future<Output = Result<S, CliError>> + 'a,
-{
-    parents
-        .map(move |parent| {
-            let read = read.clone();
-            stream::once(async move {
-                let parent = parent?;
-                let reference = parent.name().to_owned();
-                let rows = read(parent).await?;
-                let rows: LocalBoxStream<'a, Result<B, CliError>> = rows
-                    .map_err(move |error| crate::error::context(&reference, error))
-                    .boxed_local();
-                Ok::<_, CliError>(rows)
-            })
-            .try_flatten()
-            .boxed_local()
-        })
-        .flatten_unordered(Some(fan_out.max(1)))
-        .boxed_local()
-}
-
-/// The sink: write every record, name a failure on stderr, count it, and set
-/// the exit status.
-pub(crate) async fn drive<B: serde::Serialize>(rows: Records<'_, B>) -> Result<(), CliError> {
-    let mut emit = crate::emit::Emitter::open();
-    futures_util::pin_mut!(rows);
-    let mut dropped = 0;
-    while let Some(row) = rows.next().await {
-        match row {
-            Ok(row) => {
-                if emit.write(&row)?.is_break() {
-                    break;
-                }
-            }
-            Err(error) => {
-                crate::error::report(&error);
-                dropped += 1;
-            }
-        }
-    }
-    emit.finish()?;
-    crate::error::fail_when_dropped(dropped)
 }

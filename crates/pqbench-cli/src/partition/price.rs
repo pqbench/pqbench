@@ -1,9 +1,10 @@
 //! `get partition-price`: each partition's storage classes and cost.
 
 use clap::Args;
+use pqbench::stream::{ParStreamExt, ParTryStreamExt};
 use pqbench::v1;
 
-use crate::source::{drive, map, parents};
+use crate::source::parents;
 use crate::CliError;
 
 /// Arguments for `get partition-price`.
@@ -27,22 +28,21 @@ pub(crate) async fn run(
     workspace: &pqbench::Workspace,
     args: &PriceArgs,
 ) -> Result<(), CliError> {
-    let parents = parents::<v1::Partition>("get partition-price")?;
-    drive(map(
-        parents,
-        args.fan_out,
-        move |partition: v1::Partition| async move {
+    parents::<v1::Partition>("get partition-price")?
+        .par_try_map(args.fan_out, |partition| async move {
             let reference = partition.name.clone();
             let table = v1::Partition::parse_name(&reference)
                 .map(|(catalog, schema, table, _)| v1::name::table(&catalog, &schema, &table))
                 .unwrap_or_default();
-            let env = crate::credentials::resolve_env(workspace, &table).await?;
+            let env = crate::credentials::resolve_env(workspace, &table)
+                .await
+                .map_err(|error| crate::error::context(&reference, error))?;
             let credentials = v1::Credentials::from_env(&env);
             let lake = lake.with_lease(Some(&credentials));
             pqbench::partition::price::price(&lake, &partition)
                 .await
                 .map_err(|error| crate::error::context(&reference, error))
-        },
-    ))
-    .await
+        })
+        .pipe(crate::emit::ndjson)
+        .await
 }

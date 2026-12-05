@@ -6,7 +6,6 @@ use clap::{Args, ValueEnum};
 use pqbench::lint::Target;
 
 use crate::config::ProfileSettings;
-use crate::filter::drive;
 use crate::CliError;
 
 /// The engine `lint` emits settings for.
@@ -69,5 +68,6 @@ pub(crate) fn run(args: &LintArgs, settings: &ProfileSettings) -> Result<(), Cli
     };
     let rows = pqbench::lint::lint_configured(&args.path, args.blob.as_deref(), options)
         .map_err(|cause| crate::error::context(&reference, cause))?;
-    drive(rows.into_iter().map(Ok))
+    let _ = crate::emit::write_all(rows)?;
+    Ok(())
 }
