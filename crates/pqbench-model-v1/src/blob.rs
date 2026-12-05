@@ -19,6 +19,14 @@ pub struct Blob {
     /// The storage class or tier (`STANDARD`, `STANDARD_IA`, …), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_class: Option<String>,
+    /// The Intelligent-Tiering archive state reported by `x-amz-archive-status`
+    /// (`ARCHIVE_ACCESS` or `DEEP_ARCHIVE_ACCESS`), when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_status: Option<String>,
+    /// When the object was last written (`Last-Modified`), milliseconds since
+    /// the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_time: Option<u64>,
     /// Whether reading the object needs a restore first (an S3 archive class
     /// or Intelligent-Tiering archive access tier, without a completed
     /// restore). Absent when the service has no such state.

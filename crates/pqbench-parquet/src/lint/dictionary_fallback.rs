@@ -8,15 +8,19 @@
 //! values never reach, and the dictionary off — and the smaller one is the
 //! saving the rule reports.
 
-use parquet::basic::Encoding;
+use parquet::basic::{Compression, Encoding};
 use parquet::file::properties::WriterVersion;
 
 use super::control::{self, Choice, DictionaryArm, Measurement};
-use super::price::{price, Settings, Values};
+use super::price::{price, price_chunk, Settings, Values};
 use super::{py_string, ColumnSample, Detail, Error, Finding, Scope, Target, Verified};
 
 /// The rule id a suggestion carries.
 pub const DICTIONARY_FALLBACK_RULE: &str = "dictionary-fallback";
+
+/// Concrete finite dictionary page size limits benchmarked when trying to keep
+/// a fallen-back column dictionary-encoded, in ascending order.
+const RAISED_CAPS: &[usize] = &[2 * 1024 * 1024, 4 * 1024 * 1024, 8 * 1024 * 1024];
 
 /// The finding this column earns when its chunk has a dictionary page and fell
 /// back to `PLAIN` data pages.
@@ -24,9 +28,7 @@ pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
     if !sample.chunk_has_dictionary || !sample.fell_back() {
         return None;
     }
-    let dictionary_page_size = sample
-        .chunk_dictionary_page_size
-        .filter(|bytes| *bytes > 0)?;
+    let dictionary_page_size = sample.uncompressed_dictionary_page_size()?;
     sample.values()?;
     Some(Finding {
         message: format!(
@@ -35,9 +37,7 @@ pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
             sample.text_bpv
         ),
         measure,
-        detail: Detail::DictionaryFallback {
-            cap: dictionary_page_size,
-        },
+        detail: Detail::Plain,
     })
 }
 
@@ -104,25 +104,20 @@ fn disable_setting(target: Target, leaf: &str) -> Option<String> {
     })
 }
 
-/// Price the three arms — the current cap, a cap the values never reach, and no
-/// dictionary — and return the best of the two ways out against the current
-/// behavior, all written at the file's codec and levels.
+/// Price the source cap, concrete raised caps larger than it, and disabling
+/// the dictionary — returning the single arm with the best worst-case ratio at
+/// the file's codec and levels.
 fn measure(sample: &ColumnSample<'_>) -> Result<Option<Measurement>, Error> {
     let Some(values) = sample.values() else {
         return Ok(None);
     };
-    if sample
-        .chunk_dictionary_page_size
-        .is_none_or(|bytes| bytes == 0)
-    {
+    let Some(current_cap) = sample.uncompressed_dictionary_page_size() else {
         return Ok(None);
-    }
-    // The source's own fallback encoding: a v2 writer falls back to a Delta
-    // encoding, a v1 writer to PLAIN, and the footer's encoding set says which.
+    };
+    let Some((compressions, levels)) = control::compressions(sample.mass.codec.as_deref()) else {
+        return Ok(None);
+    };
     let fallback_encoding = control::source_encoding(sample.mass);
-    // A `FIXED_LEN_BYTE_ARRAY` dictionary exists only under the 2.0 page version,
-    // so all three arms write v2 pages for such a leaf; otherwise a 1.0-version
-    // arm would silently drop the dictionary and compare PLAIN against PLAIN.
     let (version, off_encoding) = match values {
         Values::FixedLen(..) => (
             WriterVersion::PARQUET_2_0,
@@ -134,29 +129,117 @@ fn measure(sample: &ColumnSample<'_>) -> Result<Option<Measurement>, Error> {
         version,
         ..sample.source_settings(None)
     };
-    let raised = Settings {
-        dictionary_page_size_limit: Some(usize::MAX),
-        ..current
-    };
     let off = Settings {
         dictionary: false,
         dictionary_page_size_limit: None,
         encoding: off_encoding,
         ..current
     };
-    let Some(cap) = sample.chunk_dictionary_page_size else {
+
+    let baselines = price_baselines(values, &compressions, current)?;
+    if baselines.contains(&0) {
         return Ok(None);
-    };
-    let mut winner = DictionaryArm::Disabled;
-    let measurement = control::measure_arms(sample, |compression| {
-        let current_bytes = price(values, compression, current)?;
-        let raised_bytes = price(values, compression, raised)?;
-        let off_bytes = price(values, compression, off)?;
-        winner = match raised_bytes <= off_bytes {
-            true => DictionaryArm::Raised { cap },
-            false => DictionaryArm::Disabled,
+    }
+
+    let mut best = score_arm(
+        values,
+        &compressions,
+        &baselines,
+        off,
+        DictionaryArm::Disabled,
+    )?;
+    for cap in RAISED_CAPS.iter().copied().filter(|&cap| cap > current_cap) {
+        let raised = Settings {
+            dictionary_page_size_limit: Some(cap),
+            ..current
         };
-        Ok(Some((current_bytes, raised_bytes.min(off_bytes))))
-    })?;
-    Ok(measurement.map(|measurement| measurement.choose(Choice::Dictionary(winner))))
+        let (candidate, fell_back) = score_raised(values, &compressions, &baselines, raised, cap)?;
+        if candidate.beats(&best) {
+            best = candidate;
+        }
+        // Once a finite cap keeps the whole chunk in the dictionary, larger
+        // caps produce identical pages.
+        if !fell_back {
+            break;
+        }
+    }
+
+    Ok(Some(
+        Measurement::new(best.ratio_low, best.ratio_high, levels)
+            .choose(Choice::Dictionary(best.arm)),
+    ))
+}
+
+struct ArmScore {
+    arm: DictionaryArm,
+    ratio_low: f64,
+    ratio_high: f64,
+}
+
+impl ArmScore {
+    /// Prefer strictly higher worst-case saving; on a tie, keep the earlier
+    /// candidate (`Disabled`, then the smallest concrete cap).
+    fn beats(&self, other: &Self) -> bool {
+        self.ratio_low > other.ratio_low
+    }
+}
+
+fn price_baselines(
+    values: Values<'_>,
+    compressions: &[Compression],
+    settings: Settings,
+) -> Result<Vec<u64>, Error> {
+    compressions
+        .iter()
+        .map(|&compression| price(values, compression, settings))
+        .collect()
+}
+
+fn score_arm(
+    values: Values<'_>,
+    compressions: &[Compression],
+    baselines: &[u64],
+    settings: Settings,
+    arm: DictionaryArm,
+) -> Result<ArmScore, Error> {
+    let mut ratio_low = f64::INFINITY;
+    let mut ratio_high = f64::NEG_INFINITY;
+    for (&compression, &baseline) in compressions.iter().zip(baselines) {
+        let candidate = price(values, compression, settings)?;
+        let ratio = (baseline as f64 - candidate as f64) / baseline as f64;
+        ratio_low = ratio_low.min(ratio);
+        ratio_high = ratio_high.max(ratio);
+    }
+    Ok(ArmScore {
+        arm,
+        ratio_low,
+        ratio_high,
+    })
+}
+
+fn score_raised(
+    values: Values<'_>,
+    compressions: &[Compression],
+    baselines: &[u64],
+    settings: Settings,
+    cap: usize,
+) -> Result<(ArmScore, bool), Error> {
+    let mut ratio_low = f64::INFINITY;
+    let mut ratio_high = f64::NEG_INFINITY;
+    let mut fell_back = false;
+    for (&compression, &baseline) in compressions.iter().zip(baselines) {
+        let (candidate, arm_fell_back) = price_chunk(values, compression, settings)?;
+        fell_back |= arm_fell_back;
+        let ratio = (baseline as f64 - candidate as f64) / baseline as f64;
+        ratio_low = ratio_low.min(ratio);
+        ratio_high = ratio_high.max(ratio);
+    }
+    Ok((
+        ArmScore {
+            arm: DictionaryArm::Raised { cap },
+            ratio_low,
+            ratio_high,
+        },
+        fell_back,
+    ))
 }

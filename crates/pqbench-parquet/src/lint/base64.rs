@@ -14,7 +14,7 @@ use parquet::data_type::ByteArray;
 
 use super::control::{self, Arm, Choice, Measurement};
 use super::price::{Settings, Values};
-use super::{py_string, ColumnSample, Detail, Error, Finding, Scope, Target, Verified};
+use super::{py_string, spark_path, ColumnSample, Detail, Error, Finding, Scope, Target, Verified};
 
 /// The rule id a suggestion carries.
 pub const BASE64_TEXT_RULE: &str = "base64-text";
@@ -88,7 +88,10 @@ pub(super) fn setting(target: Target, entries: &[&Verified<'_>]) -> Option<Strin
     let quoted = py_string(leaf);
     Some(match target {
         Target::Spark | Target::Delta => {
-            format!("CAST(unbase64(`{leaf}`) AS BINARY) before write")
+            format!(
+                "CAST(unbase64({}) AS BINARY) before write",
+                spark_path(leaf)
+            )
         }
         Target::Pyarrow => {
             format!("base64.b64decode the column, then column_types={{{quoted}: pa.binary()}}")

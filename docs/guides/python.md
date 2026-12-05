@@ -210,7 +210,7 @@ pacer and its cache, so a catalog page two stages ask for costs one upstream
 call:
 
 ```console no-run
-$ export PQB_ENDPOINT="$(pqbench proxy --endpoint "$UNITY_ENDPOINT")"
+$ export PQB_ENDPOINT="$(pqbench proxy --daemon --endpoint "$UNITY_ENDPOINT")"
 ```
 
 The storage-reading stages resolve the table's vended lease

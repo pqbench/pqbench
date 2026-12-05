@@ -884,12 +884,17 @@ fn a_timed_out_step_is_killed_and_a_pinned_binary_survives_unlinking() {
     )
     .unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let symlink = directory.path().join("pqbench-link");
+    std::os::unix::fs::symlink(&binary, &symlink).unwrap();
+    std::fs::create_dir_all(&store).unwrap();
+    let stale_pin = store.join(".pqbench.999999");
+    std::fs::write(&stale_pin, b"stale").unwrap();
     let child = driver()
         .env("PQB_CONFIG_FILE", &config)
         .args(["run", "--store"])
         .arg(&store)
         .arg("--pqbench")
-        .arg(&binary)
+        .arg(&symlink)
         .arg("--walk-tables")
         .arg(&tables)
         .args(["--jobs", "1"])
@@ -900,6 +905,7 @@ fn a_timed_out_step_is_killed_and_a_pinned_binary_survives_unlinking() {
         .unwrap();
     std::thread::sleep(Duration::from_millis(300));
     std::fs::remove_file(&binary).unwrap();
+    std::fs::remove_file(&symlink).unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(!output.status.success(), "the timeout did not fail the run");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -907,4 +913,11 @@ fn a_timed_out_step_is_killed_and_a_pinned_binary_survives_unlinking() {
     assert!(store.join("partitions.ndjson.zst").is_file());
     assert!(stages(&store).is_empty(), "{:?}", stages(&store));
     assert!(partitions(&store, None).is_empty());
+    assert!(!stale_pin.exists(), "stale pinned binary was not swept");
+    let leftover_pins: Vec<_> = std::fs::read_dir(&store)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".pqbench."))
+        .collect();
+    assert!(leftover_pins.is_empty(), "{leftover_pins:?}");
 }

@@ -8,13 +8,20 @@
 # A real file holds a bearer, so keep it readable only by its owner
 # (`chmod 600 ~/.pqbenchrc`).
 #
-# pqbench-driver reads two optional keys from the same sections:
-# step-timeout (default 300 seconds) and retained-version-count (default 5).
+# Optional profile keys shared by `pqbench` and `pqbench-driver`:
+#   catalogs               comma-separated catalog ids for `list catalogs`
+#   schemas                comma-separated `catalog.schema` (or bare `schema`) filters for `list schemas`
+#   noise-floor-bytes      byte threshold for `lint` (default 65536)
+#   step-timeout           driver worker timeout (default 300 seconds)
+#   retained-version-count driver versions kept by `prune` (default 5)
 
 [DEFAULT]
-endpoint     = https://dbc-abc123.cloud.databricks.com
-token        = dapi-example
-table_format = unity
+endpoint          = https://dbc-abc123.cloud.databricks.com
+token             = dapi-example
+table_format      = unity
+# catalogs        = analytics, warehouse
+# schemas         = analytics.events, warehouse.core
+# noise-floor-bytes = 65536
 
 [iceberg]
 endpoint     = https://dbc-abc123.cloud.databricks.com

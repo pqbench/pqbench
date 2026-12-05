@@ -63,7 +63,7 @@ pub fn measure_stat(
 /// What a suffix read produced.
 pub enum TailStep {
     /// The suffix held the whole footer: the blob's measured columns.
-    Measured(MeasuredFile),
+    Measured(Box<MeasuredFile>),
     /// The suffix is too short: the object's trailing bytes in this count are
     /// needed.
     NeedTail(u64),
@@ -81,14 +81,14 @@ pub fn decode_tail(
 ) -> Result<TailStep, Error> {
     let parts = parse_blob_name(name)?;
     match parse_tail(tail, size_bytes)? {
-        TailMetadata::Ready(metadata, footer_bytes) => Ok(TailStep::Measured(fold(
+        TailMetadata::Ready(metadata, footer_bytes) => Ok(TailStep::Measured(Box::new(fold(
             name,
             parts,
             size_bytes,
             storage_class,
             footer_bytes,
             &metadata,
-        ))),
+        )))),
         TailMetadata::NeedMore(needed) => Ok(TailStep::NeedTail(needed)),
     }
 }
@@ -406,7 +406,7 @@ mod tests {
     fn measured(footer: &[u8], content_bytes: u64) -> MeasuredFile {
         let size_bytes = content_bytes + footer.len() as u64;
         match decode_tail(&name(), size_bytes, None, footer.to_vec()).expect("a decoded footer") {
-            TailStep::Measured(measured) => measured,
+            TailStep::Measured(measured) => *measured,
             TailStep::NeedTail(needed) => panic!("the whole footer is in the tail, not {needed}"),
         }
     }

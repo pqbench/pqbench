@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value as Json;
 
+use crate::common::ndjson;
 use crate::fixture::{write_parquet, Kind, TypedColumn, Value, WriteOptions};
 
 fn uuid(value: u64) -> String {
@@ -363,6 +364,50 @@ fn a_small_file_reports_the_rows_it_decoded() {
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(records[0]["sample_row_count"], 8, "{records:?}");
     assert_eq!(records[0]["sample_row_group_count"], 1, "{records:?}");
+
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[test]
+fn lint_reads_noise_floor_bytes_from_pqbenchrc_and_flag() {
+    let directory = temporary("noise-floor");
+    let path = directory.join("data.parquet");
+    let values: Vec<String> = (0..100).map(uuid).collect();
+    write_values(&path, &values, false, 0);
+
+    let rc = directory.join("pqbenchrc");
+    std::fs::write(&rc, "[DEFAULT]\nnoise-floor-bytes = 1048576\n").unwrap();
+
+    let from_rc = Command::new(env!("CARGO_BIN_EXE_pqbench"))
+        .arg("lint")
+        .arg(&path)
+        .env("PQB_CONFIG_FILE", &rc)
+        .output()
+        .expect("run pqbench lint");
+    assert!(from_rc.status.success());
+    let rows = ndjson(&from_rc.stdout);
+    assert_eq!(rows.len(), 1);
+    assert!(
+        rows[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("below the 1024 KiB noise floor"),
+        "{rows:?}"
+    );
+
+    let from_flag = Command::new(env!("CARGO_BIN_EXE_pqbench"))
+        .args(["lint", "--noise-floor-bytes", "100"])
+        .arg(&path)
+        .env("PQB_CONFIG_FILE", &rc)
+        .output()
+        .expect("run pqbench lint --noise-floor-bytes");
+    assert!(from_flag.status.success());
+    let rows = ndjson(&from_flag.stdout);
+    assert_eq!(rows.len(), 1);
+    assert!(
+        !rows[0]["message"].as_str().unwrap().contains("noise floor"),
+        "{rows:?}"
+    );
 
     let _ = std::fs::remove_dir_all(directory);
 }

@@ -383,6 +383,7 @@ async fn stat_get_opts(
             .attributes
             .get(&::object_store::Attribute::StorageClass)
             .map(|value| value.as_ref().to_string()),
+        update_time: u64::try_from(metadata.last_modified.timestamp_millis()).ok(),
         ..ObjectStat::default()
     })
 }
@@ -449,12 +450,14 @@ fn head_stat(headers: &[(&str, &str)]) -> Option<ObjectStat> {
     let mut version = None;
     let mut storage_class = None;
     let mut archive_status = None;
+    let mut update_time = None;
     let mut restore = Restore::default();
     for (name, value) in headers {
         match name.to_ascii_lowercase().as_str() {
             "content-length" => size = value.parse().ok(),
             "etag" => etag = Some((*value).to_string()),
             "x-amz-version-id" => version = Some((*value).to_string()),
+            "last-modified" => update_time = parse_http_date(value),
             "x-amz-storage-class" | "x-goog-storage-class" if !value.is_empty() => {
                 storage_class = Some((*value).to_string());
             }
@@ -470,6 +473,7 @@ fn head_stat(headers: &[(&str, &str)]) -> Option<ObjectStat> {
         identity: etag.or(version),
         storage_class,
         archive_status,
+        update_time,
         restore_ongoing: restore.ongoing,
         restore_expiry_time: restore.expiry_time_ms,
         restore_completed: restore.completed,

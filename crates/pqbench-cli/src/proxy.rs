@@ -22,7 +22,12 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::Write;
+use std::ffi::OsString;
+use std::io::{BufRead, Read, Write};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -63,6 +68,14 @@ pub(crate) struct ProxyArgs {
     /// GET caching while keeping OAuth and credential caches active.
     #[arg(long, default_value_t = DEFAULT_GET_TTL_SECS, value_name = "SECS")]
     pub(crate) ttl: u64,
+
+    /// Start in the background, print the URL, and exit once ready.
+    #[arg(long)]
+    pub(crate) daemon: bool,
+
+    /// Write the proxy's process id to this file once bound.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) pid_file: Option<PathBuf>,
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -219,6 +232,81 @@ struct ParsedRequest {
     keep_alive: bool,
 }
 
+struct PidFileGuard {
+    path: PathBuf,
+    pid: u32,
+}
+
+impl PidFileGuard {
+    fn create(path: &PathBuf) -> Result<Self, CliError> {
+        let pid = std::process::id();
+        std::fs::write(path, format!("{pid}\n"))
+            .map_err(|error| format!("cannot write pid file {}: {error}", path.display()))?;
+        Ok(Self {
+            path: path.clone(),
+            pid,
+        })
+    }
+}
+
+impl Drop for PidFileGuard {
+    fn drop(&mut self) {
+        if let Ok(text) = std::fs::read_to_string(&self.path) {
+            if text.trim().parse::<u32>().ok() == Some(self.pid) {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+/// Spawn `pqbench proxy` detached in the background, wait for it to bind and
+/// print its URL, echo that URL on stdout, and exit.
+pub(crate) fn spawn_daemon() -> Result<(), CliError> {
+    let exe = std::env::current_exe()?;
+    let child_args: Vec<OsString> = std::env::args_os()
+        .skip(1)
+        .filter(|arg| arg != "--daemon")
+        .collect();
+    let mut command = Command::new(exe);
+    command
+        .args(child_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
+
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("cannot start pqbench proxy daemon: {error}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("pqbench proxy daemon has no standard output")?;
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut line = String::new();
+    let read = reader.read_line(&mut line)?;
+    let url = line.trim();
+    if read > 0 && !url.is_empty() {
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{url}")?;
+        out.flush()?;
+        return Ok(());
+    }
+
+    let mut stderr = String::new();
+    if let Some(mut child_stderr) = child.stderr.take() {
+        let _ = child_stderr.read_to_string(&mut stderr);
+    }
+    let _ = child.wait();
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        Err("pqbench proxy daemon exited before printing its endpoint".into())
+    } else {
+        Err(detail.into())
+    }
+}
+
 pub(crate) async fn run(workspace: &Workspace, args: &ProxyArgs) -> Result<(), CliError> {
     let config = workspace.config();
     let (upstream_origin, base_path) = split_upstream(&config.endpoint)?;
@@ -227,6 +315,10 @@ pub(crate) async fn run(workspace: &Workspace, args: &ProxyArgs) -> Result<(), C
         .await
         .map_err(|error| format!("cannot bind {}: {error}", args.bind))?;
     let local_addr = listener.local_addr()?;
+    let _pid_guard = match &args.pid_file {
+        Some(path) => Some(PidFileGuard::create(path)?),
+        None => None,
+    };
 
     let advertised = format!("http://{local_addr}{base_path}");
     let mut stdout = std::io::stdout().lock();

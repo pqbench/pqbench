@@ -16,7 +16,7 @@ use parquet::file::properties::WriterVersion;
 
 use super::control::{self, Arm, Choice, Measurement};
 use super::price::{Settings, Values};
-use super::{py_string, ColumnSample, Detail, Error, Finding, Scope, Target, Verified};
+use super::{py_string, spark_path, ColumnSample, Detail, Error, Finding, Scope, Target, Verified};
 
 /// The rule id a suggestion carries.
 pub const DECIMAL_NARROW_RULE: &str = "decimal-narrow";
@@ -93,7 +93,10 @@ pub(super) fn setting(target: Target, entries: &[&Verified<'_>]) -> Option<Strin
     };
     Some(match target {
         Target::Spark | Target::Delta => {
-            format!("CAST(`{leaf}` AS {sql_type}) after scaling by its scale")
+            format!(
+                "CAST({} AS {sql_type}) after scaling by its scale",
+                spark_path(leaf)
+            )
         }
         Target::Pyarrow => format!(
             "column_types={{{}: {arrow_type}}} with a decimal precision of at most 18",

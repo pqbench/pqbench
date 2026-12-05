@@ -748,3 +748,129 @@ fn a_winning_arm_the_target_cannot_name_is_no_suggestion() {
         );
     }
 }
+
+#[test]
+fn dictionary_fallback_raised_emits_concrete_finite_cap_larger_than_source() {
+    // 256 distinct 64-byte strings (~16 KiB dictionary) repeated 8,000 times,
+    // written with a tiny 1 KiB cap so it falls back and raising the cap beats
+    // disabling the dictionary cleanly.
+    let distinct: Vec<ByteArray> = (0..256)
+        .map(|index| ByteArray::from(noise(index, 64)))
+        .collect();
+    let values: Vec<ByteArray> = (0..8_000)
+        .map(|index| distinct[(index * 7_919) % 256].clone())
+        .collect();
+    let bytes = write(
+        "message s { REQUIRED BINARY region; }",
+        vec![Data::Bytes(values)],
+        WriterProperties::builder()
+            .set_compression(uncompressed())
+            .set_dictionary_page_size_limit(1024)
+            .build(),
+    );
+    let spark_suggestions = lint(bytes, Target::Spark);
+    let suggestion = earned(&spark_suggestions, DICTIONARY_FALLBACK_RULE);
+    assert_eq!(
+        suggestion.remedy, "spark.hadoop.parquet.dictionary.page.size=2097152",
+        "{}",
+        suggestion.remedy
+    );
+}
+
+#[test]
+fn uuid_text_spark_prices_variable_binary_and_emits_cast() {
+    let values: Vec<String> = (0..2_000)
+        .map(|index| format!("{index:08x}-1234-4abc-8def-0123456789ab"))
+        .collect();
+    let bytes = write(
+        "message s { REQUIRED BINARY id (STRING); }",
+        vec![text(&values)],
+        WriterProperties::builder()
+            .set_compression(uncompressed())
+            .build(),
+    );
+    let parquet_rs_suggestions = lint(bytes.clone(), Target::ParquetRs);
+    let spark_suggestions = lint(bytes.clone(), Target::Spark);
+    let delta_suggestions = lint(bytes, Target::Delta);
+    let parquet_rs = earned(&parquet_rs_suggestions, UUID_TEXT_RULE);
+    let spark = earned(&spark_suggestions, UUID_TEXT_RULE);
+    let delta = earned(&delta_suggestions, UUID_TEXT_RULE);
+
+    assert!(
+        spark
+            .remedy
+            .contains("CAST(unhex(replace(`id`, '-', '')) AS BINARY)"),
+        "{}",
+        spark.remedy
+    );
+    assert!(!spark.remedy.contains("BINARY(16)"), "{}", spark.remedy);
+    assert_eq!(spark.remedy, delta.remedy);
+    assert!(
+        spark.savings_bytes.unwrap() < parquet_rs.savings_bytes.unwrap(),
+        "Spark variable-length BINARY should save less than FIXED_LEN_BYTE_ARRAY(16): spark={:?} parquet_rs={:?}",
+        spark.savings_bytes,
+        parquet_rs.savings_bytes
+    );
+}
+
+#[test]
+fn int64_narrow_spark_emits_cast_with_nested_path_quoting() {
+    let values: Vec<i64> = (0..4_000).map(|index| 40_000 + index).collect();
+    let bytes = write(
+        "message s { REQUIRED group meta { REQUIRED group ext { REQUIRED INT64 count; } } }",
+        vec![Data::Int64(values)],
+        WriterProperties::builder()
+            .set_compression(uncompressed())
+            .build(),
+    );
+    for target in [Target::Spark, Target::Delta] {
+        let suggestions = lint(bytes.clone(), target);
+        let suggestion = earned(&suggestions, INT64_NARROW_RULE);
+        assert_eq!(
+            suggestion.remedy, "CAST(`meta`.`ext`.`count` AS INT) in the write's SELECT",
+            "{target}: {}",
+            suggestion.remedy
+        );
+        assert!(!suggestion.remedy.contains("ALTER TABLE"));
+    }
+}
+
+#[test]
+fn noise_floor_bytes_option_controls_noise_label() {
+    let values: Vec<i64> = (0..4_000).map(|index| 40_000 + index).collect();
+    let bytes = write(
+        "message s { REQUIRED INT64 count; }",
+        vec![Data::Int64(values)],
+        WriterProperties::builder()
+            .set_compression(uncompressed())
+            .build(),
+    );
+    let blob = "blobs/file/sample.parquet";
+    let low_floor = pqbench_parquet::lint::lint_bytes_configured(
+        bytes.clone(),
+        blob,
+        pqbench_parquet::lint::Options {
+            target: Some(Target::ParquetRs),
+            noise_floor_bytes: 1024,
+        },
+    )
+    .unwrap();
+    let low = earned(&low_floor, INT64_NARROW_RULE);
+    assert!(!low.message.contains("noise floor"), "{}", low.message);
+
+    let high_floor = pqbench_parquet::lint::lint_bytes_configured(
+        bytes,
+        blob,
+        pqbench_parquet::lint::Options {
+            target: Some(Target::ParquetRs),
+            noise_floor_bytes: 1_048_576,
+        },
+    )
+    .unwrap();
+    let high = earned(&high_floor, INT64_NARROW_RULE);
+    assert!(
+        high.message.contains("below the 1024 KiB noise floor"),
+        "{}",
+        high.message
+    );
+}

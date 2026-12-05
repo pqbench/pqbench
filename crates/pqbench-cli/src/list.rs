@@ -2,6 +2,7 @@
 
 use clap::{Args, Subcommand};
 
+use crate::config::ProfileSettings;
 use crate::CliError;
 
 /// Arguments for `list`.
@@ -29,13 +30,18 @@ enum ListCollection {
 }
 
 /// List a collection: the walk's list verb.
-pub(crate) fn run(config: pqbench::Config, args: &ListArgs) -> Result<(), CliError> {
+pub(crate) fn run(
+    config: pqbench::Config,
+    args: &ListArgs,
+    settings: &ProfileSettings,
+) -> Result<(), CliError> {
+    let settings = settings.clone();
     match &args.collection {
         ListCollection::Catalogs(args) => crate::run_remote(config, |workspace, _| async move {
-            crate::catalog::list::run(&workspace, args).await
+            crate::catalog::list::run(&workspace, args, &settings).await
         }),
         ListCollection::Schemas(args) => crate::run_remote(config, |workspace, _| async move {
-            crate::schema::list::run(&workspace, args).await
+            crate::schema::list::run(&workspace, args, &settings).await
         }),
         ListCollection::Tables(args) => crate::run_remote(config, |workspace, _| async move {
             crate::table::list::run(&workspace, args).await

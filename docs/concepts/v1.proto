@@ -203,6 +203,14 @@ message Blob {
   // The storage class or tier (`STANDARD`, `STANDARD_IA`, …), when known.
   string storage_class = 3;
 
+  // The Intelligent-Tiering archive state reported by `x-amz-archive-status`
+  // (`ARCHIVE_ACCESS` or `DEEP_ARCHIVE_ACCESS`), when present.
+  optional string archive_status = 10;
+
+  // When the object was last written (`Last-Modified`), milliseconds since
+  // the Unix epoch.
+  optional int64 update_time = 11;
+
   // Whether reading the object needs a restore first. Absent when the storage
   // service has no such state.
   optional bool restore_required = 9;

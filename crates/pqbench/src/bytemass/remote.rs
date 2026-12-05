@@ -55,11 +55,11 @@ pub(super) async fn read_remote(lake: &Lake, name: &str, uri: &str) -> Result<Me
     // the serialized metadata too.
     let tail = read_tail(&reader, size_bytes, FOOTER_WINDOW, identity).await?;
     let measured = match decode_tail(name, size_bytes, stat.storage_class.clone(), tail)? {
-        TailStep::Measured(measured) => measured,
+        TailStep::Measured(measured) => *measured,
         TailStep::NeedTail(needed) => {
             let tail = read_tail(&reader, size_bytes, needed, identity).await?;
             match decode_tail(name, size_bytes, stat.storage_class.clone(), tail)? {
-                TailStep::Measured(measured) => measured,
+                TailStep::Measured(measured) => *measured,
                 TailStep::NeedTail(needed) => {
                     return Err(Error::Invalid(format!(
                         "the footer of {uri} needs {needed} bytes, more than its {size_bytes} bytes"

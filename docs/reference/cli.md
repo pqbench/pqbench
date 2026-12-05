@@ -381,6 +381,7 @@ See also:
     DuckDB
 
 * `--blob <BLOB>` — Blob name the emitted suggestions carry instead of the local path
+* `--noise-floor-bytes <BYTES>` — Minimum byte threshold for noise-floor labeling and large-file column skipping [env: PQB_NOISE_FLOOR_BYTES, default: noise-floor-bytes in ~/.pqbenchrc or 65536]
 
 
 
@@ -953,6 +954,7 @@ the proxy's URL as one line on standard output:
 
 ```console no-run
   pqbench proxy                          # 127.0.0.1:port, cached, 15/s under unity
+  pqbench proxy --daemon                 # print URL, detach into background, and exit
   pqbench proxy --bind 127.0.0.1:8181    # a fixed address
   pqbench proxy --rps 0                  # caching only, no pacing
 ```
@@ -961,7 +963,7 @@ A `pqbench` command is a stateless HTTP client; this proxy is the only cache
 and pacer. Point the processes that share the catalog at its URL:
 
 ```console no-run
-  PQB_ENDPOINT="$(pqbench proxy)" pqbench-driver run --store DIR
+  PQB_ENDPOINT="$(pqbench proxy --daemon)" pqbench-driver run --store DIR
 ```
 
 The proxy holds the one 200 answer for OAuth tokens (POST /oidc/v1/token),
@@ -984,7 +986,8 @@ The process runs single-threaded until SIGINT or SIGTERM.
 ```console no-run
 Examples:
   pqbench proxy --endpoint https://… --token dapi-…
-  PQB_ENDPOINT="$(pqbench proxy --rps 30)" pqbench list catalogs
+  PQB_ENDPOINT="$(pqbench proxy --daemon --rps 30)" pqbench list catalogs
+  pqbench proxy --daemon --pid-file /tmp/pqb-proxy.pid
   pqbench proxy --table-format iceberg --endpoint https://…/v1
   pqbench proxy --ttl 0                  # cache tokens and credentials only
 
@@ -1002,6 +1005,8 @@ See also:
 * `--ttl <SECS>` — Cache TTL in seconds for read-only catalog GET responses; 0 disables GET caching while keeping OAuth and credential caches active
 
   Default value: `60`
+* `--daemon` — Start in the background, print the URL, and exit once ready
+* `--pid-file <PATH>` — Write the proxy's process id to this file once bound
 
 
 

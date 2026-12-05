@@ -4,7 +4,7 @@ use parquet::data_type::ByteArray;
 
 use super::control::{self, Arm, Measurement};
 use super::price::{Settings, Values};
-use super::{py_string, ColumnSample, Detail, Error, Finding, Scope, Target, Verified};
+use super::{py_string, spark_path, ColumnSample, Detail, Error, Finding, Scope, Target, Verified};
 
 /// The rule id a suggestion carries.
 pub const UUID_TEXT_RULE: &str = "uuid-text";
@@ -27,17 +27,13 @@ pub(super) fn detect(sample: &ColumnSample<'_>) -> Option<Finding> {
     {
         return None;
     }
-    let mut annotated = true;
     for bytes in sample.cells().iter().flatten() {
-        let uuid = parse_uuid(bytes.data())?;
-        if !((1..=8).contains(&(uuid[6] >> 4)) && (8..=11).contains(&(uuid[8] >> 4))) {
-            annotated = false;
-        }
+        parse_uuid(bytes.data())?;
     }
     Some(Finding {
         message: format!("UUID text at {:.2} B/value", sample.text_bpv),
         measure,
-        detail: Detail::Uuid { annotated },
+        detail: Detail::Plain,
     })
 }
 
@@ -48,14 +44,12 @@ pub(super) fn scope(_target: Target, _choice: super::control::Choice) -> Option<
 
 /// The target's setting for a UUID column, when it has one.
 pub(super) fn setting(target: Target, entries: &[&Verified<'_>]) -> Option<String> {
-    let entry = entries.first()?;
-    let leaf = entry.leaf;
-    let annotated = matches!(entry.detail, Detail::Uuid { annotated: true });
+    let leaf = entries.first()?.leaf;
     Some(match target {
-        Target::Spark | Target::Delta => match annotated {
-            true => "store as BINARY(16) with the UUID logical type".to_string(),
-            false => "store as BINARY(16)".to_string(),
-        },
+        Target::Spark | Target::Delta => format!(
+            "CAST(unhex(replace({}, '-', '')) AS BINARY) in the write's SELECT",
+            spark_path(leaf)
+        ),
         Target::Pyarrow => format!(
             "column_types={{{}: pa.uuid()}} (or pa.binary(16))",
             py_string(leaf)
@@ -71,9 +65,9 @@ pub(super) fn setting(target: Target, entries: &[&Verified<'_>]) -> Option<Strin
 /// Price the text arm against the binary arm, both written by the same writer
 /// at the file's codec and level.
 ///
-/// The binary arm is a `FIXED_LEN_BYTE_ARRAY(16)` column: the values are always
-/// 16 bytes, so a `BYTE_ARRAY` column would pay a 4-byte length prefix the
-/// remedy's `BINARY(16)` type does not.
+/// Spark and Delta write `BINARY` as variable-length `BYTE_ARRAY` (paying a
+/// 4-byte length prefix per value); the other targets support
+/// `FIXED_LEN_BYTE_ARRAY(16)` with no length prefix.
 fn measure(sample: &ColumnSample<'_>) -> Result<Option<Measurement>, Error> {
     let mut binary = Vec::with_capacity(sample.cells().len());
     for cell in sample.cells() {
@@ -91,8 +85,12 @@ fn measure(sample: &ColumnSample<'_>) -> Result<Option<Measurement>, Error> {
             .ok_or_else(|| Error::Invalid("the sample's byte cells were not decoded".into()))?,
         settings: sample.source_settings(control::source_encoding(sample.mass)),
     };
+    let candidate_values = match sample.target {
+        Target::Spark | Target::Delta => Values::Bytes(&binary),
+        _ => Values::FixedLen(UUID_BYTES, &binary),
+    };
     let candidate = Arm {
-        values: Values::FixedLen(UUID_BYTES, &binary),
+        values: candidate_values,
         settings: Settings::candidate(None),
     };
     control::compare(sample, &baseline, &candidate)

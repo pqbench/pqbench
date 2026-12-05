@@ -118,8 +118,19 @@ pub(super) fn price(
     compression: Compression,
     settings: Settings,
 ) -> Result<u64, Error> {
+    price_chunk(values, compression, settings).map(|(bytes, _)| bytes)
+}
+
+/// Encode `values` as one row group of a single optional column and return its
+/// compressed bytes together with whether the chunk fell back from a dictionary
+/// page to `PLAIN` data pages.
+pub(super) fn price_chunk(
+    values: Values<'_>,
+    compression: Compression,
+    settings: Settings,
+) -> Result<(u64, bool), Error> {
     if values.len() == 0 {
-        return Ok(0);
+        return Ok((0, false));
     }
     let levels = values.definition_levels();
     let schema = Arc::new(
@@ -144,7 +155,12 @@ pub(super) fn price(
         .iter()
         .map(|group| u64::try_from(group.column(0).compressed_size()).unwrap_or(0))
         .sum();
-    Ok(bytes)
+    let fell_back = meta
+        .row_groups()
+        .first()
+        .and_then(|group| crate::footer::chunk_dictionary(group.column(0)).fell_back)
+        .unwrap_or(false);
+    Ok((bytes, fell_back))
 }
 
 /// Writer properties for one controlled pricing arm, with statistics disabled

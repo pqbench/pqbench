@@ -1,9 +1,11 @@
 //! Running the driver's two scripts, pinned to the pqbench binary the driver
-//! opened before any of them started.
+//! linked into its store before any of them started.
 //!
-//! On Linux a script's `PQB_BIN` is `/proc/self/fd/{fd}` of the open image, so
-//! replacing the binary on disk changes no running script. The image's
-//! descriptor is inherited (its close-on-exec bit is cleared in the child).
+//! Pinning hard-links the executable into a hidden file inside the store and
+//! removes that link on drop, so replacing or unlinking the original binary on
+//! the same filesystem changes no running script on Linux or macOS. When the
+//! binary lives on another filesystem (or cannot be linked), the driver runs
+//! its path directly without copying the binary into the store.
 //!
 //! A child runs in its own process group and dies with the driver (Linux's
 //! `PR_SET_PDEATHSIG`). A step that outlives its timeout kills the whole group,
@@ -20,10 +22,8 @@
 //! shares that proxy's one cache and one pacer. It dies with the driver like any
 //! other child.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-#[cfg(target_os = "linux")]
-use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -178,48 +178,45 @@ impl Spawned {
     }
 }
 
-/// The pqbench image the scripts run.
+/// The pqbench image the scripts run, hard-linked inside the store when on the
+/// same filesystem so unlinking or replacing the original binary cannot affect
+/// an in-flight run.
 pub(crate) struct PinnedBinary {
-    file: File,
-    #[cfg(not(target_os = "linux"))]
     path: PathBuf,
+    linked: bool,
 }
 
 impl PinnedBinary {
-    /// Pin the binary: `explicit` when the operator named one, else the
-    /// `pqbench` beside this executable, else the one on `PATH`.
-    pub(crate) fn open(explicit: Option<&Path>) -> Result<Self, String> {
-        let path = match explicit {
+    /// Pin the binary into `store`: `explicit` when the operator named one,
+    /// else the `pqbench` beside this executable, else the one on `PATH`.
+    pub(crate) fn open(store: &Path, explicit: Option<&Path>) -> Result<Self, String> {
+        let source = match explicit {
             Some(path) => path.to_path_buf(),
             None => default_binary()?,
         };
-        let file = File::open(&path).map_err(|error| {
-            format!("cannot open the pqbench binary {}: {error}", path.display())
+        let resolved = fs::canonicalize(&source).map_err(|error| {
+            format!(
+                "cannot open the pqbench binary {}: {error}",
+                source.display()
+            )
         })?;
-        #[cfg(target_os = "linux")]
-        let _ = path;
-        Ok(PinnedBinary {
-            file,
-            #[cfg(not(target_os = "linux"))]
-            path,
-        })
+        sweep_stale_pins(store);
+        let pinned = store.join(format!(".pqbench.{}", std::process::id()));
+        match fs::hard_link(&resolved, &pinned) {
+            Ok(()) => Ok(PinnedBinary {
+                path: pinned,
+                linked: true,
+            }),
+            Err(_) => Ok(PinnedBinary {
+                path: resolved,
+                linked: false,
+            }),
+        }
     }
 
     /// What a script runs as `PQB_BIN`.
     fn program(&self) -> String {
-        #[cfg(target_os = "linux")]
-        {
-            format!("/proc/self/fd/{}", self.file.as_raw_fd())
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.path.to_string_lossy().into_owned()
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn raw_descriptor(&self) -> i32 {
-        self.file.as_raw_fd()
+        self.path.to_string_lossy().into_owned()
     }
 
     /// A command running this image.
@@ -229,21 +226,16 @@ impl PinnedBinary {
         command
     }
 
-    /// Pin `command`'s child to this image and to the driver's lifetime: it
-    /// inherits the image's descriptor (Linux clears its close-on-exec bit) and
-    /// is killed when the driver goes away.
+    /// Tie `command`'s child to the driver's lifetime so it dies if the driver
+    /// exits unexpectedly.
     fn pin(&self, command: &mut Command) {
         #[cfg(target_os = "linux")]
         {
-            let descriptor = self.raw_descriptor();
             let parent = std::process::id() as libc::pid_t;
-            // SAFETY: `fcntl`, `prctl`, `getppid`, and `_exit` are
-            // async-signal-safe, so they may run between fork and exec.
+            // SAFETY: `prctl`, `getppid`, and `_exit` are async-signal-safe, so
+            // they may run between fork and exec.
             unsafe {
                 command.pre_exec(move || {
-                    if libc::fcntl(descriptor, libc::F_SETFD, 0) == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
                     if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
                         return Err(std::io::Error::last_os_error());
                     }
@@ -256,6 +248,29 @@ impl PinnedBinary {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = command;
+    }
+}
+
+impl Drop for PinnedBinary {
+    fn drop(&mut self) {
+        if self.linked {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Remove `.pqbench.*` hardlinks left behind by an earlier driver that died
+/// before `Drop` ran (e.g. `SIGKILL`). Safe because the driver holds the
+/// store's exclusive lock before opening the pinned binary.
+fn sweep_stale_pins(store: &Path) {
+    let Ok(entries) = fs::read_dir(store) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|s| s.starts_with(".pqbench.")) {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 
