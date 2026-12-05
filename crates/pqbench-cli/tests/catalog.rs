@@ -625,3 +625,139 @@ fn a_service_principal_mints_a_bearer_and_lists_catalogs() {
         assert_eq!(listing.authorization.as_deref(), Some("Bearer minted"));
     }
 }
+
+/// `pqbench proxy --daemon` prints its URL, exits immediately, and serves
+/// requests in the background until signaled.
+#[test]
+fn proxy_daemon_prints_url_and_serves_in_background() {
+    let (upstream, hits) = workspace_routes();
+    let directory = tempfile::tempdir().unwrap();
+    let pid_file = directory.path().join("proxy.pid");
+
+    let output = pqbench()
+        .args([
+            "proxy",
+            "--daemon",
+            "--bind",
+            "127.0.0.1:0",
+            "--rps",
+            "0",
+            "--pid-file",
+        ])
+        .arg(&pid_file)
+        .env("PQB_ENDPOINT", &upstream)
+        .env("PQB_TOKEN", "secret")
+        .output()
+        .expect("run pqbench proxy --daemon");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    let proxy_url = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    assert!(proxy_url.starts_with("http://127.0.0.1:"), "{proxy_url:?}");
+
+    let pid_text = std::fs::read_to_string(&pid_file).expect("pid file written");
+    let pid: u32 = pid_text.trim().parse().expect("numeric pid");
+
+    // Two schema calls through the daemon share its cache (1 upstream hit).
+    let request = parent("catalogs/prod");
+    for _ in 0..2 {
+        let listing = pipe_env(
+            &["list", "schemas"],
+            &request,
+            &[
+                ("PQB_ENDPOINT", proxy_url.as_str()),
+                ("PQB_TOKEN", "secret"),
+            ],
+        );
+        assert!(
+            listing.status.success(),
+            "{}",
+            String::from_utf8_lossy(&listing.stderr)
+        );
+        let rows = ndjson(&listing.stdout);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "catalogs/prod/schemas/s1");
+    }
+    assert_eq!(hits.lock().unwrap().len(), 1);
+
+    // Stop the background daemon cleanly.
+    let kill = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("kill daemon");
+    assert!(kill.success());
+}
+
+/// `catalogs` and `schemas` in `~/.pqbenchrc` scope `list catalogs` and
+/// `list schemas` without extra CLI flags.
+#[test]
+fn pqbenchrc_catalogs_and_schemas_scope_listing() {
+    let upstream = routes(&[
+        (
+            "/api/2.1/unity-catalog/catalogs",
+            200,
+            r#"{"catalogs":[{"name":"analytics"},{"name":"staging"},{"name":"warehouse"}]}"#,
+        ),
+        (
+            "/api/2.1/unity-catalog/schemas?catalog_name=analytics",
+            200,
+            r#"{"schemas":[{"name":"events"},{"name":"tmp"}]}"#,
+        ),
+        (
+            "/api/2.1/unity-catalog/schemas?catalog_name=warehouse",
+            200,
+            r#"{"schemas":[{"name":"core"},{"name":"scratch"}]}"#,
+        ),
+    ]);
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("pqbenchrc");
+    std::fs::write(
+        &config,
+        format!(
+            "[DEFAULT]\n\
+             endpoint = {upstream}\n\
+             token = secret\n\
+             catalogs = analytics, warehouse\n\
+             schemas = analytics.events, warehouse.core\n"
+        ),
+    )
+    .unwrap();
+    let config_path = config.to_string_lossy().into_owned();
+
+    let catalogs_out = pipe_env(
+        &["list", "catalogs"],
+        b"",
+        &[("PQB_CONFIG_FILE", &config_path)],
+    );
+    assert!(
+        catalogs_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&catalogs_out.stderr)
+    );
+    let catalogs: Vec<String> = ndjson(&catalogs_out.stdout)
+        .into_iter()
+        .map(|row| row["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(catalogs, vec!["catalogs/analytics", "catalogs/warehouse"]);
+
+    let schemas_out = pipe_env(
+        &["list", "schemas"],
+        &catalogs_out.stdout,
+        &[("PQB_CONFIG_FILE", &config_path)],
+    );
+    assert!(
+        schemas_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&schemas_out.stderr)
+    );
+    let schemas: Vec<String> = ndjson(&schemas_out.stdout)
+        .into_iter()
+        .map(|row| row["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        schemas,
+        vec![
+            "catalogs/analytics/schemas/events",
+            "catalogs/warehouse/schemas/core"
+        ]
+    );
+}

@@ -73,8 +73,29 @@ pub use stats::STATS_TRUNCATED_RULE;
 pub use text_timestamp::TEXT_TIMESTAMP_RULE;
 pub use uuid::UUID_TEXT_RULE;
 
-/// Wins smaller than this are noted as noise, not dropped.
-const NOISE_FLOOR_BYTES: u64 = 64 * 1024;
+/// Default byte threshold below which wins are noted as noise and small
+/// columns on large files are skipped before decoding.
+pub const DEFAULT_NOISE_FLOOR_BYTES: u64 = 64 * 1024;
+
+/// Options controlling one lint pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    /// Engine configuration surface to emit remedies for; `None` infers from
+    /// the footer's `created_by`.
+    pub target: Option<Target>,
+    /// Minimum byte threshold for noise-floor labeling and large-file column
+    /// pre-filtering.
+    pub noise_floor_bytes: u64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            target: None,
+            noise_floor_bytes: DEFAULT_NOISE_FLOOR_BYTES,
+        }
+    }
+}
 
 /// A file at least this large is a real table's file rather than a fixture: it
 /// can hold hundreds of columns, so a column that cannot clear the noise floor
@@ -238,6 +259,26 @@ pub fn lint(
     target: Option<Target>,
     blob_name: Option<&str>,
 ) -> Result<Vec<v1::Suggestion>, Error> {
+    lint_configured(
+        path,
+        blob_name,
+        Options {
+            target,
+            ..Options::default()
+        },
+    )
+}
+
+/// Lint one local Parquet file with explicit [`Options`].
+///
+/// # Errors
+/// Fails when `path` cannot be read, `blob_name` is not a valid blob name, or
+/// the file is not valid Parquet.
+pub fn lint_configured(
+    path: &Path,
+    blob_name: Option<&str>,
+    options: Options,
+) -> Result<Vec<v1::Suggestion>, Error> {
     let blob = match blob_name {
         Some(name) => name.to_owned(),
         None => {
@@ -248,7 +289,7 @@ pub fn lint(
         }
     };
     let bytes = Bytes::from(std::fs::read(path).map_err(ParquetError::Io)?);
-    lint_bytes(bytes, &blob, target)
+    lint_bytes_configured(bytes, &blob, options)
 }
 
 /// Lint one in-memory Parquet file for the settings `target` would change.
@@ -261,6 +302,26 @@ pub fn lint_bytes(
     blob_name: &str,
     target: Option<Target>,
 ) -> Result<Vec<v1::Suggestion>, Error> {
+    lint_bytes_configured(
+        bytes,
+        blob_name,
+        Options {
+            target,
+            ..Options::default()
+        },
+    )
+}
+
+/// Lint one in-memory Parquet file with explicit [`Options`].
+///
+/// # Errors
+/// Fails when `blob_name` is not a valid blob name or `bytes` is not valid
+/// Parquet.
+pub fn lint_bytes_configured(
+    bytes: Bytes,
+    blob_name: &str,
+    options: Options,
+) -> Result<Vec<v1::Suggestion>, Error> {
     let size_bytes = bytes.len() as u64;
     let (parquet, footer_bytes) = ParquetSample::new(bytes)?;
     let mut measured =
@@ -268,8 +329,10 @@ pub fn lint_bytes(
     for column in &mut measured.columns {
         column.size_bytes = measured.blob.size_bytes;
     }
-    let target = target.unwrap_or_else(|| Target::from_writer(measured.blob.writer.as_deref()));
-    let verified = lint_columns(&parquet, &measured, target)?;
+    let target = options
+        .target
+        .unwrap_or_else(|| Target::from_writer(measured.blob.writer.as_deref()));
+    let verified = lint_columns(&parquet, &measured, target, options.noise_floor_bytes)?;
     Ok(emit(&verified, target))
 }
 
@@ -280,6 +343,8 @@ pub(crate) struct ColumnSample<'a> {
     leaf: &'a str,
     column: &'a v1::Column,
     mass: &'a v1::Bytemass,
+    /// Target engine this lint pass is pricing remedies for.
+    target: Target,
     /// The in-memory Parquet sample, so a rule can read raw pages or typed
     /// column readers without touching disk.
     parquet: &'a ParquetSample,
@@ -365,6 +430,7 @@ impl<'a> ColumnSample<'a> {
         blob: &'a v1::Blob,
         column: &'a v1::Column,
         column_index: usize,
+        target: Target,
     ) -> Result<Option<Self>, Error> {
         let Some(leaf) = parquet.leaf(column_index) else {
             return Ok(None);
@@ -384,6 +450,7 @@ impl<'a> ColumnSample<'a> {
             leaf,
             column,
             mass,
+            target,
             parquet,
             column_index,
             cells: OnceCell::new(),
@@ -626,17 +693,30 @@ impl<'a> ColumnSample<'a> {
         plain && dictionary
     }
 
+    /// The uncompressed dictionary page byte length from the sample chunk's
+    /// page headers, falling back to the on-disk dictionary span if pages are
+    /// unreadable. `parquet-rs`'s `dictionary_page_size_limit` compares against
+    /// uncompressed dictionary bytes.
+    pub(super) fn uncompressed_dictionary_page_size(&self) -> Option<usize> {
+        self.chunk_pages()
+            .ok()
+            .and_then(|pages| pages.iter().find(|page| !page.data))
+            .map(|page| page.payload.len())
+            .filter(|bytes| *bytes > 0)
+            .or_else(|| self.chunk_dictionary_page_size.filter(|bytes| *bytes > 0))
+    }
+
     /// The dictionary page size limit that reproduces the sample chunk's own
     /// behavior. A chunk that wrote a dictionary page and never fell back must
     /// not fall back in the control either, or the arms would compare a
     /// dictionary against PLAIN and credit a rewrite with the fallback's loss; a
-    /// chunk that did fall back hit its writer's limit, which the dictionary
-    /// page it had written by then approximates. `None` keeps parquet-rs's
-    /// 1 MiB default.
+    /// chunk that did fall back hit its writer's limit, which the uncompressed
+    /// dictionary page it had written by then approximates. `None` keeps
+    /// parquet-rs's 1 MiB default.
     fn dictionary_page_size_limit(&self) -> Option<usize> {
         match (self.chunk_has_dictionary, self.fell_back()) {
             (true, false) => Some(usize::MAX),
-            (true, true) => self.chunk_dictionary_page_size.filter(|bytes| *bytes > 0),
+            (true, true) => self.uncompressed_dictionary_page_size(),
             (false, _) => None,
         }
     }
@@ -689,14 +769,10 @@ pub(crate) enum Detail {
     /// The setting needs nothing beyond the leaf name.
     #[default]
     Plain,
-    /// A UUID leaf, and whether its values carry the UUID version and variant.
-    Uuid { annotated: bool },
     /// Numeric text, and whether any value spells a decimal.
     Numeric { doubles: bool },
     /// A decimal leaf narrowed to an `INT32` or an `INT64`.
     Decimal { int64: bool },
-    /// A chunk that fell back from a dictionary page of this size.
-    DictionaryFallback { cap: usize },
 }
 
 /// Where a rule's knob lives for a target.
@@ -878,6 +954,7 @@ fn lint_columns<'a>(
     parquet: &'a ParquetSample,
     measured: &'a crate::bytemass::MeasuredFile,
     target: Target,
+    noise_floor_bytes: u64,
 ) -> Result<Vec<Verified<'a>>, Error> {
     let large_file = measured
         .blob
@@ -887,15 +964,15 @@ fn lint_columns<'a>(
     let mut verified = Vec::new();
 
     for (at, column) in measured.columns.iter().enumerate() {
-        if large_file && !clears_noise_floor(column) {
+        if large_file && !clears_noise_floor(column, noise_floor_bytes) {
             continue;
         }
-        let Some(sample) = ColumnSample::read(parquet, &measured.blob, column, at)? else {
+        let Some(sample) = ColumnSample::read(parquet, &measured.blob, column, at, target)? else {
             continue;
         };
         let outcomes = [
-            first_rule(&sample, target, &mut claimed[at])?,
-            stats_outcome(&sample, target)?,
+            first_rule(&sample, target, noise_floor_bytes, &mut claimed[at])?,
+            stats_outcome(&sample, target, noise_floor_bytes)?,
         ];
         for outcome in outcomes.into_iter().flatten() {
             verified.push(Verified {
@@ -919,6 +996,7 @@ fn lint_columns<'a>(
 fn first_rule(
     sample: &ColumnSample<'_>,
     target: Target,
+    noise_floor_bytes: u64,
     claimed: &mut bool,
 ) -> Result<Option<Outcome>, Error> {
     if *claimed {
@@ -932,7 +1010,7 @@ fn first_rule(
         if (rule.scope)(target, Choice::None).is_none() {
             continue;
         }
-        let outcome = measure_rule(rule, sample, target)?;
+        let outcome = measure_rule(rule, sample, target, noise_floor_bytes)?;
         // A value rule may have hit a corrupt chunk while detecting; surface it
         // rather than letting the next rule read an empty sample.
         sample.take_error()?;
@@ -947,14 +1025,18 @@ fn first_rule(
 }
 
 /// `stats-truncated`, the one rule that does not claim its column.
-fn stats_outcome(sample: &ColumnSample<'_>, target: Target) -> Result<Option<Outcome>, Error> {
+fn stats_outcome(
+    sample: &ColumnSample<'_>,
+    target: Target,
+    noise_floor_bytes: u64,
+) -> Result<Option<Outcome>, Error> {
     let Some(rule) = rule(STATS_TRUNCATED_RULE) else {
         return Ok(None);
     };
     if (rule.scope)(target, Choice::None).is_none() {
         return Ok(None);
     }
-    let outcome = measure_rule(rule, sample, target)?;
+    let outcome = measure_rule(rule, sample, target, noise_floor_bytes)?;
     sample.take_error()?;
     Ok(outcome)
 }
@@ -965,6 +1047,7 @@ fn measure_rule(
     rule: &Rule,
     sample: &ColumnSample<'_>,
     target: Target,
+    noise_floor_bytes: u64,
 ) -> Result<Option<Outcome>, Error> {
     let finding = (rule.detect)(sample);
     // Detection is what decodes a column's cells, so a corrupt chunk surfaces
@@ -986,7 +1069,7 @@ fn measure_rule(
     };
     Ok(Some(Outcome {
         rule: rule.id,
-        message: verdict_message(&finding.message, &measurement, saving),
+        message: verdict_message(&finding.message, &measurement, saving, noise_floor_bytes),
         saving,
         detail: finding.detail,
         choice: measurement.choice,
@@ -1017,7 +1100,12 @@ fn saving(measurement: &Measurement, compressed_bytes: u64) -> Option<u64> {
 }
 
 /// The detection evidence and the control's verdict, in one line.
-fn verdict_message(headline: &str, measurement: &Measurement, saving: u64) -> String {
+fn verdict_message(
+    headline: &str,
+    measurement: &Measurement,
+    saving: u64,
+    noise_floor_bytes: u64,
+) -> String {
     let low = measurement.ratio_low * 100.0;
     let high = measurement.ratio_high * 100.0;
     let share = if (high - low).abs() < 0.5 {
@@ -1026,8 +1114,15 @@ fn verdict_message(headline: &str, measurement: &Measurement, saving: u64) -> St
         format!("{low:.0}%-{high:.0}%")
     };
     let mut message = format!("{headline}; {share} smaller at {}", measurement.levels);
-    if saving < NOISE_FLOOR_BYTES {
-        message.push_str(&format!("; {saving} bytes is below the 64 KiB noise floor"));
+    if noise_floor_bytes > 0 && saving < noise_floor_bytes {
+        let floor = if noise_floor_bytes.is_multiple_of(1024) {
+            format!("{} KiB", noise_floor_bytes / 1024)
+        } else {
+            format!("{noise_floor_bytes}-byte")
+        };
+        message.push_str(&format!(
+            "; {saving} bytes is below the {floor} noise floor"
+        ));
     }
     message
 }
@@ -1144,6 +1239,15 @@ pub(crate) fn py_string(leaf: &str) -> String {
     literal
 }
 
+/// Quote a dotted Parquet leaf path for Spark/Delta SQL: each segment in
+/// backticks, doubling any literal backtick inside a segment.
+pub(crate) fn spark_path(leaf: &str) -> String {
+    leaf.split('.')
+        .map(|segment| format!("`{}`", segment.replace('`', "``")))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 /// The column's compressed bytes, as its footer mass records them.
 fn compressed_bytes(column: &v1::Column) -> u64 {
     column
@@ -1156,10 +1260,10 @@ fn compressed_bytes(column: &v1::Column) -> u64 {
 /// Whether a column's chunk holds at least the noise floor. A column below it
 /// cannot earn a win that could be told from noise, so a wide file's null or
 /// short leaves never reach a rule.
-fn clears_noise_floor(column: &v1::Column) -> bool {
+fn clears_noise_floor(column: &v1::Column, noise_floor_bytes: u64) -> bool {
     column
         .mass
         .as_ref()
         .and_then(|mass| mass.compressed_bytes)
-        .is_none_or(|bytes| bytes >= NOISE_FLOOR_BYTES)
+        .is_none_or(|bytes| bytes >= noise_floor_bytes)
 }

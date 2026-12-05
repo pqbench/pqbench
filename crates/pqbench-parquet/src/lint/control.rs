@@ -116,7 +116,7 @@ pub(super) fn family(codec: Option<&str>) -> Option<&'static str> {
 /// The compressions both arms test. Parquet footers do not record compression
 /// levels, so zstd and gzip test a low-to-default bracket rather than trusting
 /// a placeholder level.
-fn compressions(codec: Option<&str>) -> Option<(Vec<Compression>, &'static str)> {
+pub(super) fn compressions(codec: Option<&str>) -> Option<(Vec<Compression>, &'static str)> {
     Some(match family(codec)? {
         "uncompressed" => (vec![Compression::UNCOMPRESSED], "uncompressed"),
         "snappy" => (vec![Compression::SNAPPY], "snappy"),

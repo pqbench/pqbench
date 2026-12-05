@@ -137,6 +137,9 @@ pub struct ObjectStat {
     /// The Intelligent-Tiering archive tier HEAD reports
     /// (`x-amz-archive-status`): `ARCHIVE_ACCESS` or `DEEP_ARCHIVE_ACCESS`.
     pub archive_status: Option<String>,
+    /// When the object was last written (`Last-Modified`), milliseconds since
+    /// the Unix epoch.
+    pub update_time: Option<u64>,
     /// Whether `x-amz-restore` reports a restore still in progress.
     pub restore_ongoing: bool,
     /// When a completed restore ends, milliseconds since the Unix epoch.
@@ -238,6 +241,7 @@ impl ObjectReader {
                     identity: None,
                     storage_class: None,
                     archive_status: None,
+                    update_time: None,
                     restore_ongoing: false,
                     restore_expiry_time: None,
                     restore_completed: false,

@@ -58,6 +58,17 @@ A profile may name a service principal's `client-id` and `client-secret`
 `token` wins when a profile carries both. Any key takes either spelling: its
 hyphens and underscores name the same key (`table-format` is `table_format`).
 
+A profile may also carry optional scope and lint settings:
+
+- `catalogs`: comma-separated catalog ids kept by `list catalogs` (and by
+  `pqbench-driver`'s `walk.sh`).
+- `schemas`: comma-separated `catalog.schema` (or bare `schema`) entries kept
+  by `list schemas`. When `catalogs` is unset and every `schemas` entry names a
+  catalog, `list catalogs` narrows to those catalogs too.
+- `noise-floor-bytes`: byte threshold below which `lint` skips small columns on
+  large files and labels small savings as noise (default `65536`; overridden by
+  `PQB_NOISE_FLOOR_BYTES` or `pqbench lint --noise-floor-bytes`).
+
 The profile is chosen by `--profile` or `PQB_PROFILE`; without either,
 `pqbench` uses `[DEFAULT]`, or the only profile there is, and otherwise fails
 naming the profiles it found.
@@ -140,6 +151,8 @@ $ PQB_ENDPOINT=http://127.0.0.1:41021/api/2.1/unity-catalog pqbench list catalog
 | `--bind ADDR` | local address to listen on | `127.0.0.1:0` (an ephemeral port) |
 | `--rps RPS` | upstream requests a second; `0` is unpaced | 15 under Unity, unpaced under Iceberg |
 | `--ttl SECS` | how long a cached catalog GET stays fresh; `0` caches only tokens and credentials | `60` |
+| `--daemon` | detach into the background, print the URL, and exit once ready | foreground |
+| `--pid-file PATH` | write the proxy's process id to this file once bound | none |
 
 It takes the endpoint, token, and dialect from the same layers as every other
 command, and it is what makes a walk's many processes one client: the cache and

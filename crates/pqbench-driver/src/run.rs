@@ -68,7 +68,7 @@ pub(crate) fn run(args: &RunArgs) -> Result<(), String> {
     let _lock = store::lock(&store)?;
     let scripts = scripts::materialize(&store)?;
     let run_control = run_control::read()?;
-    let binary = crate::process::PinnedBinary::open(args.pqbench.as_deref())?;
+    let binary = crate::process::PinnedBinary::open(&store, args.pqbench.as_deref())?;
 
     // One proxy for the whole run: every `pqbench` the two scripts start shares
     // its cache and its pacer. It dies with this function.

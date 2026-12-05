@@ -178,12 +178,12 @@ pub fn run() -> ExitCode {
 /// object store gets a new current-thread runtime.
 fn dispatch(cli: Cli) -> Result<(), CliError> {
     let profile = cli.config.profile.clone();
-    let config = config::resolve(
+    let (config, settings) = config::resolve(
         cli.command.name(),
         &cli.config,
         cli.command.requires_endpoint(),
     )?;
-    cli.command.run(config, profile.as_deref())
+    cli.command.run(config, &settings, profile.as_deref())
 }
 
 /// Run a command that reads a catalog or an object store: one new
@@ -213,17 +213,22 @@ pub(crate) fn run_future<F: std::future::Future<Output = Result<(), CliError>>>(
 impl Command {
     /// Run the command: a local filter runs directly, a remote command gets a
     /// current-thread runtime and a workspace.
-    fn run(self, config: pqbench::Config, profile: Option<&str>) -> Result<(), CliError> {
+    fn run(
+        self,
+        config: pqbench::Config,
+        settings: &config::ProfileSettings,
+        profile: Option<&str>,
+    ) -> Result<(), CliError> {
         match self {
             Command::Lz(args) => lz::run(&args),
             Command::Compression(args) => compression::run(&args),
-            Command::Lint(args) => lint::run(&args),
+            Command::Lint(args) => lint::run(&args, settings),
             Command::TableFile(args) => table_file::run(&args),
             Command::Sample(args) => sample::run(&args),
             Command::Skill(args) => skill::run(&args),
             Command::Summarize(args) => summarize::run(&args),
             Command::Format(args) => format::run(&args),
-            Command::List(args) => list::run(config, &args),
+            Command::List(args) => list::run(config, &args, settings),
             Command::Get(args) => get::run(config, &args),
             Command::Prune(args) => prune::run(&args, profile),
             command => command.run_network(config),
@@ -239,6 +244,7 @@ impl Command {
             Command::Download(args) => run_remote(config, |workspace, lake| async move {
                 file::download::run(&lake, &workspace, &args).await
             }),
+            Command::Proxy(args) if args.daemon => proxy::spawn_daemon(),
             Command::Proxy(args) => run_remote(config, |workspace, _| async move {
                 proxy::run(&workspace, &args).await
             }),

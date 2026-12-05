@@ -13,7 +13,7 @@
 
 use super::control::{self, Arm, Choice, Measurement};
 use super::price::Values;
-use super::{py_string, ColumnSample, Detail, Error, Finding, Scope, Target, Verified};
+use super::{py_string, spark_path, ColumnSample, Detail, Error, Finding, Scope, Target, Verified};
 
 /// The rule id a suggestion carries.
 pub const INT64_NARROW_RULE: &str = "int64-narrow";
@@ -56,7 +56,7 @@ pub(super) fn setting(target: Target, entries: &[&Verified<'_>]) -> Option<Strin
     let leaf = entries.first()?.leaf;
     Some(match target {
         Target::Spark | Target::Delta => {
-            format!("ALTER TABLE <table> ALTER COLUMN `{leaf}` TYPE INT")
+            format!("CAST({} AS INT) in the write's SELECT", spark_path(leaf))
         }
         Target::Pyarrow => format!("column_types={{{}: pa.int32()}}", py_string(leaf)),
         Target::ParquetRs => format!("write {leaf} as INT32"),

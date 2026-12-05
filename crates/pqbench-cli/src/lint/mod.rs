@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use clap::{Args, ValueEnum};
 use pqbench::lint::Target;
 
+use crate::config::ProfileSettings;
 use crate::filter::drive;
 use crate::CliError;
 
@@ -51,16 +52,22 @@ pub(crate) struct LintArgs {
     /// Blob name the emitted suggestions carry instead of the local path
     #[arg(long, value_name = "BLOB")]
     blob: Option<String>,
+    /// Minimum byte threshold for noise-floor labeling and large-file column
+    /// skipping [env: PQB_NOISE_FLOOR_BYTES, default: noise-floor-bytes in ~/.pqbenchrc or 65536]
+    #[arg(long, env = "PQB_NOISE_FLOOR_BYTES", value_name = "BYTES")]
+    noise_floor_bytes: Option<u64>,
 }
 
 /// Lint one local Parquet file and emit every verified suggestion.
-pub(crate) fn run(args: &LintArgs) -> Result<(), CliError> {
+pub(crate) fn run(args: &LintArgs, settings: &ProfileSettings) -> Result<(), CliError> {
     let reference = args.path.display().to_string();
-    let rows = pqbench::lint::lint(
-        &args.path,
-        args.target.map(Into::into),
-        args.blob.as_deref(),
-    )
-    .map_err(|cause| crate::error::context(&reference, cause))?;
+    let options = pqbench::lint::Options {
+        target: args.target.map(Into::into),
+        noise_floor_bytes: args
+            .noise_floor_bytes
+            .unwrap_or_else(|| settings.noise_floor_bytes()),
+    };
+    let rows = pqbench::lint::lint_configured(&args.path, args.blob.as_deref(), options)
+        .map_err(|cause| crate::error::context(&reference, cause))?;
     drive(rows.into_iter().map(Ok))
 }

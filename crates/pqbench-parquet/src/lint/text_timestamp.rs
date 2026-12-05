@@ -12,7 +12,7 @@ use parquet::basic::Encoding;
 
 use super::control::{self, Arm, Choice, Measurement};
 use super::price::{price, Settings};
-use super::{py_string, ColumnSample, Detail, Error, Finding, Scope, Target, Verified};
+use super::{py_string, spark_path, ColumnSample, Detail, Error, Finding, Scope, Target, Verified};
 
 /// The rule id a suggestion carries.
 pub const TEXT_TIMESTAMP_RULE: &str = "text-timestamp";
@@ -59,12 +59,14 @@ pub(super) fn setting(target: Target, entries: &[&Verified<'_>]) -> Option<Strin
     let leaf = entries.first()?.leaf;
     Some(match target {
         Target::Spark => format!(
-            "CAST({leaf} AS TIMESTAMP) before write, with \
-             spark.sql.parquet.outputTimestampType=TIMESTAMP_MICROS"
+            "CAST({} AS TIMESTAMP) before write, with \
+             spark.sql.parquet.outputTimestampType=TIMESTAMP_MICROS",
+            spark_path(leaf)
         ),
         Target::Delta => format!(
-            "rewrite with CAST({leaf} AS TIMESTAMP): Delta does not promote string to \
-             timestamp in place"
+            "rewrite with CAST({} AS TIMESTAMP): Delta does not promote string to \
+             timestamp in place",
+            spark_path(leaf)
         ),
         Target::Iceberg => format!(
             "rewrite with CAST({leaf} AS TIMESTAMP): Iceberg does not promote string to \

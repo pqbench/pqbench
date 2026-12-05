@@ -13,7 +13,7 @@ use parquet::basic::Encoding;
 
 use super::control::{self, Arm, Choice, Measurement};
 use super::price::{price, Settings, Values};
-use super::{py_string, ColumnSample, Detail, Error, Finding, Scope, Target, Verified};
+use super::{py_string, spark_path, ColumnSample, Detail, Error, Finding, Scope, Target, Verified};
 
 /// The rule id a suggestion carries.
 pub const NUMERIC_TEXT_RULE: &str = "numeric-text";
@@ -77,7 +77,10 @@ pub(super) fn setting(target: Target, entries: &[&Verified<'_>]) -> Option<Strin
     };
     Some(match target {
         Target::Spark | Target::Delta => {
-            format!("CAST(`{leaf}` AS {sql_type}) in the write's SELECT")
+            format!(
+                "CAST({} AS {sql_type}) in the write's SELECT",
+                spark_path(leaf)
+            )
         }
         Target::Pyarrow => {
             format!("column_types={{{}: {arrow_type}}}", py_string(leaf))

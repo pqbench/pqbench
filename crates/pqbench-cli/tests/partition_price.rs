@@ -42,9 +42,9 @@ fn head_server(
     (address, heads)
 }
 
-/// An S3 stand-in that answers every HEAD with the same extra headers, so a
-/// test can shape an archive class and its restore state.
-fn header_server(headers: &'static str) -> String {
+/// An S3 stand-in that answers every HEAD with the given content length and
+/// extra headers, so a test can shape archive state, size, and `Last-Modified`.
+fn sized_header_server(content_length: u64, headers: String) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -55,7 +55,7 @@ fn header_server(headers: &'static str) -> String {
             let request = String::from_utf8_lossy(&buffer[..read]);
             let response = if request.starts_with("HEAD ") {
                 format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nETag: \"e\"\r\n{headers}Connection: close\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\nContent-Length: {content_length}\r\nETag: \"e\"\r\n{headers}Connection: close\r\n\r\n"
                 )
             } else {
                 "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -65,6 +65,12 @@ fn header_server(headers: &'static str) -> String {
         }
     });
     address
+}
+
+/// An S3 stand-in that answers every HEAD with the same extra headers, so a
+/// test can shape an archive class and its restore state.
+fn header_server(headers: &'static str) -> String {
+    sized_header_server(1000, headers.to_string())
 }
 
 fn get_partition_price(stdin: &str, endpoint: &str) -> std::process::Output {
@@ -267,4 +273,123 @@ fn get_partition_price_records_whether_a_restore_is_needed() {
     );
     let price = &records(&get_partition_price(&stdin, &endpoint))[0];
     assert_eq!(price["restore_required"], false, "{price}");
+}
+
+/// Intelligent-Tiering pricing narrows using `x-amz-archive-status`, the
+/// 128 KiB minimum tiering size, and `Last-Modified` age (`< 30d`, `30–90d`,
+/// `>= 90d`), while accessible classes remain readable (`restore_required: false`).
+#[test]
+fn get_partition_price_narrows_intelligent_tiering_by_archive_size_and_age() {
+    let stdin = partition(
+        "day=1",
+        [
+            "blobs/s3/lake%2Fone.parquet",
+            "blobs/s3/lake%2Fone.parquet",
+            "blobs/s3/lake%2Fone.parquet",
+        ],
+        GIBIBYTE as u64,
+        0,
+    );
+
+    let tiers_of = |price: &Value| -> Vec<String> {
+        price["storage_costs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["access_tier"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let days_ago =
+        |days: i64| -> String { (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc2822() };
+
+    // Async archive tiers pin to their exact price and require restore.
+    let endpoint = sized_header_server(
+        200_000,
+        "x-amz-storage-class: INTELLIGENT_TIERING\r\nx-amz-archive-status: ARCHIVE_ACCESS\r\n"
+            .to_string(),
+    );
+    let price = &records(&get_partition_price(&stdin, &endpoint))[0];
+    assert_eq!(price["restore_required"], true, "{price}");
+    assert_eq!(tiers_of(price), vec!["ARCHIVE_ACCESS"]);
+    assert!(
+        (price["storage_costs"][0]["cost_per_month"]
+            .as_f64()
+            .unwrap()
+            - 0.0036)
+            .abs()
+            < 1e-9
+    );
+
+    let endpoint = sized_header_server(
+        200_000,
+        "x-amz-storage-class: INTELLIGENT_TIERING\r\nx-amz-archive-status: DEEP_ARCHIVE_ACCESS\r\n"
+            .to_string(),
+    );
+    let price = &records(&get_partition_price(&stdin, &endpoint))[0];
+    assert_eq!(price["restore_required"], true, "{price}");
+    assert_eq!(tiers_of(price), vec!["DEEP_ARCHIVE_ACCESS"]);
+    assert!(
+        (price["storage_costs"][0]["cost_per_month"]
+            .as_f64()
+            .unwrap()
+            - 0.00099)
+            .abs()
+            < 1e-9
+    );
+
+    // Small objects (< 128 KiB) are never tiered, even when > 90 days old.
+    let endpoint = sized_header_server(
+        1000,
+        format!(
+            "x-amz-storage-class: INTELLIGENT_TIERING\r\nLast-Modified: {}\r\n",
+            days_ago(120)
+        ),
+    );
+    let price = &records(&get_partition_price(&stdin, &endpoint))[0];
+    assert_eq!(price["restore_required"], false, "{price}");
+    assert_eq!(tiers_of(price), vec!["FREQUENT_ACCESS"]);
+
+    // Large object (< 30 days) is guaranteed FREQUENT_ACCESS.
+    let endpoint = sized_header_server(
+        200_000,
+        format!(
+            "x-amz-storage-class: INTELLIGENT_TIERING\r\nLast-Modified: {}\r\n",
+            days_ago(5)
+        ),
+    );
+    let price = &records(&get_partition_price(&stdin, &endpoint))[0];
+    assert_eq!(tiers_of(price), vec!["FREQUENT_ACCESS"]);
+
+    // Large object (30–90 days) spans FREQUENT_ACCESS and INFREQUENT_ACCESS.
+    let endpoint = sized_header_server(
+        200_000,
+        format!(
+            "x-amz-storage-class: INTELLIGENT_TIERING\r\nLast-Modified: {}\r\n",
+            days_ago(45)
+        ),
+    );
+    let price = &records(&get_partition_price(&stdin, &endpoint))[0];
+    assert_eq!(
+        tiers_of(price),
+        vec!["FREQUENT_ACCESS", "INFREQUENT_ACCESS"]
+    );
+
+    // Large object (>= 90 days) spans all three online tiers (not Deep Archive).
+    let endpoint = sized_header_server(
+        200_000,
+        format!(
+            "x-amz-storage-class: INTELLIGENT_TIERING\r\nLast-Modified: {}\r\n",
+            days_ago(120)
+        ),
+    );
+    let price = &records(&get_partition_price(&stdin, &endpoint))[0];
+    assert_eq!(
+        tiers_of(price),
+        vec![
+            "FREQUENT_ACCESS",
+            "INFREQUENT_ACCESS",
+            "ARCHIVE_INSTANT_ACCESS"
+        ]
+    );
 }
