@@ -1,9 +1,11 @@
 //! `list tables`: the tables in a schema, one `Table` line each.
 
 use clap::Args;
+use futures_util::TryStreamExt;
+use pqbench::stream::{ParStreamExt, ParTryStreamExt};
 use pqbench::v1;
 
-use crate::source::{drive, flat_map, parents};
+use crate::source::parents;
 use crate::CliError;
 
 /// Arguments for `list tables`.
@@ -15,11 +17,12 @@ pub(crate) struct ListArgs {
 }
 
 pub(crate) async fn run(workspace: &pqbench::Workspace, args: &ListArgs) -> Result<(), CliError> {
-    let parents = parents::<v1::Schema>("list tables")?;
-    drive(flat_map(
-        parents,
-        args.fan_out,
-        move |schema: v1::Schema| async move { Ok(pqbench::table::list::list(workspace, &schema)) },
-    ))
-    .await
+    parents::<v1::Schema>("list tables")?
+        .par_try_flat_map(args.fan_out, |schema| {
+            let reference = schema.name.clone();
+            pqbench::table::list::list(workspace, &schema)
+                .map_err(move |error| crate::error::context(&reference, error))
+        })
+        .pipe(crate::emit::ndjson)
+        .await
 }

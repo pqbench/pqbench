@@ -36,7 +36,6 @@ iceberg-s3 = ["iceberg", "aws"]
 # dependency so a change to a lint rule does not rebuild object_store.
 pqbench-parquet = { workspace = true }
 pqbench-model-v1 = { workspace = true }
-glob = "0.3"
 # Native roots only: the OS certificate store, where internal/private CAs live.
 # `rustls` brings the rustls backend, the ring provider, and
 # `rustls-platform-verifier`, which reads the OS store, so the client still has

@@ -1,71 +1,102 @@
-//! Output: one NDJSON line per record on standard output.
+//! Output: NDJSON sinks on standard output.
 //!
-//! Each record is serialized into a reused line buffer and written to a 64 KiB
-//! buffered stdout handle rather than `tokio::io::stdout()` (which would spawn
-//! a blocking task and syscall per record). `BrokenPipe` surfaces as
-//! [`ControlFlow::Break`] so upstream work stops cleanly.
-//!
-//! Writes complete before the exit status is decided, so a partial run's output
-//! is never truncated by its own error.
+//! Records are serialized into one reusable 64 KiB buffer and written to
+//! standard output in chunked syscalls; `BrokenPipe` stops upstream work
+//! cleanly without an error, while per-record errors are reported on stderr
+//! and fail the run at the end.
 
-use std::io::{self, BufWriter, ErrorKind, Write};
+use std::io::{self, ErrorKind, Write};
 use std::ops::ControlFlow;
 
+use futures_util::stream::{Stream, StreamExt};
 use serde::Serialize;
 
 use crate::CliError;
 
 const STDOUT_BUFFER_BYTES: usize = 64 * 1024;
 
-/// One command's NDJSON stream.
-pub(crate) struct Emitter {
-    writer: BufWriter<io::Stdout>,
-    /// The bytes of the line being written, reused: a record costs no
-    /// allocation of its own.
+/// NDJSON sink for a stream of records: serialize records into a 64 KiB
+/// buffer, report per-record errors on stderr, and fail if any record was
+/// dropped.
+pub(crate) async fn ndjson<B: Serialize>(
+    rows: impl Stream<Item = Result<B, CliError>>,
+) -> Result<(), CliError> {
+    futures_util::pin_mut!(rows);
+    let mut dropped = 0usize;
+    let mut out = NdjsonBuffer::new();
+    while let Some(item) = rows.next().await {
+        match item {
+            Ok(record) => {
+                if out.push(&record)?.is_break() {
+                    break;
+                }
+            }
+            Err(error) => {
+                crate::error::report(&error);
+                dropped += 1;
+            }
+        }
+    }
+    let _ = out.flush()?;
+    crate::error::fail_when_dropped(dropped)
+}
+
+/// Write every record of an iterator to standard output in 64 KiB chunks,
+/// returning `Break(())` if the reader closes stdout.
+pub(crate) fn write_all<T: Serialize>(
+    values: impl IntoIterator<Item = T>,
+) -> Result<ControlFlow<()>, CliError> {
+    let mut out = NdjsonBuffer::new();
+    for value in values {
+        if out.push(&value)?.is_break() {
+            return Ok(ControlFlow::Break(()));
+        }
+    }
+    out.flush()
+}
+
+struct NdjsonBuffer {
     bytes: Vec<u8>,
     closed: bool,
 }
 
-impl Emitter {
-    /// Open standard output.
-    pub(crate) fn open() -> Self {
+impl NdjsonBuffer {
+    fn new() -> Self {
         Self {
-            writer: BufWriter::with_capacity(STDOUT_BUFFER_BYTES, io::stdout()),
-            bytes: Vec::with_capacity(512),
+            bytes: Vec::with_capacity(STDOUT_BUFFER_BYTES + 512),
             closed: false,
         }
     }
 
-    /// Write one record. Returns `Break(())` when the reader has closed
-    /// stdout so the caller can stop upstream work.
-    pub(crate) fn write(&mut self, value: &impl Serialize) -> Result<ControlFlow<()>, CliError> {
+    fn push(&mut self, value: &impl Serialize) -> Result<ControlFlow<()>, CliError> {
         if self.closed {
             return Ok(ControlFlow::Break(()));
         }
-        self.bytes.clear();
         serde_json::to_writer(&mut self.bytes, value)
             .map_err(|error| format!("cannot serialize output: {error}"))?;
         self.bytes.push(b'\n');
-        match self.writer.write_all(&self.bytes) {
+        if self.bytes.len() >= STDOUT_BUFFER_BYTES {
+            return self.flush();
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn flush(&mut self) -> Result<ControlFlow<()>, CliError> {
+        if self.closed {
+            return Ok(ControlFlow::Break(()));
+        }
+        if self.bytes.is_empty() {
+            return Ok(ControlFlow::Continue(()));
+        }
+        let outcome = match io::stdout().lock().write_all(&self.bytes) {
             Ok(()) => Ok(ControlFlow::Continue(())),
             Err(error) if error.kind() == ErrorKind::BrokenPipe => {
                 self.closed = true;
                 Ok(ControlFlow::Break(()))
             }
             Err(error) => Err(error.into()),
-        }
-    }
-
-    /// Flush standard output.
-    pub(crate) fn finish(mut self) -> Result<(), CliError> {
-        if self.closed {
-            return Ok(());
-        }
-        // A reader that has gone away has nothing left to flush.
-        match self.writer.flush() {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(()),
-            Err(error) => Err(error.into()),
-        }
+        };
+        self.bytes.clear();
+        outcome
     }
 }

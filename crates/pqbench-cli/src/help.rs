@@ -7,9 +7,9 @@ pub const ROOT_ABOUT: &str =
 
 /// Full summary for `pqbench --help`.
 pub const ROOT_LONG_ABOUT: &str = "\
-pqbench measures how Parquet files spend bytes (bytemass), how well codecs
-compress them (lz, compression), and what a Delta or Iceberg table's files
-hold (list files).
+pqbench measures how Parquet files spend bytes (bytemass), finds storage and
+codec wins (lint), and walks what a Delta or Iceberg table's files hold
+(list files).
 Commands compose on pipes: each writes a resource the next command reads.
 
   get           → Metastore / Catalog / Schema / Table / Partition / PartitionPrice
@@ -43,8 +43,6 @@ Examples:
   pqbench list catalogs | pqbench list schemas | pqbench list tables \\
     | pqbench get table | pqbench list files | pqbench bytemass
   pqbench list tables | pqbench get table
-  pqbench lz file.bin -c zstd@3 --samples 10
-  pqbench compression data.parquet --per-column
   pqbench lint data.parquet
   pqbench lint data.parquet --target delta
   pqbench skill parquet-advisor
@@ -188,7 +186,6 @@ Examples:
 
 See also:
   pqbench bytemass --help       per-column bytes from the footer
-  pqbench compression --help    codec sweep over encoded pages
   pqbench format --help         render the suggestion stream as a table
   pqbench --help                auth, documents, format skills
   docs/reference/cli.md";
@@ -464,46 +461,6 @@ Examples:
 See also:
   pqbench bytemass --help    produce the stream --html draws
   docs/reference/format.md  docs/reference/cli.md";
-
-pub const LZ_ABOUT: &str = "Codec sweep over raw file bytes (lzbench-style)";
-
-pub const LZ_LONG_ABOUT: &str = "\
-Compress the whole file as opaque bytes. -c codec@level is repeatable;
-omitting -c sweeps every wired codec (zstd, lz4, gzip, snappy). --samples
-timed passes after --warmup-iterations. --mode fastest keeps the best pass;
-mean averages all. The report is composable NDJSON; `pqbench format`
-renders it as a table.";
-
-pub const LZ_AFTER: &str = "\
-Examples:
-  pqbench lz file.bin -c zstd@3 --samples 10
-  pqbench lz file.bin | pqbench format
-
-See also:
-  pqbench compression --help  same sweep over Parquet pages (NONE input)
-  pqbench --help
-  docs/reference/cli.md";
-
-pub const COMPRESSION_ABOUT: &str =
-    "Codec sweep over encoded Parquet pages (NONE-compressed input only)";
-
-pub const COMPRESSION_LONG_ABOUT: &str = "\
-Same sweep as lz, but over each column chunk's encoded pages. The file must
-be NONE-compressed; a compressed file is rejected. --per-column adds one
-report row per column chunk. The report is composable NDJSON (report rows,
-then per-column rows); `pqbench format` renders it as a table.";
-
-pub const COMPRESSION_AFTER: &str = "\
-Examples:
-  pqbench compression data.parquet
-  pqbench compression data.parquet --per-column
-  pqbench compression data.parquet -c zstd@3 | pqbench format
-
-See also:
-  pqbench lz --help        raw-byte sweep (any file)
-  pqbench bytemass --help  on-disk bytes without a codec sweep
-  pqbench --help
-  docs/reference/cli.md";
 
 pub const SKILL_ABOUT: &str = "Print a bundled agent skill (write / DDL / compression recipes)";
 

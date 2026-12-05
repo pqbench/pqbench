@@ -7,4 +7,4 @@
 pub mod api;
 pub(crate) mod r#impl;
 
-pub use api::{copy, list_prefix, open, Error, PrefixListing};
+pub use api::{copy, open, Error};

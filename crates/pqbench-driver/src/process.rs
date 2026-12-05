@@ -50,13 +50,15 @@ impl Runner {
     }
 
     /// Start `script` with `arguments` and `environment`, its standard error
-    /// written to `stderr_path`, killing its process group at the step timeout.
+    /// written to `stderr_path`, optionally pinned to one CPU core, killing its
+    /// process group at the step timeout.
     pub(crate) fn spawn(
         &self,
         script: &Path,
         arguments: &[String],
         environment: &[(String, String)],
         stderr_path: &Path,
+        core: Option<usize>,
     ) -> Result<Spawned, String> {
         let name = format!(
             "{} {}",
@@ -79,7 +81,7 @@ impl Runner {
             .stderr(Stdio::from(stderr));
         #[cfg(unix)]
         command.process_group(0);
-        self.binary.pin(&mut command);
+        self.binary.pin(&mut command, core);
         let child = command
             .spawn()
             .map_err(|error| format!("cannot start {name}: {error}"))?;
@@ -128,7 +130,7 @@ impl Runner {
         environment: &[(String, String)],
         stderr_path: &Path,
     ) -> Result<Spawned, String> {
-        let mut spawned = self.spawn(script, arguments, environment, stderr_path)?;
+        let mut spawned = self.spawn(script, arguments, environment, stderr_path, None)?;
         spawned.limit = None;
         Ok(spawned)
     }
@@ -222,22 +224,38 @@ impl PinnedBinary {
     /// A command running this image.
     fn command(&self) -> Command {
         let mut command = Command::new(self.program());
-        self.pin(&mut command);
+        self.pin(&mut command, None);
         command
     }
 
     /// Tie `command`'s child to the driver's lifetime so it dies if the driver
-    /// exits unexpectedly.
-    fn pin(&self, command: &mut Command) {
+    /// exits unexpectedly, and optionally pin it to one CPU core so concurrent
+    /// partition workers do not share physical cores while timing codecs.
+    fn pin(&self, command: &mut Command, core: Option<usize>) {
         #[cfg(target_os = "linux")]
         {
             let parent = std::process::id() as libc::pid_t;
-            // SAFETY: `prctl`, `getppid`, and `_exit` are async-signal-safe, so
-            // they may run between fork and exec.
+            // SAFETY: `prctl`, `getppid`, `sched_setaffinity`, and `_exit` are
+            // async-signal-safe, so they may run between fork and exec.
             unsafe {
                 command.pre_exec(move || {
                     if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
                         return Err(std::io::Error::last_os_error());
+                    }
+                    if let Some(core) = core {
+                        if core < libc::CPU_SETSIZE as usize {
+                            let mut set: libc::cpu_set_t = std::mem::zeroed();
+                            libc::CPU_ZERO(&mut set);
+                            libc::CPU_SET(core, &mut set);
+                            if libc::sched_setaffinity(
+                                0,
+                                std::mem::size_of::<libc::cpu_set_t>(),
+                                &set,
+                            ) == -1
+                            {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                        }
                     }
                     if libc::getppid() != parent {
                         libc::_exit(1);
@@ -247,7 +265,7 @@ impl PinnedBinary {
             }
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = command;
+        let _ = (command, core);
     }
 }
 
@@ -272,6 +290,60 @@ fn sweep_stale_pins(store: &Path) {
             let _ = fs::remove_file(entry.path());
         }
     }
+}
+
+/// Allowed physical CPU cores for this process (one logical CPU per physical
+/// core, respecting current affinity / cgroup cpuset).
+#[cfg(target_os = "linux")]
+pub(crate) fn physical_cores() -> Vec<usize> {
+    let allowed = allowed_cpus();
+    if allowed.is_empty() {
+        return Vec::new();
+    }
+    let mut seen_groups = std::collections::BTreeSet::new();
+    let mut cores = Vec::new();
+    for cpu in allowed {
+        let group = thread_sibling_group(cpu).unwrap_or(cpu);
+        if seen_groups.insert(group) {
+            cores.push(cpu);
+        }
+    }
+    cores
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn physical_cores() -> Vec<usize> {
+    Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+fn allowed_cpus() -> Vec<usize> {
+    // SAFETY: `set` is valid writable memory of size `cpu_set_t`.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let rc =
+        unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) };
+    if rc != 0 {
+        return Vec::new();
+    }
+    (0..libc::CPU_SETSIZE as usize)
+        .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &set) })
+        .collect()
+}
+
+/// Lowest CPU id in `cpu`'s SMT sibling list (e.g. `"0,8"` or `"0-1"` -> `0`).
+#[cfg(target_os = "linux")]
+fn thread_sibling_group(cpu: usize) -> Option<usize> {
+    let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+    let text = std::fs::read_to_string(path).ok()?;
+    parse_first_cpu(&text)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_first_cpu(list: &str) -> Option<usize> {
+    list.trim()
+        .split(',')
+        .filter_map(|part| part.split('-').next()?.trim().parse::<usize>().ok())
+        .min()
 }
 
 /// A `pqbench proxy` the run's scripts point their catalog requests at: the

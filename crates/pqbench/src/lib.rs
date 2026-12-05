@@ -6,7 +6,7 @@
 //! - [`v1`] — the wire model (`pqbench-model-v1`): resources, their names,
 //!   their JSON. No I/O, no third-party crate beyond `serde`.
 //! - `pqbench-parquet` — the local work: measure a footer (`bytemass`),
-//!   compress pages (`compression`), lint a column (`lint`). No network.
+//!   lint a column (`lint`), and price codecs (`codecs`). No network.
 //! - this crate — the remote half (object stores, Delta, Iceberg, Unity,
 //!   OAuth) and the commands that walk it.
 //!
@@ -18,7 +18,7 @@ extern crate self as pqbench;
 
 pub use pqbench_model_v1 as v1;
 pub(crate) use pqbench_parquet::price;
-pub use pqbench_parquet::{bench, codecs, compression, lint, lz, report, stats};
+pub use pqbench_parquet::{codecs, lint};
 
 pub mod blob;
 pub mod bytemass;
@@ -34,6 +34,7 @@ pub mod oauth;
 pub mod partition;
 pub mod schema;
 pub mod skill;
+pub mod stream;
 pub mod table;
 pub mod third_party;
 pub mod time;

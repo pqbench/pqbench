@@ -874,3 +874,78 @@ fn noise_floor_bytes_option_controls_noise_label() {
         high.message
     );
 }
+
+#[test]
+fn codec_suggestions_measure_compress_and_decompress_throughput() {
+    let values: Vec<String> = (0..4_000)
+        .map(|index| format!("event-{index:06}-payload-{}", "abcdefghij".repeat(6)))
+        .collect();
+    let snappy_bytes = write(
+        "message s { REQUIRED BINARY body (STRING); }",
+        vec![text(&values)],
+        WriterProperties::builder()
+            .set_compression(parquet::basic::Compression::SNAPPY)
+            .set_dictionary_enabled(false)
+            .build(),
+    );
+
+    let per_column = lint(snappy_bytes.clone(), Target::ParquetRs);
+    let suggestion = earned(&per_column, CODEC_RULE);
+    assert!(
+        suggestion
+            .source_compress_megabytes_per_second
+            .is_some_and(|rate| rate > 0.0),
+        "{suggestion:#?}"
+    );
+    assert!(
+        suggestion
+            .source_decompress_megabytes_per_second
+            .is_some_and(|rate| rate > 0.0),
+        "{suggestion:#?}"
+    );
+    assert!(
+        suggestion
+            .target_compress_megabytes_per_second
+            .is_some_and(|rate| rate > 0.0),
+        "{suggestion:#?}"
+    );
+    assert!(
+        suggestion
+            .target_decompress_megabytes_per_second
+            .is_some_and(|rate| rate > 0.0),
+        "{suggestion:#?}"
+    );
+
+    let file_wide = lint(snappy_bytes, Target::Delta);
+    let delta = earned(&file_wide, CODEC_RULE);
+    assert!(delta.column.is_empty());
+    assert!(
+        delta
+            .target_decompress_megabytes_per_second
+            .is_some_and(|rate| rate > 0.0),
+        "{delta:#?}"
+    );
+
+    let uncompressed_bytes = write(
+        "message s { REQUIRED BINARY body (STRING); }",
+        vec![text(&values)],
+        WriterProperties::builder()
+            .set_compression(uncompressed())
+            .set_dictionary_enabled(false)
+            .build(),
+    );
+    let from_raw = lint(uncompressed_bytes, Target::ParquetRs);
+    let raw = earned(&from_raw, CODEC_RULE);
+    assert!(raw.source_compress_megabytes_per_second.is_none());
+    assert!(raw.source_decompress_megabytes_per_second.is_none());
+    assert!(
+        raw.target_compress_megabytes_per_second
+            .is_some_and(|rate| rate > 0.0),
+        "{raw:#?}"
+    );
+    assert!(
+        raw.target_decompress_megabytes_per_second
+            .is_some_and(|rate| rate > 0.0),
+        "{raw:#?}"
+    );
+}

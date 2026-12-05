@@ -54,7 +54,7 @@ use parquet::data_type::ByteArray;
 use crate::footer::Error as ParquetError;
 use crate::v1;
 
-use self::control::{Choice, Measurement};
+use self::control::{Choice, CodecTiming, Measurement};
 use self::decode::{ChunkFacts, ChunkPage, Coverage, DecodedCells, ParquetSample};
 use self::price::{Settings, Values};
 
@@ -816,6 +816,7 @@ pub(crate) struct Verified<'a> {
     pub(crate) saving: u64,
     pub(crate) detail: Detail,
     pub(crate) choice: Choice,
+    pub(crate) timing: CodecTiming,
 }
 
 /// The rules, in priority order. The first that detects a column and verifies
@@ -985,6 +986,7 @@ fn lint_columns<'a>(
                 saving: outcome.saving,
                 detail: outcome.detail,
                 choice: outcome.choice,
+                timing: outcome.timing,
             });
         }
     }
@@ -1073,6 +1075,7 @@ fn measure_rule(
         saving,
         detail: finding.detail,
         choice: measurement.choice,
+        timing: measurement.timing,
     }))
 }
 
@@ -1083,6 +1086,7 @@ struct Outcome {
     saving: u64,
     detail: Detail,
     choice: Choice,
+    timing: CodecTiming,
 }
 
 /// The candidate's conservative saving, when the control proves one.
@@ -1179,6 +1183,10 @@ fn column_suggestion(entry: &Verified<'_>, remedy: String) -> v1::Suggestion {
         savings_bytes: Some(entry.saving),
         sample_row_count: Some(entry.coverage.row_count),
         sample_row_group_count: Some(entry.coverage.row_group_count),
+        source_compress_megabytes_per_second: entry.timing.source_compress_megabytes_per_second,
+        source_decompress_megabytes_per_second: entry.timing.source_decompress_megabytes_per_second,
+        target_compress_megabytes_per_second: entry.timing.target_compress_megabytes_per_second,
+        target_decompress_megabytes_per_second: entry.timing.target_decompress_megabytes_per_second,
     }
 }
 
@@ -1190,6 +1198,7 @@ fn file_suggestion(
 ) -> v1::Suggestion {
     let first = entries[0];
     let saving: u64 = entries.iter().map(|entry| entry.saving).sum();
+    let timing = combined_timing(entries);
     let message = match entries.len() {
         1 => format!("{}: {}", first.leaf, first.message),
         count => format!(
@@ -1210,7 +1219,47 @@ fn file_suggestion(
         savings_bytes: Some(saving),
         sample_row_count: Some(first.coverage.row_count),
         sample_row_group_count: Some(first.coverage.row_group_count),
+        source_compress_megabytes_per_second: timing.source_compress_megabytes_per_second,
+        source_decompress_megabytes_per_second: timing.source_decompress_megabytes_per_second,
+        target_compress_megabytes_per_second: timing.target_compress_megabytes_per_second,
+        target_decompress_megabytes_per_second: timing.target_decompress_megabytes_per_second,
     }
+}
+
+/// Combine per-column codec throughputs into a file-wide byte-weighted harmonic
+/// mean (total bytes divided by total time).
+fn combined_timing(entries: &[&Verified<'_>]) -> CodecTiming {
+    CodecTiming {
+        source_compress_megabytes_per_second: weighted_rate(entries, |t| {
+            t.source_compress_megabytes_per_second
+        }),
+        source_decompress_megabytes_per_second: weighted_rate(entries, |t| {
+            t.source_decompress_megabytes_per_second
+        }),
+        target_compress_megabytes_per_second: weighted_rate(entries, |t| {
+            t.target_compress_megabytes_per_second
+        }),
+        target_decompress_megabytes_per_second: weighted_rate(entries, |t| {
+            t.target_decompress_megabytes_per_second
+        }),
+    }
+}
+
+fn weighted_rate(
+    entries: &[&Verified<'_>],
+    pick: impl Fn(&CodecTiming) -> Option<f64>,
+) -> Option<f64> {
+    let mut total_bytes = 0.0;
+    let mut total_seconds = 0.0;
+    for entry in entries {
+        let Some(rate) = pick(&entry.timing).filter(|rate| *rate > 0.0) else {
+            continue;
+        };
+        let bytes = uncompressed_bytes(entry.column).max(1) as f64;
+        total_bytes += bytes;
+        total_seconds += bytes / rate;
+    }
+    (total_seconds > 0.0).then(|| ((total_bytes / total_seconds) * 10.0).round() / 10.0)
 }
 
 /// Up to three column names, then `...` when more columns share the setting.
@@ -1254,6 +1303,15 @@ fn compressed_bytes(column: &v1::Column) -> u64 {
         .mass
         .as_ref()
         .and_then(|mass| mass.compressed_bytes)
+        .unwrap_or(0)
+}
+
+/// The column's uncompressed bytes, as its footer mass records them.
+fn uncompressed_bytes(column: &v1::Column) -> u64 {
+    column
+        .mass
+        .as_ref()
+        .and_then(|mass| mass.uncompressed_bytes)
         .unwrap_or(0)
 }
 

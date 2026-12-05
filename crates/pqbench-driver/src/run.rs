@@ -153,22 +153,29 @@ fn process(
     parallel: usize,
 ) -> Vec<String> {
     let workers = parallel.max(1);
+    let cores = crate::process::physical_cores();
+    let mut free_cores: VecDeque<Option<usize>> = (0..workers)
+        .map(|slot| (!cores.is_empty()).then(|| cores[slot % cores.len()]))
+        .collect();
     let mut pending: VecDeque<Job> = jobs.into();
-    let mut active: Vec<(Job, Spawned)> = Vec::new();
+    let mut active: Vec<(Job, Spawned, Option<usize>)> = Vec::new();
     let mut failures = Vec::new();
     loop {
         while active.len() < workers {
             let Some(job) = pending.pop_front() else {
                 break;
             };
+            let core = free_cores.pop_front().flatten();
             match runner.spawn(
                 process_script,
                 &job.arguments(),
                 &job.environment(environment),
                 &job.stderr,
+                core,
             ) {
-                Ok(spawned) => active.push((job, spawned)),
+                Ok(spawned) => active.push((job, spawned, core)),
                 Err(error) => {
+                    free_cores.push_back(core);
                     store::remove_stages(&job.directory);
                     failures.push(preserve(store, &job, &error));
                 }
@@ -189,10 +196,11 @@ fn process(
                 Ok(Some(outcome)) => outcome,
                 Err(error) => Err(error),
             };
-            let (job, spawned) = active.swap_remove(index);
+            let (job, spawned, core) = active.swap_remove(index);
             // Dropping the handle kills the script's process group, so a stray
             // background command cannot outlive the step.
             drop(spawned);
+            free_cores.push_back(core);
             store::remove_stages(&job.directory);
             if let Err(error) = outcome {
                 failures.push(preserve(store, &job, &error));

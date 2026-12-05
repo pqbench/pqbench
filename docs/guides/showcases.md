@@ -50,24 +50,20 @@ $ pqb table-file crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet | p
 
 ## Which codec
 
-The sample is stored **uncompressed**, so the codec is the first lever. Sweep
-the codecs over the file's encoded pages:
+The sample is stored **uncompressed**, so the codec is the first lever. `lint`
+prices candidate codecs against the sample's pages and measures their
+compress/decompress throughput:
 
 ```console run
-$ pqb compression crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet --samples 1 --warmup-iterations 0 | pqb fmt
-codec   level  compress MB/s  decompress MB/s  ratio
-------  -----  -------------  ---------------  -----
-zstd        1           ±458            ±1722   0.56
-gzip        1            ±68             ±270   0.58
-lz4         1           ±897            ±8476   0.81
-snappy      1           ±912            ±2101   0.81
+$ pqb lint crates/pqbench-cli/tests/fixtures/small_reddit_none.parquet | pqb fmt
+COLUMN            RULE     SAVINGS  REMEDY                                                                               MESSAGE
+----------------  -----  ---------  -----------------------------------------------------------------------------------  ------------------------------------------------------------------
+text              codec  431.7 KiB  compression={'text': 'zstd'}, compression_level={'text': 3}                          uncompressed at 247.86 B/value; 59%-65% smaller at zstd levels 1-3
+url_encoded       codec  295.9 KiB  compression={'url_encoded': 'zstd'}, compression_level={'url_encoded': 3}            uncompressed at 302.37 B/value; 33% smaller at zstd levels 1-3
+username_encoded  codec  169.5 KiB  compression={'username_encoded': 'zstd'}, compression_level={'username_encoded': 3}  uncompressed at 148.73 B/value; 39% smaller at zstd levels 1-3
 ```
 
-Speeds vary run to run; the ratios do not. zstd takes the file to 0.56 of its
-bytes (44% smaller); snappy and lz4 reach only 0.81 (19% smaller) but compress
-about twice as fast. gzip buys nothing over zstd and writes several times
-slower. Unless write or decode speed is the binding constraint, zstd is the
-answer here.
+Unless write or decode speed is the binding constraint, zstd is the answer here.
 
 ## Files from the wild
 

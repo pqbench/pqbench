@@ -65,7 +65,7 @@ pub(crate) struct RunArgs {
     /// the host has little network: copy no file; bytemass reads each sample file's footer in place, and there is no lint
     #[arg(long)]
     pub low_network: bool,
-    /// how many partitions to process at once (default: one per CPU)
+    /// how many partitions to process at once (default: one per physical CPU core)
     #[arg(long, value_name = "N")]
     pub jobs: Option<usize>,
 }
@@ -74,7 +74,14 @@ impl RunArgs {
     /// The most scripts run at once.
     pub(crate) fn jobs(&self) -> usize {
         self.jobs
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
+            .unwrap_or_else(|| {
+                let physical = process::physical_cores().len();
+                if physical > 0 {
+                    physical
+                } else {
+                    std::thread::available_parallelism().map_or(1, usize::from)
+                }
+            })
             .max(1)
     }
 }

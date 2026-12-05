@@ -3,7 +3,6 @@
 use clap::Args;
 use pqbench::v1;
 
-use crate::filter::drive;
 use crate::CliError;
 
 /// Arguments for `table-file`.
@@ -16,7 +15,8 @@ pub(crate) struct TableFileArgs {
 
 /// Emit one table-file record per path, under the `local` catalog.
 pub(crate) fn run(args: &TableFileArgs) -> Result<(), CliError> {
-    drive(args.paths.iter().map(|path| Ok(table_file(path))))
+    let _ = crate::emit::write_all(args.paths.iter().map(|path| table_file(path)))?;
+    Ok(())
 }
 
 /// The table-file a path names: its file id, and its blob.

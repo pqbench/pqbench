@@ -45,8 +45,6 @@ Some commands emit a document that is not a resource: it has no addressable
 
 | Document | Produced by | Shape |
 | --- | --- | --- |
-| `ReportRow` | [`lz`](cli.md#pqbench-lz), [`compression`](cli.md#pqbench-compression) | `name`, `codec`, `level`, `compress_estimate`, `decompress_estimate`, `compressed_bytes`, `uncompressed_bytes`, `ratio` |
-| `ColumnRow` | [`compression --per-column`](cli.md#pqbench-compression) | `ReportRow` fields plus `column` |
 | `Skill` | [`skill`](skill.md) (no arguments) | `kind: "pqbench.skill"`, `version`, `name`, `description`, `documents` |
 
 `Skill` is the one document that keeps an explicit `kind` and `version`: it is

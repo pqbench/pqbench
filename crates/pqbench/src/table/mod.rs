@@ -16,9 +16,6 @@
 pub mod get;
 pub mod list;
 
-mod selection;
-pub use selection::FileSelection;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -139,8 +136,6 @@ pub(crate) type SnapshotStream<'a> = BoxStream<'a, Result<SnapshotFile, Error>>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct TableInfo {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_selection: Option<FileSelection>,
     /// Detected table format.
     pub format: v1::TableFormat,
     /// Table root as given (path or URI).
@@ -182,7 +177,6 @@ impl TableInfo {
         files: Vec<v1::TableFile>,
     ) -> Self {
         Self {
-            file_selection: None,
             format,
             uri: uri.into(),
             name: String::new(),

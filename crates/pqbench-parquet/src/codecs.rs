@@ -1,14 +1,14 @@
-//! Codec wiring + lzbench-style single-buffer benchmark core.
+//! Codec wiring + per-thread CPU timing core.
 //!
 //! The [`Codec`] enum is the closed Parquet codec set; its inherent `compress`
 //! and `decompress` call the codec crate directly (buffer in, buffer out).
-//! [`bench_pages`] is the lzbench core loop: verify each round-trip, then time
-//! the passes.
+//! [`measure_throughput`] verifies a round-trip and times compress/decompress
+//! passes with `CLOCK_THREAD_CPUTIME_ID` on Unix.
 
 use std::fmt;
 use std::hint::black_box;
 use std::io::{Read, Write};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Serialize;
 
@@ -303,95 +303,166 @@ pub fn decompress_frame(codec: Codec, src: &[u8]) -> Result<Vec<u8>, Error> {
     }
 }
 
-/// Raw per-pass timings for one codec×level over a set of page buffers. The
-/// measurement core: it only records times and sizes — warmup and mode are
-/// upstream (analytics) decisions.
-pub struct PageSamples {
-    /// Compressed size per page, in page order (exact, from the verify pass).
-    pub page_compressed_sizes: Vec<usize>,
-    /// One timed full-set compress pass per element, in order.
-    pub compress_durations: Vec<Duration>,
-    /// One timed full-set decompress pass per element, in order.
-    pub decompress_durations: Vec<Duration>,
-    /// Per page: one timed compress pass per element, in pass order.
-    pub page_compress_durations: Vec<Vec<Duration>>,
-    /// Per page: one timed decompress pass per element, in pass order.
-    pub page_decompress_durations: Vec<Vec<Duration>>,
+/// Target minimum CPU time per timed pass so tiny pages do not sit at clock /
+/// syscall resolution limits.
+const MIN_PASS_CPU: Duration = Duration::from_millis(1);
+
+/// Upper bound on repetitions per timed pass.
+const MAX_PASS_REPS: u32 = 64;
+
+/// Measured compression and decompression throughput in megabytes per second
+/// (`10^6` bytes/s).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CodecThroughput {
+    pub compress_megabytes_per_second: f64,
+    pub decompress_megabytes_per_second: f64,
 }
 
-/// Raw per-pass timings over a single buffer.
-pub struct BufferSamples {
-    pub compressed_bytes: usize,
-    pub uncompressed_bytes: usize,
-    pub compress_durations: Vec<Duration>,
-    pub decompress_durations: Vec<Duration>,
-}
-
-/// Benchmark a set of page buffers: verify each round-trip once (untimed),
-/// then record `passes` timed full-set compress and decompress passes.
-pub fn bench_pages(
+/// Measure compress and decompress throughput for `codec` at `level` on
+/// `payload`.
+///
+/// # Errors
+/// Returns [`Error::Level`], [`Error::Codec`], or [`Error::RoundTrip`].
+pub fn measure_throughput(
     codec: Codec,
     level: u8,
-    pages: &[&[u8]],
+    payload: &[u8],
     passes: u32,
-) -> Result<PageSamples, Error> {
-    let mut compressed: Vec<Vec<u8>> = Vec::with_capacity(pages.len());
-    let mut page_compressed_sizes = Vec::with_capacity(pages.len());
-    for p in pages {
-        let c = codec.compress(level, p)?;
-        let back = codec.decompress(level, &c, p.len())?;
-        if back != *p {
+) -> Result<CodecThroughput, Error> {
+    measure_pages_throughput(codec, level, &[(payload, 1)], passes)
+}
+
+/// Measure compress and decompress throughput for `codec` at `level` across one
+/// or more weighted page buffers `(payload, page_count)` (e.g. a dictionary
+/// page with count `1` and a representative data page with count `data_pages`).
+///
+/// Each page runs one verify/warmup pass, then `passes` (at least 1) timed
+/// passes using per-thread CPU time (`CLOCK_THREAD_CPUTIME_ID` on Unix),
+/// batching small buffers up to [`MAX_PASS_REPS`] so each pass runs at least
+/// [`MIN_PASS_CPU`]. Total throughput is `total_uncompressed_bytes / total_time`.
+///
+/// # Errors
+/// Returns [`Error::Level`], [`Error::Codec`], or [`Error::RoundTrip`].
+pub fn measure_pages_throughput(
+    codec: Codec,
+    level: u8,
+    pages: &[(&[u8], u64)],
+    passes: u32,
+) -> Result<CodecThroughput, Error> {
+    let passes = passes.max(1);
+    let mut total_bytes = 0.0_f64;
+    let mut total_compress_seconds = 0.0_f64;
+    let mut total_decompress_seconds = 0.0_f64;
+
+    for &(payload, count) in pages {
+        if payload.is_empty() || count == 0 {
+            continue;
+        }
+        let warmup_start = cpu_now();
+        let compressed = codec.compress(level, payload)?;
+        let compress_warmup = cpu_elapsed(warmup_start);
+
+        let warmup_start = cpu_now();
+        let restored = codec.decompress(level, &compressed, payload.len())?;
+        let decompress_warmup = cpu_elapsed(warmup_start);
+        if restored != payload {
             return Err(Error::RoundTrip);
         }
-        page_compressed_sizes.push(c.len());
-        compressed.push(c);
+
+        let compress_reps = pass_repetitions(compress_warmup);
+        let decompress_reps = pass_repetitions(decompress_warmup);
+
+        let mut best_compress = Duration::MAX;
+        let mut best_decompress = Duration::MAX;
+        for _ in 0..passes {
+            let start = cpu_now();
+            for _ in 0..compress_reps {
+                black_box(codec.compress(level, payload)?);
+            }
+            best_compress = best_compress.min(cpu_elapsed(start));
+
+            let start = cpu_now();
+            for _ in 0..decompress_reps {
+                black_box(codec.decompress(level, &compressed, payload.len())?);
+            }
+            best_decompress = best_decompress.min(cpu_elapsed(start));
+        }
+
+        let weight = count as f64;
+        total_bytes += payload.len() as f64 * weight;
+        total_compress_seconds += (best_compress.as_secs_f64() / compress_reps as f64) * weight;
+        total_decompress_seconds +=
+            (best_decompress.as_secs_f64() / decompress_reps as f64) * weight;
     }
 
-    let mut compress_durations = Vec::with_capacity(passes as usize);
-    let mut decompress_durations = Vec::with_capacity(passes as usize);
-    let mut page_compress_durations = vec![Vec::with_capacity(passes as usize); pages.len()];
-    let mut page_decompress_durations = vec![Vec::with_capacity(passes as usize); pages.len()];
-    for _ in 0..passes {
-        let pass = Instant::now();
-        for (i, p) in pages.iter().enumerate() {
-            let t = Instant::now();
-            black_box(codec.compress(level, p)?);
-            page_compress_durations[i].push(t.elapsed());
-        }
-        compress_durations.push(pass.elapsed());
-
-        let pass = Instant::now();
-        for (i, (p, c)) in pages.iter().zip(&compressed).enumerate() {
-            let t = Instant::now();
-            black_box(codec.decompress(level, c, p.len())?);
-            page_decompress_durations[i].push(t.elapsed());
-        }
-        decompress_durations.push(pass.elapsed());
-    }
-
-    Ok(PageSamples {
-        page_compressed_sizes,
-        compress_durations,
-        decompress_durations,
-        page_compress_durations,
-        page_decompress_durations,
+    Ok(CodecThroughput {
+        compress_megabytes_per_second: megabytes_per_second(total_bytes, total_compress_seconds),
+        decompress_megabytes_per_second: megabytes_per_second(
+            total_bytes,
+            total_decompress_seconds,
+        ),
     })
 }
 
-/// Benchmark a single byte buffer: a one-page wrapper over [`bench_pages`].
-pub fn bench_buffer(
-    codec: Codec,
-    level: u8,
-    src: &[u8],
-    passes: u32,
-) -> Result<BufferSamples, Error> {
-    let r = bench_pages(codec, level, std::slice::from_ref(&src), passes)?;
-    Ok(BufferSamples {
-        compressed_bytes: r.page_compressed_sizes[0],
-        uncompressed_bytes: src.len(),
-        compress_durations: r.compress_durations,
-        decompress_durations: r.decompress_durations,
-    })
+fn pass_repetitions(warmup: Duration) -> u32 {
+    let nanos = warmup.as_nanos();
+    let target = MIN_PASS_CPU.as_nanos();
+    if nanos == 0 {
+        return MAX_PASS_REPS;
+    }
+    if nanos >= target {
+        return 1;
+    }
+    let reps = target.div_ceil(nanos);
+    u32::try_from(reps)
+        .unwrap_or(MAX_PASS_REPS)
+        .min(MAX_PASS_REPS)
+}
+
+fn megabytes_per_second(bytes: f64, seconds: f64) -> f64 {
+    if bytes <= 0.0 || seconds <= 0.0 {
+        return 0.0;
+    }
+    let rate = (bytes / 1_000_000.0) / seconds;
+    (rate * 10.0).round() / 10.0
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct CpuMark(Duration);
+
+#[cfg(unix)]
+fn cpu_now() -> CpuMark {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid writable `timespec`.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+        CpuMark(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
+    } else {
+        CpuMark(Duration::ZERO)
+    }
+}
+
+#[cfg(unix)]
+fn cpu_elapsed(start: CpuMark) -> Duration {
+    cpu_now().0.saturating_sub(start.0)
+}
+
+#[cfg(not(unix))]
+#[derive(Clone, Copy)]
+struct CpuMark(std::time::Instant);
+
+#[cfg(not(unix))]
+fn cpu_now() -> CpuMark {
+    CpuMark(std::time::Instant::now())
+}
+
+#[cfg(not(unix))]
+fn cpu_elapsed(start: CpuMark) -> Duration {
+    start.0.elapsed()
 }
 
 /// A deterministic 1 MB compressible sample used by the codec tests. Generated
@@ -463,14 +534,11 @@ mod tests {
     }
 
     #[test]
-    fn bench_buffer_records_raw_samples() {
+    fn measure_throughput_reports_positive_rates() {
         let src = one_mb_sample();
-        let r = bench_buffer(Codec::Snappy, 1, &src, 3).unwrap();
-        assert_eq!(r.uncompressed_bytes, src.len());
-        assert!(r.compressed_bytes < r.uncompressed_bytes);
-        assert_eq!(r.compress_durations.len(), 3);
-        assert_eq!(r.decompress_durations.len(), 3);
-        assert!(r.compress_durations.iter().all(|t| *t > Duration::ZERO));
+        let throughput = measure_throughput(Codec::Snappy, 1, &src, 3).unwrap();
+        assert!(throughput.compress_megabytes_per_second > 0.0);
+        assert!(throughput.decompress_megabytes_per_second > 0.0);
     }
 
     #[test]

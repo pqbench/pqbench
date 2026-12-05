@@ -13,16 +13,6 @@ fn parquet_fixture() -> &'static str {
     )
 }
 
-fn table(args: &[&str]) -> String {
-    let output = pqbench().args(args).output().unwrap();
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    format_stream(&output.stdout)
-}
-
 /// `pqbench format` over a record stream.
 fn format_stream(records: &[u8]) -> String {
     use std::io::Write as _;
@@ -46,40 +36,9 @@ fn format_stream(records: &[u8]) -> String {
 }
 
 #[test]
-fn lz_table_format_aligns_columns() {
-    let stdout = table(&[
-        "lz",
-        parquet_fixture(),
-        "-c",
-        "zstd@3",
-        "--samples",
-        "1",
-        "--warmup-iterations",
-        "0",
-    ]);
-    assert!(stdout.contains("codec"), "{stdout}");
-    assert!(stdout.contains("compress MB/s"), "{stdout}");
-    assert!(stdout.contains("ratio"), "{stdout}");
-    assert!(stdout.contains("zstd"), "{stdout}");
-    assert!(
-        !stdout.contains("{\"kind\""),
-        "table must not carry NDJSON: {stdout}"
-    );
-}
-
-#[test]
-fn format_json_forces_ndjson() {
+fn lint_output_is_ndjson() {
     let output = pqbench()
-        .args([
-            "lz",
-            parquet_fixture(),
-            "-c",
-            "zstd@3",
-            "--samples",
-            "1",
-            "--warmup-iterations",
-            "0",
-        ])
+        .args(["lint", parquet_fixture()])
         .output()
         .unwrap();
     assert!(
@@ -90,7 +49,7 @@ fn format_json_forces_ndjson() {
     let first = output.stdout.split(|byte| *byte == b'\n').next().unwrap();
     let record: serde_json::Value = serde_json::from_slice(first).expect("ndjson line");
     assert!(
-        record["name"].as_str().unwrap().contains("/codecs/"),
+        record["name"].as_str().unwrap().contains("/suggestions/"),
         "{record}"
     );
 }

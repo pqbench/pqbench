@@ -15,17 +15,10 @@
 //! alias of the same crate `pqbench` re-exports, never a second copy: a
 //! `v1::Blob` from one is a `v1::Blob` for the other.
 
-pub mod bench;
 pub mod bytemass;
 pub mod codecs;
-pub mod compression;
 pub mod footer;
 pub mod lint;
-pub mod lz;
-pub mod pages;
 pub mod price;
-pub mod report;
-pub mod stats;
-pub mod text;
 
 pub use pqbench_model_v1 as v1;

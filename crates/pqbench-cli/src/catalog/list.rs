@@ -1,10 +1,10 @@
 //! `list catalogs`: the catalogs at the endpoint, one `Catalog` line each.
 
 use clap::Args;
-use futures_util::{StreamExt, TryStreamExt};
+use futures_util::TryStreamExt;
+use pqbench::stream::ParStreamExt;
 
 use crate::config::ProfileSettings;
-use crate::source::drive;
 use crate::CliError;
 
 /// Arguments for `list catalogs`.
@@ -22,12 +22,12 @@ pub(crate) async fn run(
     settings: &ProfileSettings,
 ) -> Result<(), CliError> {
     let settings = settings.clone();
-    let catalogs = pqbench::catalog::list::list(workspace)
+    pqbench::catalog::list::list(workspace)
         .err_into::<CliError>()
         .try_filter(move |catalog| {
             let keep = settings.matches_catalog(&catalog.name);
             std::future::ready(keep)
         })
-        .boxed_local();
-    drive(catalogs).await
+        .pipe(crate::emit::ndjson)
+        .await
 }

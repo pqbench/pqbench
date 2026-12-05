@@ -4,7 +4,6 @@
 use pqbench::partition::stats::Summary;
 use pqbench::v1;
 
-use crate::emit::Emitter;
 use crate::CliError;
 
 const COMMAND: &str = "summarize partitions";
@@ -17,11 +16,6 @@ pub(crate) fn run() -> Result<(), CliError> {
     for partition in crate::filter::parents::<v1::Partition>(COMMAND)? {
         summary.add(&partition?)?;
     }
-    let mut out = Emitter::open();
-    for stats in summary.into_stats() {
-        if out.write(&stats)?.is_break() {
-            break;
-        }
-    }
-    out.finish()
+    let _ = crate::emit::write_all(summary.into_stats())?;
+    Ok(())
 }

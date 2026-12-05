@@ -7,15 +7,14 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
+use delta_kernel::arrow::array::{Array, AsArray, Int64Array, MapArray, RecordBatch, StringArray};
 use delta_kernel::commit_range::{CommitOrdering, CommitRange, DeltaAction};
-use delta_kernel::engine_data::{GetData, RowVisitor};
-use delta_kernel::expressions::ColumnName;
+use delta_kernel::engine::arrow_data::EngineDataArrowExt;
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::object_store::DynObjectStore;
-use delta_kernel::scan::state::ScanFile;
-use delta_kernel::schema::{DataType, MapType};
+use delta_kernel::scan::state::Stats;
 use delta_kernel::{Engine, KernelError, KernelResult, Snapshot, SnapshotRef};
 use delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
 use futures_util::stream::{self, Stream};
@@ -191,12 +190,13 @@ fn read_snapshot(
         files: Vec::new(),
     };
     if collect_files {
-        snapshot_files(engine, &snapshot, root, false, |item| {
-            if let SnapshotFile::Active(file) = item {
-                read.files.push(file);
+        for batch in active_batches(engine, &snapshot, root)? {
+            for item in batch? {
+                if let SnapshotFile::Active(file) = item {
+                    read.files.push(file);
+                }
             }
-            Ok(true)
-        })?;
+        }
     }
     Ok(read)
 }
@@ -214,209 +214,327 @@ fn build_snapshot(
     builder.build(engine).map_err(kernel_error)
 }
 
-/// Stream the snapshot's removed, active, and delete files, without collecting
-/// them.
+/// Bridge a synchronous blocking producer into a bounded async [`Stream`].
 ///
-/// The stream owns the snapshot and the store it reads from, so one blocking
-/// task reads the log and hands bounded batches over the channel instead of
-/// waking the receiver once per file.
+/// This is the only boundary between `delta_kernel`'s blocking iterators and
+/// the async stream pipeline; dropping the stream stops the producer at its
+/// next send.
+fn blocking_source<T: Send + 'static>(
+    produce: impl FnOnce(&tokio::sync::mpsc::Sender<Result<T, Error>>) -> Result<(), Error>
+        + Send
+        + 'static,
+) -> impl Stream<Item = Result<T, Error>> + Send + 'static {
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
+    tokio::task::spawn_blocking(move || {
+        if let Err(error) = produce(&sender) {
+            let _ = sender.blocking_send(Err(error));
+        }
+    });
+    stream::poll_fn(move |context| receiver.poll_recv(context))
+}
+
+/// Stream raw scan-metadata Arrow [`RecordBatch`]es and their selection vectors
+/// from `delta_kernel`.
+fn active_scan_source(
+    engine: Arc<dyn Engine>,
+    snapshot: SnapshotRef,
+) -> impl Stream<Item = Result<(RecordBatch, Vec<bool>), Error>> + Send + 'static {
+    blocking_source(move |sender| {
+        let scan = snapshot
+            .scan_builder()
+            .without_row_transforms()
+            .build()
+            .map_err(kernel_error)?;
+        for entry in scan.scan_metadata(engine.as_ref()).map_err(kernel_error)? {
+            let (data, selection) = entry.map_err(kernel_error)?.scan_files.into_parts();
+            let batch = data.try_into_record_batch().map_err(kernel_error)?;
+            if sender.blocking_send(Ok((batch, selection))).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Stream raw `remove` action Arrow [`RecordBatch`]es from retained commits,
+/// newest first.
+fn removed_commit_source(
+    engine: Arc<dyn Engine>,
+    snapshot: SnapshotRef,
+) -> impl Stream<Item = Result<RecordBatch, Error>> + Send + 'static {
+    blocking_source(move |sender| {
+        let Some(range) = tombstone_range(&engine, &snapshot)? else {
+            return Ok(());
+        };
+        for commit in range
+            .commits(Arc::clone(&engine), None, &[DeltaAction::Remove])
+            .map_err(kernel_error)?
+        {
+            let commit = commit.map_err(kernel_error)?;
+            for actions in commit.get_actions(engine.as_ref()).map_err(kernel_error)? {
+                let batch = actions.try_into_record_batch().map_err(kernel_error)?;
+                if sender.blocking_send(Ok(batch)).is_err() {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Stream the snapshot's removed and active files, without collecting them.
 pub(super) async fn stream_snapshot_files(
     lake: &Lake,
     request: &LoadRequest,
     include_removed: bool,
 ) -> Result<SnapshotStream<'static>, Error> {
-    const BATCH_SIZE: usize = 1024;
     let log = Log::open(lake, request)?;
     let version = request.snapshot_version;
     let engine: Arc<dyn Engine> = Arc::new(log.engine());
     let root = log.root;
-    let (sender, receiver) = tokio::sync::mpsc::channel(4);
-    tokio::task::spawn_blocking(move || {
-        let mut batch = Vec::with_capacity(BATCH_SIZE);
-        let read = || -> Result<(), Error> {
-            let snapshot = build_snapshot(engine.as_ref(), &root, version)?;
-            snapshot_files(&engine, &snapshot, &root, include_removed, |file| {
-                batch.push(Ok(file));
-                if batch.len() < BATCH_SIZE {
-                    return Ok(true);
-                }
-                let full = std::mem::replace(&mut batch, Vec::with_capacity(BATCH_SIZE));
-                Ok(sender.blocking_send(Ok(full)).is_ok())
-            })?;
-            if !batch.is_empty() {
-                let _ = sender.blocking_send(Ok(batch));
-            }
-            Ok(())
-        };
-        if let Err(error) = read() {
-            let _ = sender.blocking_send(Err(error));
-        }
-    });
-    Ok(channel_stream(receiver).boxed())
+    let local = local_table_root(&root)?;
+    let snapshot = {
+        let engine = Arc::clone(&engine);
+        let root = root.clone();
+        tokio::task::spawn_blocking(move || build_snapshot(engine.as_ref(), &root, version))
+            .await
+            .map_err(join_error)??
+    };
+    let partition_columns: Arc<[String]> = snapshot
+        .table_configuration()
+        .metadata()
+        .partition_columns()
+        .to_vec()
+        .into();
+
+    let active_cols = Arc::clone(&partition_columns);
+    let active = active_scan_source(Arc::clone(&engine), Arc::clone(&snapshot))
+        .and_then(move |(batch, selection)| {
+            std::future::ready(read_active_batch(
+                &batch,
+                &selection,
+                &local,
+                &root,
+                &active_cols,
+            ))
+        })
+        .map_ok(|files| stream::iter(files.into_iter().map(Ok)))
+        .try_flatten();
+
+    if !include_removed {
+        return Ok(active.boxed());
+    }
+
+    let removed = removed_commit_source(engine, snapshot)
+        .map_ok(move |batch| {
+            let files = read_removed_batch(&batch, &partition_columns);
+            stream::iter(files.into_iter().map(Ok))
+        })
+        .try_flatten();
+
+    Ok(removed.chain(active).boxed())
 }
 
-/// Fold a snapshot's files into `visit` until it asks to stop: the tombstones
-/// the retained commits still hold (only when `include_removed` asks), then the
-/// files the kernel's replay leaves active.
-fn snapshot_files(
-    engine: &Arc<dyn Engine>,
-    snapshot: &SnapshotRef,
-    root: &Url,
-    include_removed: bool,
-    mut visit: impl FnMut(SnapshotFile) -> Result<bool, Error>,
-) -> Result<(), Error> {
-    if include_removed && !removed_files(engine, snapshot, &mut visit)? {
-        return Ok(());
-    }
+/// Pull reconciled active files batch-by-batch directly from the kernel's Arrow
+/// [`RecordBatch`]es for eager [`load`].
+fn active_batches<'a>(
+    engine: &'a Arc<dyn Engine>,
+    snapshot: &'a SnapshotRef,
+    root: &'a Url,
+) -> Result<impl Iterator<Item = Result<Vec<SnapshotFile>, Error>> + 'a, Error> {
     let local = local_table_root(root)?;
     let partition_columns = snapshot
         .table_configuration()
         .metadata()
         .partition_columns()
         .to_vec();
-    let mut sink = ActiveSink {
-        visit: &mut visit,
-        local: &local,
-        table_url: root,
-        partition_columns: &partition_columns,
-        stopped: false,
-        error: None,
-    };
     let scan = Arc::clone(snapshot)
         .scan_builder()
         .without_row_transforms()
         .build()
         .map_err(kernel_error)?;
-    for metadata in scan.scan_metadata(engine.as_ref()).map_err(kernel_error)? {
-        let metadata = metadata.map_err(kernel_error)?;
-        sink = metadata
-            .visit_scan_files(sink, visit_active_file)
-            .map_err(kernel_error)?;
-        if sink.stopped {
-            break;
-        }
-    }
-    match sink.error {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    let metadata = scan.scan_metadata(engine.as_ref()).map_err(kernel_error)?;
+    Ok(metadata.map(move |entry| {
+        let (data, selection) = entry.map_err(kernel_error)?.scan_files.into_parts();
+        let batch = data.try_into_record_batch().map_err(kernel_error)?;
+        read_active_batch(&batch, &selection, &local, root, &partition_columns)
+    }))
 }
 
-/// The items a task sends over `channel`, in order: `poll_fn` polls the
-/// receiver and `try_flatten` yields each sent batch's items, so the sender's
-/// drop ends the stream and a sent error is one `Err` item.
-fn channel_stream<T, I>(
-    mut receiver: tokio::sync::mpsc::Receiver<Result<I, Error>>,
-) -> impl Stream<Item = Result<T, Error>> + Send + 'static
-where
-    I: IntoIterator<Item = Result<T, Error>> + Send + 'static,
-    I::IntoIter: Send,
-    T: Send + 'static,
-{
-    stream::poll_fn(move |context| receiver.poll_recv(context))
-        .map_ok(stream::iter)
-        .try_flatten()
-}
-
-/// The context a scan callback hands each active file to.
-struct ActiveSink<'a> {
-    visit: &'a mut dyn FnMut(SnapshotFile) -> Result<bool, Error>,
-    local: &'a Option<PathBuf>,
-    table_url: &'a Url,
-    partition_columns: &'a [String],
-    stopped: bool,
-    error: Option<Error>,
-}
-
-/// [`ScanMetadata::visit_scan_files`]'s callback: one reconciled active file.
-fn visit_active_file(sink: &mut ActiveSink<'_>, scan_file: ScanFile) {
-    if sink.stopped {
-        return;
-    }
-    let result = active_file(
-        sink.local,
-        sink.table_url,
-        sink.partition_columns,
-        scan_file,
-    )
-    .and_then(|file| (sink.visit)(SnapshotFile::Active(file)));
-    match result {
-        Ok(true) => {}
-        Ok(false) => sink.stopped = true,
-        Err(error) => {
-            sink.stopped = true;
-            sink.error = Some(error);
-        }
-    }
-}
-
-/// One active scan file as a [`v1::TableFile`].
-fn active_file(
+/// Extract active files from one scan-metadata Arrow [`RecordBatch`].
+fn read_active_batch(
+    batch: &RecordBatch,
+    selection: &[bool],
     local: &Option<PathBuf>,
     table_url: &Url,
     partition_columns: &[String],
-    scan_file: ScanFile,
-) -> Result<v1::TableFile, Error> {
-    let path = decode_relative_path(&scan_file.path);
-    let size = u64::try_from(scan_file.size)
-        .map_err(|_| Error::Invalid(format!("invalid file size in log: {path}")))?;
-    let uri = match local {
-        Some(root) => local_uri(root, &path)?,
-        None => object_uri(table_url, &path)?,
-    };
-    // `delta_kernel` drops a partition value that is SQL `NULL`; the table's
-    // partition columns name it back, so an absent value stays `None`.
-    let mut raw = scan_file.partition_values;
-    let partition_values = partition_columns
-        .iter()
-        .map(|column| (column.clone(), raw.remove(column)))
-        .collect();
-    let stats = scan_file.stats.map(|stats| v1::FileStats {
-        record_count: stats.num_records,
-        bytes_per_row: bytes_per_row(size, stats.num_records),
-    });
-    Ok(v1::TableFile {
-        blob: Some(v1::name::blob_name(&uri)),
-        path,
-        size_bytes: Some(size),
-        modification_time: u64::try_from(scan_file.modification_time).ok(),
-        partition_values,
-        stats,
-        ..v1::TableFile::default()
-    })
+) -> Result<Vec<SnapshotFile>, Error> {
+    let paths = required_string_column(batch, "path")?;
+    let sizes = required_i64_column(batch, "size")?;
+    let mod_times = required_i64_column(batch, "modificationTime")?;
+    let stats_col = optional_string_column(batch, "stats");
+    let fcv = batch
+        .column_by_name("fileConstantValues")
+        .and_then(|col| col.as_struct_opt());
+    let partitions = fcv
+        .and_then(|col| col.column_by_name("partitionValues"))
+        .and_then(|col| col.as_map_opt());
+
+    let mut out = Vec::with_capacity(batch.num_rows());
+    for row in 0..batch.num_rows() {
+        if !selection.get(row).copied().unwrap_or(true) || paths.is_null(row) {
+            continue;
+        }
+        let path = decode_relative_path(paths.value(row));
+        if sizes.is_null(row) {
+            return Err(Error::Invalid(format!("missing file size in log: {path}")));
+        }
+        let size = u64::try_from(sizes.value(row))
+            .map_err(|_| Error::Invalid(format!("invalid file size in log: {path}")))?;
+        let uri = match local {
+            Some(root) => local_uri(root, &path)?,
+            None => object_uri(table_url, &path)?,
+        };
+        let modification_time = (!mod_times.is_null(row))
+            .then(|| u64::try_from(mod_times.value(row)).ok())
+            .flatten();
+        let stats = stats_col
+            .filter(|col| !col.is_null(row))
+            .and_then(|col| serde_json::from_str::<Stats>(col.value(row)).ok())
+            .map(|stats| v1::FileStats {
+                record_count: stats.num_records,
+                bytes_per_row: bytes_per_row(size, stats.num_records),
+            });
+        let partition_values = if partition_columns.is_empty() {
+            BTreeMap::new()
+        } else {
+            let map = partitions
+                .filter(|col| fcv.is_some_and(|parent| !parent.is_null(row)) && !col.is_null(row));
+            read_partition_map(map, row, partition_columns, true)
+        };
+        out.push(SnapshotFile::Active(v1::TableFile {
+            blob: Some(v1::name::blob_name(&uri)),
+            path,
+            size_bytes: Some(size),
+            modification_time,
+            partition_values,
+            stats,
+            ..v1::TableFile::default()
+        }));
+    }
+    Ok(out)
 }
 
-/// Every `remove` action the retained commits still hold, newest first.
-///
-/// The log's own range reader lists the commits and projects only their
-/// `remove` actions, so a tombstone past the table's deleted-file retention is
-/// not visible and nothing below the log's retained prefix is asked for. A log
-/// whose commits are all checkpointed away has no tombstone left to read.
-fn removed_files(
-    engine: &Arc<dyn Engine>,
-    snapshot: &SnapshotRef,
-    visit: &mut dyn FnMut(SnapshotFile) -> Result<bool, Error>,
-) -> Result<bool, Error> {
-    let range = match tombstone_range(engine, snapshot)? {
-        Some(range) => range,
-        None => return Ok(true),
+/// Extract `remove` tombstones from one commit action Arrow [`RecordBatch`].
+fn read_removed_batch(batch: &RecordBatch, partition_columns: &[String]) -> Vec<SnapshotFile> {
+    let Some(remove) = batch
+        .column_by_name("remove")
+        .and_then(|col| col.as_struct_opt())
+    else {
+        return Vec::new();
     };
-    let partition_columns = snapshot
-        .table_configuration()
-        .metadata()
-        .partition_columns()
-        .to_vec();
-    let mut visitor = RemovedVisitor {
-        partition_columns: &partition_columns,
-        visit,
-        stopped: false,
-        error: None,
+    let Some(paths) = remove
+        .column_by_name("path")
+        .and_then(|col| col.as_string_opt::<i32>())
+    else {
+        return Vec::new();
     };
-    visit_removes(engine, &range, &mut visitor)?;
-    match visitor.error {
-        Some(error) => Err(error),
-        None => Ok(!visitor.stopped),
+    let sizes = remove
+        .column_by_name("size")
+        .and_then(|col| col.as_primitive_opt::<delta_kernel::arrow::datatypes::Int64Type>());
+    let partitions = remove
+        .column_by_name("partitionValues")
+        .and_then(|col| col.as_map_opt());
+
+    let mut out = Vec::new();
+    for row in 0..batch.num_rows() {
+        if remove.is_null(row) || paths.is_null(row) {
+            continue;
+        }
+        let size_bytes = sizes
+            .filter(|col| !col.is_null(row))
+            .and_then(|col| u64::try_from(col.value(row)).ok());
+        let map = partitions.filter(|col| !col.is_null(row));
+        let partition_values = if partition_columns.is_empty() {
+            BTreeMap::new()
+        } else {
+            read_partition_map(map, row, partition_columns, false)
+        };
+        out.push(SnapshotFile::Removed(v1::TableFile {
+            path: decode_relative_path(paths.value(row)),
+            size_bytes,
+            partition_values,
+            ..v1::TableFile::default()
+        }));
     }
+    out
+}
+
+/// Read partition values directly from an Arrow [`MapArray`] entry at `row`.
+///
+/// When `fill_missing` is true (active files), absent partition columns are
+/// recorded as `None`; when false (tombstones without a partition map), a null
+/// map stays empty.
+fn read_partition_map(
+    map: Option<&MapArray>,
+    row: usize,
+    partition_columns: &[String],
+    fill_missing: bool,
+) -> BTreeMap<String, Option<String>> {
+    let Some(map) = map else {
+        if !fill_missing {
+            return BTreeMap::new();
+        }
+        return partition_columns
+            .iter()
+            .map(|column| (column.clone(), None))
+            .collect();
+    };
+    let mut values: BTreeMap<String, Option<String>> = partition_columns
+        .iter()
+        .map(|column| (column.clone(), None))
+        .collect();
+    let Some(keys) = map.keys().as_string_opt::<i32>() else {
+        return values;
+    };
+    let Some(vals) = map.values().as_string_opt::<i32>() else {
+        return values;
+    };
+    let offsets = map.value_offsets();
+    let start = offsets[row] as usize;
+    let end = offsets[row + 1] as usize;
+    for index in start..end {
+        if keys.is_null(index) || vals.is_null(index) {
+            continue;
+        }
+        if let Some(slot) = values.get_mut(keys.value(index)) {
+            *slot = Some(vals.value(index).to_owned());
+        }
+    }
+    values
+}
+
+fn required_string_column<'a>(
+    batch: &'a RecordBatch,
+    name: &str,
+) -> Result<&'a StringArray, Error> {
+    batch
+        .column_by_name(name)
+        .and_then(|col| col.as_string_opt::<i32>())
+        .ok_or_else(|| Error::Invalid(format!("missing `{name}` column in Delta scan batch")))
+}
+
+fn optional_string_column<'a>(batch: &'a RecordBatch, name: &str) -> Option<&'a StringArray> {
+    batch
+        .column_by_name(name)
+        .and_then(|col| col.as_string_opt::<i32>())
+}
+
+fn required_i64_column<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Int64Array, Error> {
+    batch
+        .column_by_name(name)
+        .and_then(|col| col.as_primitive_opt::<delta_kernel::arrow::datatypes::Int64Type>())
+        .ok_or_else(|| Error::Invalid(format!("missing `{name}` column in Delta scan batch")))
 }
 
 /// The log range whose commits still hold a `remove` action, or `None` when
@@ -437,34 +555,6 @@ fn tombstone_range(
     }
 }
 
-/// Read every `remove` action of the range's commits, stopping when the
-/// visitor does.
-fn visit_removes(
-    engine: &Arc<dyn Engine>,
-    range: &CommitRange,
-    visitor: &mut RemovedVisitor<'_>,
-) -> Result<(), Error> {
-    let commits = range
-        .commits(Arc::clone(engine), None, &[DeltaAction::Remove])
-        .map_err(kernel_error)?;
-    for commit in commits {
-        let commit = commit.map_err(kernel_error)?;
-        for batch in commit.get_actions(engine.as_ref()).map_err(kernel_error)? {
-            let batch = batch.map_err(kernel_error)?;
-            visitor
-                .visit_rows_of(batch.as_ref())
-                .map_err(kernel_error)?;
-            if visitor.stopped {
-                break;
-            }
-        }
-        if visitor.stopped {
-            break;
-        }
-    }
-    Ok(())
-}
-
 /// The log range ending at `snapshot`'s version, newest commit first.
 fn commit_range(
     snapshot: &SnapshotRef,
@@ -475,79 +565,6 @@ fn commit_range(
         .with_end_version(snapshot.version())
         .with_ordering(CommitOrdering::DescendingOrder)
         .build(engine)
-}
-
-/// The context a commit's `remove` actions are visited through.
-struct RemovedVisitor<'a> {
-    partition_columns: &'a [String],
-    visit: &'a mut dyn FnMut(SnapshotFile) -> Result<bool, Error>,
-    stopped: bool,
-    error: Option<Error>,
-}
-
-/// The three `remove` fields a tombstone record reads: its path, size, and
-/// partition values.
-static REMOVE_COLUMNS: LazyLock<(Vec<ColumnName>, Vec<DataType>)> = LazyLock::new(|| {
-    (
-        vec![
-            ColumnName::new(["remove", "path"]),
-            ColumnName::new(["remove", "size"]),
-            ColumnName::new(["remove", "partitionValues"]),
-        ],
-        vec![
-            DataType::STRING,
-            DataType::LONG,
-            DataType::Map(Box::new(MapType::new(
-                DataType::STRING,
-                DataType::STRING,
-                true,
-            ))),
-        ],
-    )
-});
-
-impl RowVisitor for RemovedVisitor<'_> {
-    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
-        (&REMOVE_COLUMNS.0, &REMOVE_COLUMNS.1)
-    }
-
-    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
-        for row in 0..row_count {
-            let Some(path) = getters[0].get_str(row, "remove.path")? else {
-                continue;
-            };
-            let size_bytes = getters[1]
-                .get_long(row, "remove.size")?
-                .and_then(|size| u64::try_from(size).ok());
-            let partition_values = match getters[2].get_map(row, "remove.partitionValues")? {
-                Some(values) => self
-                    .partition_columns
-                    .iter()
-                    .map(|column| (column.clone(), values.get(column).map(str::to_owned)))
-                    .collect(),
-                None => BTreeMap::new(),
-            };
-            let file = v1::TableFile {
-                path: decode_relative_path(path),
-                size_bytes,
-                partition_values,
-                ..v1::TableFile::default()
-            };
-            match (self.visit)(SnapshotFile::Removed(file)) {
-                Ok(true) => {}
-                Ok(false) => {
-                    self.stopped = true;
-                    return Ok(());
-                }
-                Err(error) => {
-                    self.stopped = true;
-                    self.error = Some(error);
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 fn kernel_error(error: KernelError) -> Error {
@@ -572,6 +589,9 @@ fn local_table_root(table_url: &Url) -> Result<Option<PathBuf>, Error> {
 /// A log path as the filesystem names it: the protocol encodes the log's paths
 /// as URIs.
 fn decode_relative_path(path: &str) -> String {
+    if !path.as_bytes().contains(&b'%') {
+        return path.to_owned();
+    }
     percent_encoding::percent_decode_str(path)
         .decode_utf8_lossy()
         .into_owned()

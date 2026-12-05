@@ -12,9 +12,9 @@
 //! size, and the source codec's own output otherwise. Every candidate family is
 //! priced against that baseline, and the smallest conservative candidate wins.
 
-use crate::codecs::Codec;
+use crate::codecs::{measure_pages_throughput, Codec};
 
-use super::control::{Choice, CodecFamily, Measurement};
+use super::control::{Choice, CodecFamily, CodecTiming, Measurement};
 use super::decode::ChunkPage;
 use super::{py_string, ColumnSample, Detail, Error, Finding, Scope, Target, Verified};
 
@@ -31,6 +31,9 @@ const GZIP_LEVELS: [u8; 2] = [1, 6];
 /// The smallest data page a codec decision rests on: a page whose header is a
 /// sizeable share of its bytes prices the header, not the codec.
 const MIN_PAGE_BYTES: usize = 256;
+
+/// How many timed passes `measure_timing` runs after the warmup pass.
+const TIMING_PASSES: u32 = 3;
 
 /// The smallest saving a codec rewrite must show: a few percent is the codec's
 /// own noise.
@@ -187,10 +190,70 @@ fn measure(sample: &ColumnSample<'_>) -> Result<Option<Measurement>, Error> {
         return Ok(None);
     }
     let ratio_high = (base_high as f64 - best.low as f64) / base_high as f64;
+    let timing = measure_timing(source, best.family, dict_page, rep_data, data_count)?;
     Ok(Some(
         Measurement::new(ratio_low, ratio_high, best.family.levels())
-            .choose(Choice::Codec(best.family)),
+            .choose(Choice::Codec(best.family))
+            .timing(timing),
     ))
+}
+
+/// Time the source codec and winning candidate back-to-back on the sampled
+/// dictionary and representative data pages using per-thread CPU time.
+fn measure_timing(
+    source: &str,
+    target: CodecFamily,
+    dict_page: Option<&ChunkPage>,
+    rep_data: Option<&ChunkPage>,
+    data_count: u64,
+) -> Result<CodecTiming, Error> {
+    let mut weighted: Vec<(&[u8], u64)> = Vec::with_capacity(2);
+    if let Some(page) = dict_page.filter(|page| !page.payload.is_empty()) {
+        weighted.push((&page.payload, 1));
+    }
+    if let Some(page) = rep_data.filter(|page| !page.payload.is_empty() && data_count > 0) {
+        weighted.push((&page.payload, data_count));
+    }
+    if weighted.is_empty() {
+        return Ok(CodecTiming::default());
+    }
+    let source_rate = match codec_and_level(source) {
+        Some((codec, level)) => Some(measure_pages_throughput(
+            codec,
+            level,
+            &weighted,
+            TIMING_PASSES,
+        )?),
+        None => None,
+    };
+    let target_rate = match codec_and_level(target.name()) {
+        Some((codec, level)) => Some(measure_pages_throughput(
+            codec,
+            level,
+            &weighted,
+            TIMING_PASSES,
+        )?),
+        None => None,
+    };
+    Ok(CodecTiming {
+        source_compress_megabytes_per_second: source_rate.map(|r| r.compress_megabytes_per_second),
+        source_decompress_megabytes_per_second: source_rate
+            .map(|r| r.decompress_megabytes_per_second),
+        target_compress_megabytes_per_second: target_rate.map(|r| r.compress_megabytes_per_second),
+        target_decompress_megabytes_per_second: target_rate
+            .map(|r| r.decompress_megabytes_per_second),
+    })
+}
+
+/// The representative `(Codec, level)` to time for a codec family name.
+fn codec_and_level(name: &str) -> Option<(Codec, u8)> {
+    match name {
+        "snappy" => Some((Codec::Snappy, 1)),
+        "lz4" => Some((Codec::Lz4, 1)),
+        "gzip" => Some((Codec::Gzip, 6)),
+        "zstd" => Some((Codec::Zstd, 3)),
+        _ => None,
+    }
 }
 
 /// The chunk's recorded dictionary page size, when the footer records one.

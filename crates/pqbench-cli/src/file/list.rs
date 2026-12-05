@@ -2,9 +2,10 @@
 
 use clap::Args;
 use futures_util::TryStreamExt;
+use pqbench::stream::{try_flatten_future, ParStreamExt, ParTryStreamExt};
 use pqbench::v1;
 
-use crate::source::{drive, flat_map, parents};
+use crate::source::parents;
 use crate::time::WindowArgs;
 use crate::CliError;
 
@@ -33,20 +34,21 @@ pub(crate) async fn run(
     workspace: &pqbench::Workspace,
     args: &ListArgs,
 ) -> Result<(), CliError> {
-    let parents = parents::<v1::Table>("list files")?;
     let window = args.window.window();
-    drive(flat_map(parents, args.fan_out, move |table: v1::Table| {
-        async move {
-            let reference = table.name.clone();
-            let env = crate::credentials::resolve_env(workspace, &reference).await?;
-            let credentials = v1::Credentials::from_env(&env);
-            let lake = lake.with_lease(Some(&credentials));
-            let files = pqbench::file::list::list(&lake, &table, window)
-                .await
-                .map_err(|error| crate::error::context(&reference, error))?;
-            // Each table's own failures stay attributed to it, mid-walk too.
-            Ok(files.map_err(move |error| crate::error::context(&reference, error)))
-        }
-    }))
-    .await
+    parents::<v1::Table>("list files")?
+        .par_try_flat_map(args.fan_out, move |table| {
+            try_flatten_future(async move {
+                let reference = table.name.clone();
+                let env = crate::credentials::resolve_env(workspace, &reference)
+                    .await
+                    .map_err(|error| crate::error::context(&reference, error))?;
+                let credentials = v1::Credentials::from_env(&env);
+                let lake = lake.with_lease(Some(&credentials));
+                // Each table's own failures stay attributed to it, mid-walk too.
+                Ok(pqbench::file::list::list(&lake, &table, window)
+                    .map_err(move |error| crate::error::context(&reference, error)))
+            })
+        })
+        .pipe(crate::emit::ndjson)
+        .await
 }

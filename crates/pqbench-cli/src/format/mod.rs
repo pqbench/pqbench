@@ -39,8 +39,6 @@ enum Class {
     PartitionPrice,
     Partition,
     Column,
-    Sweep,
-    CompressionColumn,
     Suggestion,
     /// A record with no curated columns, grouped by its key set.
     Other(String),
@@ -104,12 +102,6 @@ fn classify(record: &Value) -> Option<Class> {
         Class::Suggestion
     } else if v1::Column::parse_name(name).is_some() {
         Class::Column
-    } else if name.contains("/codecs/") {
-        Class::Sweep
-    } else if name.contains("/compression/") && name.contains("/columns/") {
-        Class::CompressionColumn
-    } else if name.contains("/compression/") {
-        Class::Sweep
     } else if v1::name::parse_blob(name).is_some() {
         // A blob is a structural record: it exists so the next stage can read
         // storage, not as a table row.
@@ -176,8 +168,6 @@ impl Section {
             Class::PartitionPrice => Self::curated::<v1::PartitionPrice>(),
             Class::Partition => Self::curated::<v1::Partition>(),
             Class::Column => Self::curated::<v1::Column>(),
-            Class::Sweep => Self::curated::<render::SweepRow>(),
-            Class::CompressionColumn => Self::curated::<render::ColumnSweepRow>(),
             Class::Suggestion => Self::curated::<v1::Suggestion>(),
             Class::Other(_) => Self::Other(Vec::new()),
         }
