@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "aipnaming"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "tree-sitter",
  "tree-sitter-rust",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "aipnaming-cli"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "aipnaming",
  "clap",
@@ -964,7 +964,7 @@ dependencies = [
 
 [[package]]
 name = "docscheck"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "tree-sitter",
  "tree-sitter-md",
@@ -972,7 +972,7 @@ dependencies = [
 
 [[package]]
 name = "docscheck-cli"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "clap",
  "docscheck",
@@ -981,7 +981,7 @@ dependencies = [
 
 [[package]]
 name = "docsgen"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "clap",
  "clap-markdown",
@@ -2145,7 +2145,7 @@ dependencies = [
 
 [[package]]
 name = "pqbench"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "apache-avro",
  "async-trait",
@@ -2170,7 +2170,7 @@ dependencies = [
 
 [[package]]
 name = "pqbench-cli"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "chrono",
  "clap",
@@ -2187,7 +2187,7 @@ dependencies = [
 
 [[package]]
 name = "pqbench-derive"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2196,7 +2196,7 @@ dependencies = [
 
 [[package]]
 name = "pqbench-driver"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "clap",
  "libc",
@@ -2208,7 +2208,7 @@ dependencies = [
 
 [[package]]
 name = "pqbench-model-v1"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "pqbench-resource",
  "serde",
@@ -2217,7 +2217,7 @@ dependencies = [
 
 [[package]]
 name = "pqbench-parquet"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2235,7 +2235,7 @@ dependencies = [
 
 [[package]]
 name = "pqbench-resource"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "pqbench-derive",
  "serde",
