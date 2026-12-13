@@ -9,11 +9,13 @@
 # (`chmod 600 ~/.pqbenchrc`).
 #
 # Optional profile keys shared by `pqbench` and `pqbench-driver`:
-#   catalogs               comma-separated catalog ids for `list catalogs`
-#   schemas                comma-separated `catalog.schema` (or bare `schema`) filters for `list schemas`
-#   noise-floor-bytes      byte threshold for `lint` (default 65536)
-#   step-timeout           driver worker timeout (default 300 seconds)
-#   retained-version-count driver versions kept by `prune` (default 5)
+#   catalogs                          comma-separated catalog ids for `list catalogs`
+#   schemas                           comma-separated `catalog.schema` (or bare `schema`) filters for `list schemas`
+#   noise-floor-bytes                 byte threshold for `lint` (default 65536)
+#   intelligent-tiering-max-age-days  max days since Last-Modified for S3 Intelligent-Tiering GETs (default 7; 0 disables)
+#   partition-max-age-days            only process partitions added within this many days in `pqbench-driver` (unset: all)
+#   step-timeout                      driver worker timeout (default 300 seconds)
+#   retained-version-count            driver versions kept by `prune` (default 5)
 
 [DEFAULT]
 endpoint          = https://dbc-abc123.cloud.databricks.com
@@ -22,6 +24,8 @@ table_format      = unity
 # catalogs        = analytics, warehouse
 # schemas         = analytics.events, warehouse.core
 # noise-floor-bytes = 65536
+# intelligent-tiering-max-age-days = 7
+# partition-max-age-days = 7
 
 [iceberg]
 endpoint     = https://dbc-abc123.cloud.databricks.com

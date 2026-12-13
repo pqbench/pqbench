@@ -43,6 +43,15 @@ an error naming the storage class and the need to restore, instead of paying a
 storage request that can only fail. An absent or unknown class is read as
 usual; `lint` measures a local copy, so it never reads an archived object.
 
+Online `INTELLIGENT_TIERING` objects are also guarded so a GET cannot promote a
+cold object back to `FREQUENT_ACCESS` or reset a long-running tiering timer:
+`bytemass` and `download` refuse any S3 `INTELLIGENT_TIERING` object whose
+`Last-Modified` is older than `intelligent-tiering-max-age-days` in
+`~/.pqbenchrc` (default `7` days; `0` disables Intelligent-Tiering reads
+completely; a missing `Last-Modified` fails closed). Combine this with
+`partition-max-age-days` for `pqbench-driver` so monitoring only processes
+recently added partitions and never schedules older ones.
+
 ## Catalog config (Unity / Databricks / Iceberg REST)
 
 The walk's config resolves from three layers, least to most specific:

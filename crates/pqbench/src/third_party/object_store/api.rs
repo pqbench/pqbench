@@ -10,10 +10,14 @@ use std::future::Future;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use url::Url;
 
 use crate::Lake;
+
+/// Milliseconds in one day (24 hours).
+const DAY_MS: u64 = 86_400_000;
 
 /// Errors from the object-storage layer.
 #[derive(Debug)]
@@ -58,6 +62,13 @@ pub enum Error {
         /// Whether a restore is running but has not finished.
         restore_ongoing: bool,
     },
+    /// The object is in S3 Intelligent-Tiering and exceeds `intelligent-tiering-max-age-days`.
+    IntelligentTieringBlocked {
+        /// The object's URI.
+        uri: String,
+        /// The configured maximum age in days (`0` disables Intelligent-Tiering reads).
+        max_age_days: u64,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -90,6 +101,10 @@ impl std::fmt::Display for Error {
                     )
                 }
             }
+            Error::IntelligentTieringBlocked { uri, max_age_days } => write!(
+                f,
+                "object {uri} is in INTELLIGENT_TIERING and blocked by intelligent-tiering-max-age-days ({max_age_days})"
+            ),
         }
     }
 }
@@ -106,7 +121,8 @@ impl std::error::Error for Error {
             | Error::Poisoned
             | Error::Option(_)
             | Error::Invalid(_)
-            | Error::Archived { .. } => None,
+            | Error::Archived { .. }
+            | Error::IntelligentTieringBlocked { .. } => None,
         }
     }
 }
@@ -168,6 +184,45 @@ impl ObjectStat {
             return true;
         }
         !(self.restore_completed || self.restore_expiry_time.is_some())
+    }
+
+    /// Reject archived objects and S3 `INTELLIGENT_TIERING` objects older than
+    /// `max_age_days` before issuing a GET.
+    ///
+    /// # Errors
+    /// Fails with [`Error::Archived`] when a restore is required, or
+    /// [`Error::IntelligentTieringBlocked`] when the object is in
+    /// `INTELLIGENT_TIERING` and exceeds `max_age_days` (or lacks `Last-Modified`).
+    pub fn check_readable(&self, service: &str, uri: &str, max_age_days: u64) -> Result<(), Error> {
+        if self.restore_required(service) {
+            return Err(Error::Archived {
+                uri: uri.to_string(),
+                storage_class: self
+                    .storage_class
+                    .clone()
+                    .or_else(|| self.archive_status.clone()),
+                restore_ongoing: self.restore_ongoing,
+            });
+        }
+        if matches!(service, "s3" | "s3a")
+            && self.storage_class.as_deref() == Some("INTELLIGENT_TIERING")
+        {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok());
+            let within_cap = max_age_days > 0
+                && now_ms.zip(self.update_time).is_some_and(|(now, updated)| {
+                    now.saturating_sub(updated) <= max_age_days.saturating_mul(DAY_MS)
+                });
+            if !within_cap {
+                return Err(Error::IntelligentTieringBlocked {
+                    uri: uri.to_string(),
+                    max_age_days,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -324,16 +379,7 @@ async fn copy_remote(lake: &Lake, uri: &str, dest: &Path) -> Result<u64, Error> 
     let reader = open(lake, uri)?;
     let stat = reader.stat().await?;
     let service = uri.split("://").next().unwrap_or_default();
-    if stat.restore_required(service) {
-        return Err(Error::Archived {
-            uri: uri.to_string(),
-            storage_class: stat
-                .storage_class
-                .clone()
-                .or_else(|| stat.archive_status.clone()),
-            restore_ongoing: stat.restore_ongoing,
-        });
-    }
+    stat.check_readable(service, uri, lake.intelligent_tiering_max_age_days())?;
     let size = stat.size_bytes;
     let identity = stat.identity.as_deref();
     let mut file = std::fs::File::create(dest).map_err(|error| Error::Io {
@@ -491,5 +537,48 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("GLACIER"), "{message}");
         assert!(message.contains("restored"), "{message}");
+    }
+
+    #[test]
+    fn check_readable_guards_s3_intelligent_tiering_by_age() {
+        let now = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        let it = |age_days: Option<u64>| ObjectStat {
+            storage_class: Some("INTELLIGENT_TIERING".to_string()),
+            update_time: age_days.map(|days| now - days * super::DAY_MS),
+            ..ObjectStat::default()
+        };
+
+        assert!(it(Some(2)).check_readable("s3", "s3://b/k", 7).is_ok());
+        assert!(matches!(
+            it(Some(10)).check_readable("s3", "s3://b/k", 7),
+            Err(Error::IntelligentTieringBlocked {
+                max_age_days: 7,
+                ..
+            })
+        ));
+        assert!(it(Some(10)).check_readable("s3a", "s3a://b/k", 7).is_err());
+        assert!(it(Some(0)).check_readable("s3", "s3://b/k", 0).is_err());
+        assert!(it(None).check_readable("s3", "s3://b/k", 7).is_err());
+
+        let mut archived = stat("INTELLIGENT_TIERING", Some("ARCHIVE_ACCESS"));
+        archived.update_time = Some(now - 100 * super::DAY_MS);
+        assert!(matches!(
+            archived.check_readable("s3", "s3://b/k", 7),
+            Err(Error::Archived { .. })
+        ));
+
+        let standard = ObjectStat {
+            storage_class: Some("STANDARD".to_string()),
+            update_time: Some(now - 365 * super::DAY_MS),
+            ..ObjectStat::default()
+        };
+        assert!(standard.check_readable("s3", "s3://b/k", 0).is_ok());
+        assert!(it(Some(365)).check_readable("gs", "gs://b/k", 0).is_ok());
     }
 }

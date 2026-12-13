@@ -272,11 +272,9 @@ mod tests {
     fn workspace(endpoint: &str, client_secret: &str) -> Workspace {
         Workspace::new(Config {
             endpoint: endpoint.to_string(),
-            token: None,
-            dialect: crate::Dialect::Unity,
-            request_timeout: None,
             client_id: Some("client-id".to_string()),
             client_secret: Some(Secret::new(client_secret)),
+            ..Config::default()
         })
         .expect("the workspace builds")
     }

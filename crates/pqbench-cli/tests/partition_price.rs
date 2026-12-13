@@ -393,3 +393,88 @@ fn get_partition_price_narrows_intelligent_tiering_by_archive_size_and_age() {
         ]
     );
 }
+
+/// `bytemass` and `download` refuse S3 `INTELLIGENT_TIERING` objects older
+/// than `intelligent-tiering-max-age-days` (default 7, `0` disables reads)
+/// before issuing a GET.
+#[test]
+fn intelligent_tiering_max_age_days_refuses_old_reads_before_get() {
+    let file = format!(
+        "{}\n",
+        json!({
+            "name": "catalogs/local/schemas/local/tables/t/files/one.parquet",
+            "blob": "blobs/s3/lake%2Fone.parquet",
+            "path": "one.parquet",
+            "size_bytes": 200_000,
+        })
+    );
+    let run = |args: &[&str], endpoint: &str, config: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pqbench"))
+            .args(args)
+            .env("PQB_CONFIG_FILE", config)
+            .env_remove("PQB_PROFILE")
+            .env("AWS_ENDPOINT_URL", endpoint)
+            .env("AWS_ENDPOINT", endpoint)
+            .env("AWS_ALLOW_HTTP", "true")
+            .env("AWS_VIRTUAL_HOSTED_STYLE_REQUEST", "false")
+            .env("AWS_ACCESS_KEY_ID", "test")
+            .env("AWS_SECRET_ACCESS_KEY", "test")
+            .env("AWS_REGION", "us-east-1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(file.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let days_ago = |days: i64| (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc2822();
+    let old = sized_header_server(
+        200_000,
+        format!(
+            "x-amz-storage-class: INTELLIGENT_TIERING\r\nLast-Modified: {}\r\n",
+            days_ago(15)
+        ),
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let dl = temp.path().join("blocked.parquet");
+
+    // Default 7-day cap blocks both bytemass and download before any GET.
+    let out = run(&["bytemass"], &old, "/dev/null");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("intelligent-tiering-max-age-days (7)"));
+    let out = run(
+        &["download", "--output", dl.to_str().unwrap()],
+        &old,
+        "/dev/null",
+    );
+    assert!(!out.status.success());
+    assert!(!dl.exists());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("intelligent-tiering-max-age-days (7)"));
+
+    // Raising the cap in the config file lets the check pass (and reach the mock's GET 404).
+    let wide = temp.path().join("wide.rc");
+    std::fs::write(&wide, "[DEFAULT]\nintelligent-tiering-max-age-days = 30\n").unwrap();
+    let out = run(&["bytemass"], &old, wide.to_str().unwrap());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("INTELLIGENT_TIERING"));
+
+    // Setting 0 disables Intelligent-Tiering reads even for a fresh object.
+    let fresh = sized_header_server(
+        200_000,
+        format!(
+            "x-amz-storage-class: INTELLIGENT_TIERING\r\nLast-Modified: {}\r\n",
+            days_ago(1)
+        ),
+    );
+    let zero = temp.path().join("zero.rc");
+    std::fs::write(&zero, "[DEFAULT]\nintelligent-tiering-max-age-days = 0\n").unwrap();
+    let out = run(&["bytemass"], &fresh, zero.to_str().unwrap());
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("intelligent-tiering-max-age-days (0)"));
+}

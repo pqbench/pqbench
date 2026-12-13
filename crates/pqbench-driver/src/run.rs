@@ -26,6 +26,9 @@ use crate::scripts::{self, Scripts};
 use crate::store;
 use crate::RunArgs;
 
+/// Milliseconds in one day (24 hours).
+const DAY_MS: u64 = 86_400_000;
+
 struct Job {
     directory: PathBuf,
     partition: PathBuf,
@@ -83,8 +86,21 @@ pub(crate) fn run(args: &RunArgs) -> Result<(), String> {
     let _ = fs::remove_dir_all(&jobs_directory);
     fs::create_dir_all(&jobs_directory)
         .map_err(|error| format!("cannot create {}: {error}", jobs_directory.display()))?;
+    let run_now_ms = now_ms();
     let mut jobs = Vec::new();
     for (at, partition) in partitions.iter().enumerate() {
+        if let Some(max_age_days) = run_control.partition_max_age_days {
+            let fresh = partition
+                .first_file
+                .as_ref()
+                .and_then(|file| file.modification_time)
+                .is_some_and(|added| {
+                    run_now_ms.saturating_sub(added) <= max_age_days.saturating_mul(DAY_MS)
+                });
+            if !fresh {
+                continue;
+            }
+        }
         let directory = store::version_path(&store, &partition.name, &partition.etag)?;
         if store::is_processed(&directory, &partition.etag) {
             continue;
