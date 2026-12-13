@@ -41,6 +41,8 @@ pub(crate) struct RunControl {
     pub step_timeout: Duration,
     /// How many finished versions `prune` keeps per partition.
     pub retained_version_count: usize,
+    /// Only process partitions whose first file was added within this many days.
+    pub partition_max_age_days: Option<u64>,
     /// The catalog endpoint named by the selected profile, if any.
     pub endpoint: Option<String>,
 }
@@ -50,6 +52,7 @@ impl Default for RunControl {
         RunControl {
             step_timeout: Duration::from_secs(DEFAULT_STEP_TIMEOUT_SECONDS),
             retained_version_count: DEFAULT_RETAINED_VERSION_COUNT,
+            partition_max_age_days: None,
             endpoint: None,
         }
     }
@@ -168,6 +171,11 @@ fn apply(run_control: &mut RunControl, key: &str, value: String) -> Result<(), S
         "retained-version-count" => {
             run_control.retained_version_count = version_count(&value)?;
         }
+        "partition-max-age-days" => {
+            run_control.partition_max_age_days = Some(value.parse::<u64>().map_err(|_| {
+                format!("partition-max-age-days expects a non-negative integer, got {value:?}")
+            })?);
+        }
         _ => {}
     }
     Ok(())
@@ -215,6 +223,7 @@ mod tests {
                         endpoint = https://example.cloud.databricks.com\n\
                         step-timeout = 30\n\
                         retained-version-count = 2\n\
+                        partition-max-age-days = 7\n\
                         \n\
                         [long-walks]\n\
                         step-timeout = 3600\n";
@@ -227,6 +236,8 @@ mod tests {
         let run_control = parse(&text, None).unwrap();
         assert_eq!(run_control.step_timeout, Duration::from_secs(30));
         assert_eq!(run_control.retained_version_count, 2);
+        assert_eq!(run_control.partition_max_age_days, Some(7));
+        assert!(parse("[DEFAULT]\npartition-max-age-days = -1\n", None).is_err());
     }
 
     /// `PQB_PROFILE`'s section applies in place of `[DEFAULT]`, and a knob the

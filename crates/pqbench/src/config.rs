@@ -13,6 +13,12 @@
 use std::fmt;
 use std::time::Duration;
 
+/// Default maximum age in days since `Last-Modified` for reading an S3
+/// `INTELLIGENT_TIERING` object. Staying well under AWS's 30-day Infrequent
+/// Access transition prevents promoting tiered objects back to Frequent Access
+/// and bounds access-timer resets.
+pub const DEFAULT_INTELLIGENT_TIERING_MAX_AGE_DAYS: u64 = 7;
+
 /// The catalog dialect a command speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
@@ -91,6 +97,9 @@ pub struct Config {
     pub client_id: Option<String>,
     /// The service principal's client secret.
     pub client_secret: Option<Secret>,
+    /// Maximum age in days since `Last-Modified` for reading an S3
+    /// `INTELLIGENT_TIERING` object (`0` disables Intelligent-Tiering reads).
+    pub intelligent_tiering_max_age_days: u64,
 }
 
 impl Default for Config {
@@ -104,6 +113,7 @@ impl Default for Config {
             request_timeout: None,
             client_id: None,
             client_secret: None,
+            intelligent_tiering_max_age_days: DEFAULT_INTELLIGENT_TIERING_MAX_AGE_DAYS,
         }
     }
 }
@@ -122,6 +132,9 @@ pub struct Layer {
     pub client_id: Option<String>,
     /// The service principal's client secret, when this layer carries one.
     pub client_secret: Option<Secret>,
+    /// Maximum age in days since `Last-Modified` for reading an S3
+    /// `INTELLIGENT_TIERING` object, when this layer sets one.
+    pub intelligent_tiering_max_age_days: Option<u64>,
 }
 
 /// A setting several layers each contribute. `self.combine(higher)` overlays a
@@ -145,6 +158,9 @@ impl Combine for Layer {
             dialect: self.dialect.combine(higher.dialect),
             client_id: self.client_id.combine(higher.client_id),
             client_secret: self.client_secret.combine(higher.client_secret),
+            intelligent_tiering_max_age_days: self
+                .intelligent_tiering_max_age_days
+                .combine(higher.intelligent_tiering_max_age_days),
         }
     }
 }
@@ -162,6 +178,9 @@ impl Layer {
             request_timeout: None,
             client_id: self.client_id,
             client_secret: self.client_secret,
+            intelligent_tiering_max_age_days: self
+                .intelligent_tiering_max_age_days
+                .unwrap_or(DEFAULT_INTELLIGENT_TIERING_MAX_AGE_DAYS),
         }
     }
 }
@@ -204,6 +223,10 @@ mod tests {
         assert_eq!(config.token.as_deref(), Some("flag"));
         assert_eq!(config.client_id.as_deref(), Some("flag-id"));
         assert_eq!(config.dialect, Dialect::Iceberg);
+        assert_eq!(
+            config.intelligent_tiering_max_age_days,
+            DEFAULT_INTELLIGENT_TIERING_MAX_AGE_DAYS
+        );
     }
 
     #[test]

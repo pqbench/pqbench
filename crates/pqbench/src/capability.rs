@@ -81,6 +81,7 @@ impl Workspace {
 pub struct Lake {
     stores: Stores,
     options: Vec<(String, String)>,
+    intelligent_tiering_max_age_days: u64,
 }
 
 impl Lake {
@@ -89,6 +90,7 @@ impl Lake {
         Self {
             stores: Stores::new(workspace.http()),
             options: Vec::new(),
+            intelligent_tiering_max_age_days: workspace.config().intelligent_tiering_max_age_days,
         }
     }
 
@@ -111,6 +113,7 @@ impl Lake {
         Self {
             stores: self.stores.clone(),
             options,
+            intelligent_tiering_max_age_days: self.intelligent_tiering_max_age_days,
         }
     }
 
@@ -121,6 +124,12 @@ impl Lake {
     /// The storage options every read under this view uses.
     pub(crate) fn options(&self) -> &[(String, String)] {
         &self.options
+    }
+
+    /// Maximum age in days since `Last-Modified` for reading an S3
+    /// `INTELLIGENT_TIERING` object (`0` disables Intelligent-Tiering reads).
+    pub(crate) fn intelligent_tiering_max_age_days(&self) -> u64 {
+        self.intelligent_tiering_max_age_days
     }
 }
 

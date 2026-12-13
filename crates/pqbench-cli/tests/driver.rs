@@ -921,3 +921,46 @@ fn a_timed_out_step_is_killed_and_a_pinned_binary_survives_unlinking() {
         .collect();
     assert!(leftover_pins.is_empty(), "{leftover_pins:?}");
 }
+
+/// `partition-max-age-days` in `~/.pqbenchrc` schedules only partitions whose
+/// first file was added within the configured age, leaving older partitions
+/// unprocessed while keeping the walk complete.
+#[test]
+fn partition_max_age_days_skips_older_partitions() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("events");
+    let size = std::fs::metadata(fixture()).unwrap().len();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let day_ms = 86_400_000i64;
+    let mut actions = protocol("55555555-5555-5555-5555-555555555555");
+    for (day, age_days) in [("fresh", 1), ("old", 15)] {
+        let path = format!("day={day}/part-0.parquet");
+        std::fs::create_dir_all(root.join(format!("day={day}"))).unwrap();
+        std::fs::copy(fixture(), root.join(&path)).unwrap();
+        actions.push(json!({"add": {
+            "path": path,
+            "partitionValues": {"day": day},
+            "size": size,
+            "modificationTime": now_ms - age_days * day_ms,
+            "dataChange": true
+        }}));
+    }
+    commit(&root, 0, actions);
+    walk(directory.path(), &[("events", &root)]);
+
+    let store = directory.path().join("store");
+    let tables = directory.path().join("tables.ndjson");
+    let config = directory.path().join("run-control");
+    std::fs::write(&config, "[DEFAULT]\npartition-max-age-days = 7\n").unwrap();
+    assert_success(
+        &run(&store, &tables, &["--jobs", "1"], &config),
+        "driver run",
+    );
+
+    let processed = partitions(&store, None);
+    assert_eq!(processed.len(), 1, "{processed:?}");
+    assert!(processed[0]["name"]
+        .as_str()
+        .unwrap()
+        .contains("day%3Dfresh"));
+}

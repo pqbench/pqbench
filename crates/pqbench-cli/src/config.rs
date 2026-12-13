@@ -212,6 +212,7 @@ struct RawProfile {
     schemas: Vec<String>,
     dialect_raw: Option<String>,
     noise_floor_raw: Option<String>,
+    intelligent_tiering_max_age_days_raw: Option<String>,
 }
 
 impl RawProfile {
@@ -228,6 +229,14 @@ impl RawProfile {
             })?),
             None => None,
         };
+        if let Some(value) = self.intelligent_tiering_max_age_days_raw {
+            let days = value.parse::<u64>().map_err(|_| {
+                format!(
+                    "~/.pqbenchrc: intelligent-tiering-max-age-days expects a non-negative integer, got {value:?}"
+                )
+            })?;
+            self.layer.intelligent_tiering_max_age_days = Some(days);
+        }
         Ok(ParsedProfile {
             layer: self.layer,
             profile: ProfileSettings {
@@ -249,9 +258,9 @@ fn config_path() -> Option<PathBuf> {
 
 /// One `[profile]` table per profile, each with `endpoint`, `token`,
 /// `table_format`, `client-id`/`client-secret`, optional `catalogs`/`schemas`
-/// scope lists, and `noise-floor-bytes`, with `#` comments (INI). A key's
-/// hyphen and underscore spellings are the same key, as they are in the
-/// driver's run-control reader.
+/// scope lists, `noise-floor-bytes`, and `intelligent-tiering-max-age-days`,
+/// with `#` comments (INI). A key's hyphen and underscore spellings are the
+/// same key, as they are in the driver's run-control reader.
 fn parse_profiles(text: &str) -> BTreeMap<String, RawProfile> {
     let mut profiles: BTreeMap<String, RawProfile> = BTreeMap::new();
     let mut profile: Option<String> = None;
@@ -297,6 +306,9 @@ fn apply_profile_key(entry: &mut RawProfile, key: &str, value: String) {
         "catalogs" => entry.catalogs = parse_csv(&value),
         "schemas" => entry.schemas = parse_csv(&value),
         "noise-floor-bytes" => entry.noise_floor_raw = Some(value),
+        "intelligent-tiering-max-age-days" => {
+            entry.intelligent_tiering_max_age_days_raw = Some(value);
+        }
         _ => {}
     }
 }
@@ -320,6 +332,7 @@ fn env_layer() -> Layer {
         dialect: None,
         client_id: env_var("DATABRICKS_CLIENT_ID"),
         client_secret: env_var("DATABRICKS_CLIENT_SECRET").map(Secret::new),
+        intelligent_tiering_max_age_days: None,
     }
 }
 
@@ -332,6 +345,7 @@ fn flag_layer(args: &ConfigArgs) -> Layer {
         dialect: args.table_format,
         client_id: non_empty(args.client_id.clone()),
         client_secret: non_empty(args.client_secret.clone()).map(Secret::new),
+        intelligent_tiering_max_age_days: None,
     }
 }
 
@@ -386,10 +400,12 @@ mod tests {
              catalogs = analytics, warehouse\n\
              schemas = analytics.events, warehouse.core\n\
              noise-floor-bytes = 131072\n\
+             intelligent-tiering-max-age-days = 14\n\
              \n\
              [iceberg]\n\
              endpoint = https://example.cloud.databricks.com\n\
              table_format = iceberg\n\
+             intelligent_tiering_max_age_days = 0\n\
              \n\
              [principal]\n\
              endpoint = https://example.cloud.databricks.com\n\
@@ -400,7 +416,10 @@ mod tests {
              catalogs =\n\
              \n\
              [broken]\n\
-             noise-floor-bytes = nope\n",
+             noise-floor-bytes = nope\n\
+             \n\
+             [broken-it]\n\
+             intelligent-tiering-max-age-days = -1\n",
         );
         let default = profiles["DEFAULT"].clone().finalize().unwrap();
         assert_eq!(
@@ -414,9 +433,11 @@ mod tests {
             vec!["analytics.events", "warehouse.core"]
         );
         assert_eq!(default.profile.noise_floor_bytes, Some(131072));
+        assert_eq!(default.layer.intelligent_tiering_max_age_days, Some(14));
         let iceberg = profiles["iceberg"].clone().finalize().unwrap();
         assert_eq!(iceberg.layer.dialect, Some(Dialect::Iceberg));
         assert_eq!(iceberg.layer.token, None);
+        assert_eq!(iceberg.layer.intelligent_tiering_max_age_days, Some(0));
         let principal = profiles["principal"].clone().finalize().unwrap();
         assert_eq!(principal.layer.token, None);
         assert_eq!(principal.layer.client_id.as_deref(), Some("0123-4567"));
@@ -424,8 +445,10 @@ mod tests {
             principal.layer.client_secret.as_ref().map(Secret::expose),
             Some("oauth-secret")
         );
+        assert_eq!(principal.layer.intelligent_tiering_max_age_days, None);
         assert!(profiles.contains_key("empty"));
         assert!(profiles["broken"].clone().finalize().is_err());
+        assert!(profiles["broken-it"].clone().finalize().is_err());
     }
 
     #[test]

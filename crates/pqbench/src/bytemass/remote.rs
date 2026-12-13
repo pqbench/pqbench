@@ -33,16 +33,8 @@ pub(super) async fn read_remote(lake: &Lake, name: &str, uri: &str) -> Result<Me
     let reader = object_store::open(lake, uri).map_err(storage_error)?;
     let stat = reader.stat().await.map_err(storage_error)?;
     let service = uri.split("://").next().unwrap_or_default();
-    if stat.restore_required(service) {
-        return Err(storage_error(object_store::Error::Archived {
-            uri: uri.to_string(),
-            storage_class: stat
-                .storage_class
-                .clone()
-                .or_else(|| stat.archive_status.clone()),
-            restore_ongoing: stat.restore_ongoing,
-        }));
-    }
+    stat.check_readable(service, uri, lake.intelligent_tiering_max_age_days())
+        .map_err(storage_error)?;
     let size_bytes = stat.size_bytes;
     if size_bytes < PARQUET_FOOTER_SIZE {
         return Err(Error::Invalid(format!(

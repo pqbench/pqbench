@@ -68,6 +68,15 @@ A profile may also carry optional scope and lint settings:
 - `noise-floor-bytes`: byte threshold below which `lint` skips small columns on
   large files and labels small savings as noise (default `65536`; overridden by
   `PQB_NOISE_FLOOR_BYTES` or `pqbench lint --noise-floor-bytes`).
+- `intelligent-tiering-max-age-days`: maximum age in days since
+  `Last-Modified` for reading an S3 `INTELLIGENT_TIERING` object (default `7`;
+  `0` disables Intelligent-Tiering GETs). Configured in `~/.pqbenchrc` only, so
+  `bytemass` and `download` refuse older objects (or objects missing
+  `Last-Modified`) before issuing a GET.
+- `partition-max-age-days`: `pqbench-driver` only processes partitions whose
+  `first_file` was added within this many days (unset processes all
+  partitions). Combine with `intelligent-tiering-max-age-days` to monitor only
+  recent partitions on Intelligent-Tiering buckets.
 
 The profile is chosen by `--profile` or `PQB_PROFILE`; without either,
 `pqbench` uses `[DEFAULT]`, or the only profile there is, and otherwise fails
